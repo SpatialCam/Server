@@ -18,7 +18,7 @@ public class JdbcEventStore implements EventStore {
     private static final String INSERT = """
             insert into events (event_id, camera_id, type, track_id, class_id,
                                 box_x, box_y, box_w, box_h,
-                                sematic_tag, profile_id, profile_known,
+                                semantic_tag, profile_id, profile_known,
                                 payload, wall_time, raw)
             values (:eventId, :cameraId, :type, :trackId, :classId,
                 :boxX, :boxY, :boxW, :boxH,

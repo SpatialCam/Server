@@ -30,7 +30,7 @@ docker run -d --name spatialcam-pg -p 5432:5432 \
 ./gradlew bootRun        # Flyway 가 스키마 생성 후 gRPC :50051 수신
 ```
 
-환경변수: `DB_URL`, `DB_USER`, `DB_PASSWORD`, `GRPC_PORT` (기본값은 `application.yml`).
+환경변수: `DB_URL`, `DB_USER`, `DB_PASSWORD`, `GRPC_PORT` (기본값은 `application.properties`).
 
 > `proto/` 는 [SpatialCam/Proto](https://github.com/SpatialCam/Proto) 를 git submodule 로 가져옴.
 > 의존 서비스(Postgres, MinIO 등)는 [SpatialCam/Infra](https://github.com/SpatialCam/Infra) 의 docker-compose 사용.

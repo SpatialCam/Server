@@ -11,7 +11,7 @@ create table events (
     box_y           integer,
     box_w           integer,
     box_h           integer,
-    sematic_tag     text,                       -- describe() 문장, RAG 텍스트 임베딩 입력
+    semantic_tag     text,                       -- describe() 문장, RAG 텍스트 임베딩 입력
     profile_id      text,                       -- 카메라 로컬 -> 서버 키는 (camera_id, profile_id)
     profile_known   boolean     not null default false,
     payload         jsonb,                      -- oneof 내용 (대용량/벡터 제외), 미설정/미인식이면 null
