@@ -1,0 +1,66 @@
+package com.spatialcam.server.event;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import com.spatialcam.edge.event.v1.Ack;
+import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
+import com.spatialcam.edge.event.v1.EventDTO;
+import com.spatialcam.edge.event.v1.EventType;
+
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+
+/**
+ * EdgeEventService gRPC 어댑터. BindableService 빈이므로 Spring gRPC 가 서버에 자동 등록한다.
+ *
+ * <p>엣지 at-least-once 의 짝:
+ * <ul>
+ *   <li>저장(커밋) 완료 후에만 ack — 커밋 전 ack 는 서버 크래시 시 유실</li>
+ *   <li>중복 event_id 도 accepted=true — false 면 엣지가 dead-letter 로 버린다</li>
+ *   <li>모르는 enum 값도 accepted=true (forward-compat)</li>
+ * </ul>
+ * 저장소 장애 예외 → UNAVAILABLE 매핑은 다음 단계(GrpcExceptionHandler)에서 추가.
+ */
+@Slf4j
+@Service
+public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceImplBase {
+
+    private static final Ack ACCEPTED = Ack.newBuilder().setAccepted(true).build();
+
+    private final EventStore store;
+
+    public EdgeEventGrpcService(EventStore store) {
+        this.store = store;
+    }
+
+    @Override
+    public void sendMetadata(EventDTO request, StreamObserver<Ack> responseObserver) {
+        String problem = EventMapper.validate(request);
+        if (problem != null) {
+            log.warn("rejected event id='{}' camera='{}': {}",
+                    request.getEventId(), request.getCameraId(), problem);
+            responseObserver.onError(
+                    Status.INVALID_ARGUMENT.withDescription(problem).asRuntimeException());
+            return;
+        }
+
+        if (request.getType() == EventType.UNRECOGNIZED) {
+            log.info("event id={} has type={} unknown to this server; storing as-is",
+                    request.getEventId(), request.getTypeValue());
+        }
+
+        boolean inserted = store.saveIfAbsent(EventMapper.toRecord(request));  // 반환 = 커밋 완료
+
+        if (inserted) {
+            log.info("stored event id={} camera={} type={} wall_ms={}",
+                    request.getEventId(), request.getCameraId(),
+                    request.getTypeValue(), request.getWallTimeUnixMs());
+        } else {
+            log.info("duplicate event id={} (already stored) -> ack", request.getEventId());
+        }
+
+        responseObserver.onNext(ACCEPTED);
+        responseObserver.onCompleted();
+    }
+}

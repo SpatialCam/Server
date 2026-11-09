@@ -21,8 +21,16 @@ SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데
 ```bash
 git clone --recurse-submodules git@github.com:SpatialCam/Server.git
 cd Server
-# (TBD: 빌드/실행 명령)
+
+# 로컬 Postgres (Infra compose 전까지 임시)
+docker run -d --name spatialcam-pg -p 5432:5432 \
+  -e POSTGRES_DB=spatialcam -e POSTGRES_USER=spatialcam -e POSTGRES_PASSWORD=spatialcam \
+  postgres:16
+
+./gradlew bootRun        # Flyway 가 스키마 생성 후 gRPC :50051 수신
 ```
+
+환경변수: `DB_URL`, `DB_USER`, `DB_PASSWORD`, `GRPC_PORT` (기본값은 `application.yml`).
 
 > `proto/` 는 [SpatialCam/Proto](https://github.com/SpatialCam/Proto) 를 git submodule 로 가져옴.
 > 의존 서비스(Postgres, MinIO 등)는 [SpatialCam/Infra](https://github.com/SpatialCam/Infra) 의 docker-compose 사용.
