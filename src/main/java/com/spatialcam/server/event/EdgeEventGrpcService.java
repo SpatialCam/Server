@@ -1,5 +1,6 @@
 package com.spatialcam.server.event;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -20,19 +21,18 @@ import io.grpc.stub.StreamObserver;
  *   <li>중복 event_id 도 accepted=true — false 면 엣지가 dead-letter 로 버린다</li>
  *   <li>모르는 enum 값도 accepted=true (forward-compat)</li>
  * </ul>
- * 저장소 장애 예외 → UNAVAILABLE 매핑은 다음 단계(GrpcExceptionHandler)에서 추가.
+ * <p>저장소 예외는 여기서 잡지 않는다. 그대로 던지면
+ * {@link com.spatialcam.server.grpc.TransientStorageExceptionHandler} 가 일시 장애를
+ * UNAVAILABLE 로 바꾼다. 예외가 나면 onNext(ack) 에 도달하지 않으므로 "커밋 실패 = ack 없음" 이 보장된다.
  */
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceImplBase {
 
     private static final Ack ACCEPTED = Ack.newBuilder().setAccepted(true).build();
 
     private final EventStore store;
-
-    public EdgeEventGrpcService(EventStore store) {
-        this.store = store;
-    }
 
     @Override
     public void sendMetadata(EventDTO request, StreamObserver<Ack> responseObserver) {
