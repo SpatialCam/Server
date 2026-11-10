@@ -1,0 +1,45 @@
+# 로컬 개발용 의존 서비스: Postgres + S3 호환 오브젝트 스토리지(MinIO).
+# 서버는 호스트에서 실행 (./gradlew bootRun 또는 IntelliJ) — 코드 수정 후 재시작이 이미지 빌드보다 빠르다.
+#
+#   docker compose up -d        # 기동
+#   docker compose down         # 정지 (데이터 유지)
+#   docker compose down -v      # 정지 + 데이터 초기화
+name: spatialcam
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: spatialcam
+      POSTGRES_USER: spatialcam
+      POSTGRES_PASSWORD: spatialcam
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spatialcam -d spatialcam"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  s3:
+    # 공식 minio/minio 이미지는 2026-09 Docker Hub 에서 삭제됨 → Chainguard 가 소스로 빌드하는 MinIO.
+    # 무료로는 latest 태그만 제공 → 처음 받은 뒤 digest 로 고정할 것 (README "S3 이미지 고정").
+    # 서버는 S3 API 만 쓰므로 다른 S3 호환 서버로 바꿔도 이 블록만 고치면 된다.
+    image: cgr.dev/chainguard/minio@sha256:fb893e36fc369d41e92f678b17ec27378fa5bf0576aeef7ac15460c13629ab5a
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+    # 이미지 기본 사용자(65532)는 root 소유로 생성되는 named volume(/data)에 쓸 수 없다. 로컬 개발 전용 설정.
+    user: "0:0"
+    environment:
+      MINIO_ROOT_USER: spatialcam              # = application.properties spatialcam.s3.access-key 기본값
+      MINIO_ROOT_PASSWORD: spatialcam-secret   # = spatialcam.s3.secret-key 기본값 (8자 이상)
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # 웹 객체 브라우저 (http://localhost:9001)
+    volumes:
+      - s3data:/data
+
+volumes:
+  pgdata:
+  s3data:

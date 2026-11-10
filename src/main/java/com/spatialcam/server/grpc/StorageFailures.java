@@ -4,6 +4,8 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.RecoverableDataAccessException;
 import org.springframework.dao.TransientDataAccessException;
 
+import com.spatialcam.server.storage.ObjectStorageException;
+
 import java.sql.SQLException;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLTransientException;
@@ -20,8 +22,11 @@ import java.util.List;
  * {@link DataAccessResourceFailureException} 인데, 이 클래스는 Spring 분류상
  * NonTransient DataAccessResourceException 의 하위다. "재시도해도 같은 결과" 라는 Spring 의 관점은
  * 한 요청 안에서의 재시도를 말하는 것이고, 엣지의 무기한 backoff 재시도 관점에서는 가장 대표적인 일시 장애다.
+ *
+ * 오브젝트 스토리지 실패({@link ObjectStorageException})는 정의상 일시 장애 — 이유는 그 클래스 주석.
+ * 클립 수신기(StreamVideoClip)는 스트림 콜백 안에서 직접 onError 로 응답하므로 같은 분류를 직접 호출한다 → public.
  */
-final class StorageFailures {
+public final class StorageFailures {
     /**
      * 일시 장애로 보는 SQLState 접두어 (PostgreSQL Appendix A, SQL 표준 class 기준).
      * Spring 이 번역하지 못해 Uncategorized 로 감싼 경우를 위한 보조 판정.
@@ -37,10 +42,13 @@ final class StorageFailures {
 
     private StorageFailures() {}
 
-    static boolean isTransient(Throwable failure) {
+    public static boolean isTransient(Throwable failure) {
         Throwable c = failure;
 
         for(int depth = 0; c != null && depth < MAX_CAUSE_DEPTH; depth++, c = c.getCause()) {
+            if(c instanceof ObjectStorageException) {             // S3 네트워크/타임아웃/5xx/설정 오류
+                return true;
+            }
             if(c instanceof TransientDataAccessException        // 락 타임아웃, 쿼리 타임아웃
                 || c instanceof RecoverableDataAccessException  // 연결 재수립 후 성공 가능
                 || c instanceof DataAccessResourceFailureException){ // DB 다운, 커넥션 획득 실패

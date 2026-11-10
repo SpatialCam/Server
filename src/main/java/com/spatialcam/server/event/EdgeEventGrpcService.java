@@ -5,9 +5,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import com.spatialcam.edge.event.v1.Ack;
+import com.spatialcam.edge.event.v1.ClipChunk;
 import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
 import com.spatialcam.edge.event.v1.EventDTO;
 import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.server.clip.ClipReceiver;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
@@ -24,6 +26,8 @@ import io.grpc.stub.StreamObserver;
  * <p>저장소 예외는 여기서 잡지 않는다. 그대로 던지면
  * {@link com.spatialcam.server.grpc.TransientStorageExceptionHandler} 가 일시 장애를
  * UNAVAILABLE 로 바꾼다. 예외가 나면 onNext(ack) 에 도달하지 않으므로 "커밋 실패 = ack 없음" 이 보장된다.
+ *
+ * <p>StreamVideoClip(client-streaming)은 스트림마다 {@link ClipReceiver} 가 만든 수신기에 맡긴다.
  */
 @Slf4j
 @Service
@@ -33,6 +37,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
     private static final Ack ACCEPTED = Ack.newBuilder().setAccepted(true).build();
 
     private final EventStore store;
+    private final ClipReceiver clipReceiver;
 
     @Override
     public void sendMetadata(EventDTO request, StreamObserver<Ack> responseObserver) {
@@ -62,5 +67,10 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
 
         responseObserver.onNext(ACCEPTED);
         responseObserver.onCompleted();
+    }
+
+    @Override
+    public StreamObserver<ClipChunk> streamVideoClip(StreamObserver<Ack> responseObserver) {
+        return clipReceiver.open(responseObserver);
     }
 }

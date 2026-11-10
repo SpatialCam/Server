@@ -1,6 +1,6 @@
 # Server
 
-SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데이터를 받고, 영상은 MinIO, 메타는 PostgreSQL, 벡터는 Pinecone 에 저장. 모바일/웹 클라이언트에 REST 로 제공.
+SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데이터를 받고, 영상은 S3 호환 오브젝트 스토리지(로컬 MinIO), 메타는 PostgreSQL, 벡터는 Pinecone 에 저장. 모바일/웹 클라이언트에 REST 로 제공.
 
 ## 기술 스택
 
@@ -8,7 +8,7 @@ SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데
 - gRPC (Edge 수신)
 - REST (클라이언트 제공)
 - PostgreSQL (메타데이터)
-- MinIO (영상 객체 스토리지)
+- S3 호환 오브젝트 스토리지 (영상 클립·대표 프레임) — 서버는 S3 API(AWS SDK v2)만 사용, 로컬은 MinIO
 - Pinecone (벡터 검색 / RAG)
 
 ## 사전 요구사항
@@ -22,18 +22,32 @@ SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데
 git clone --recurse-submodules git@github.com:SpatialCam/Server.git
 cd Server
 
-# 로컬 Postgres (Infra compose 전까지 임시)
-docker run -d --name spatialcam-pg -p 5432:5432 \
-  -e POSTGRES_DB=spatialcam -e POSTGRES_USER=spatialcam -e POSTGRES_PASSWORD=spatialcam \
-  postgres:16
-
-./gradlew bootRun        # Flyway 가 스키마 생성 후 gRPC :50051 수신
+docker compose up -d     # Postgres :5432 + MinIO(S3) :9000 (객체 브라우저 :9001)
+./gradlew bootRun        # Flyway 스키마 생성 → gRPC :50051 수신. 버킷은 첫 사용 시 자동 생성
+./gradlew test           # Testcontainers 가 Postgres/MinIO 를 따로 띄움 (Docker 필요)
 ```
 
-환경변수: `DB_URL`, `DB_USER`, `DB_PASSWORD`, `GRPC_PORT` (기본값은 `application.properties`).
+환경변수 (기본값은 `application.properties`):
+
+| 변수 | 기본값 |
+|---|---|
+| `DB_URL` / `DB_USER` / `DB_PASSWORD` | `jdbc:postgresql://localhost:5432/spatialcam` / `spatialcam` / `spatialcam` |
+| `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` | `http://localhost:9000` / `spatialcam` / `spatialcam-secret` / `spatialcam` |
+| `GRPC_PORT` | `50051` |
+
+### S3 이미지 고정
+
+공식 `minio/minio` 이미지는 2026-09 Docker Hub 에서 삭제됐다. `compose.yaml` 은 Chainguard 가 소스로 빌드하는
+`cgr.dev/chainguard/minio` 를 쓰는데, 무료로는 `latest` 태그만 있다. 처음 받은 뒤 digest 로 고정한다:
+
+```bash
+docker pull cgr.dev/chainguard/minio:latest
+docker inspect --format '{{index .RepoDigests 0}}' cgr.dev/chainguard/minio:latest
+# 출력(cgr.dev/chainguard/minio@sha256:...)을 compose.yaml 의 image: 에 넣는다
+```
 
 > `proto/` 는 [SpatialCam/Proto](https://github.com/SpatialCam/Proto) 를 git submodule 로 가져옴.
-> 의존 서비스(Postgres, MinIO 등)는 [SpatialCam/Infra](https://github.com/SpatialCam/Infra) 의 docker-compose 사용.
+> 로컬 의존 서비스는 이 레포의 `compose.yaml`. 배포 구성은 [SpatialCam/Infra](https://github.com/SpatialCam/Infra) 로 옮길 예정.
 
 ## 관련 저장소
 

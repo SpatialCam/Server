@@ -1,0 +1,204 @@
+package com.spatialcam.server.clip;
+
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import com.google.protobuf.ByteString;
+import com.spatialcam.edge.event.v1.Ack;
+import com.spatialcam.edge.event.v1.ClipChunk;
+import com.spatialcam.edge.event.v1.ClipHeader;
+import com.spatialcam.server.grpc.StorageFailures;
+
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * 클립 스트림 1개의 수신 상태 기계. 첫 메시지 = header, 이후 data 조각.
+ *
+ * <pre>
+ *   [대기] --header--> [수신 중] --data*--> [수신 중] --onCompleted--> 검증 → 커밋 → ack
+ *      \--data--> 거부        \--header--> 거부        \--onError(취소/끊김)--> 정리만
+ * </pre>
+ *
+ * <p>받는 대로 디스크(스테이징 파일)에 쓰고, 스트림이 끝나 바이트 수가 맞을 때만 오브젝트
+ * 스토리지에 올린다. 메모리 사용은 클립 크기와 무관하게 일정하고, 불완전한 스트림이
+ * 오브젝트를 만들 경로가 아예 없다(multipart abort 처리 불필요).
+ *
+ * <p>gRPC 는 한 스트림의 콜백(onNext/onError/onCompleted)을 순차 호출하므로 동기화가 필요 없다.
+ */
+@Slf4j
+final class ClipUploadObserver implements StreamObserver<ClipChunk> {
+
+    static final String STAGING_PREFIX = "clip-";
+
+    private static final Ack ACCEPTED = Ack.newBuilder().setAccepted(true).build();
+
+    private final ClipIngest ingest;
+    private final Path stagingDir;
+    private final long maxBytes;
+    private final StreamObserver<Ack> response;
+
+    private ClipHeader header;
+    private Path staged;
+    private OutputStream out;
+    private long received;
+    private boolean done;   // 응답을 이미 보냈거나 클라이언트가 끊음 → 이후 콜백 무시
+
+    ClipUploadObserver(ClipIngest ingest, Path stagingDir, long maxBytes, StreamObserver<Ack> response) {
+        this.ingest = ingest;
+        this.stagingDir = stagingDir;
+        this.maxBytes = maxBytes;
+        this.response = response;
+    }
+
+    @Override
+    public void onNext(ClipChunk chunk) {
+        if (done) {
+            return;
+        }
+        try {
+            switch (chunk.getPartCase()) {
+                case HEADER -> onHeader(chunk.getHeader());
+                case DATA -> onData(chunk.getData());
+                // 엣지가 새 part 종류를 먼저 추가한 경우: 무시 (data 바이트 수 검증에는 영향 없음)
+                case PART_NOT_SET -> log.debug("ignoring unknown clip chunk part (event_id={})", eventId());
+            }
+        } catch (IOException e) {
+            // 스테이징 디스크 쓰기 실패(디스크 가득 등) = 클립 문제가 아니라 서버 자원 문제 → 엣지 재시도
+            log.warn("clip staging write failed (event_id={}): {}", eventId(), e.getMessage());
+            fail(Status.UNAVAILABLE.withDescription("clip staging failed").withCause(e));
+        }
+    }
+
+    private void onHeader(ClipHeader h) throws IOException {
+        if (header != null) {
+            reject("header sent twice");
+            return;
+        }
+        if (h.getEventId().isBlank()) {
+            reject("event_id is empty");
+            return;
+        }
+        if (h.getTotalBytes() <= 0) {
+            reject("total_bytes must be > 0, got " + h.getTotalBytes());
+            return;
+        }
+        if (h.getTotalBytes() > maxBytes) {
+            reject("total_bytes " + h.getTotalBytes() + " exceeds limit " + maxBytes);
+            return;
+        }
+        header = h;
+        staged = Files.createTempFile(stagingDir, STAGING_PREFIX, ".part");
+        out = new BufferedOutputStream(Files.newOutputStream(staged));
+    }
+
+    private void onData(ByteString data) throws IOException {
+        if (header == null) {
+            reject("data before header");
+            return;
+        }
+        received += data.size();
+        if (received > header.getTotalBytes()) {
+            // 끝까지 기다리지 않고 바로 끊는다 — 상한을 속인 스트림이 디스크를 채우지 못하게
+            reject("received " + received + " bytes, more than total_bytes " + header.getTotalBytes());
+            return;
+        }
+        data.writeTo(out);
+    }
+
+    /** 클라이언트 취소 / deadline 초과 / 연결 끊김. 응답할 상대가 없으니 정리만 한다. */
+    @Override
+    public void onError(Throwable t) {
+        if (!done) {
+            log.info("clip stream aborted by client (event_id={}, {}/{} bytes): {}",
+                    eventId(), received, header == null ? "?" : header.getTotalBytes(),
+                    Status.fromThrowable(t).getCode());
+        }
+        done = true;
+        cleanup();
+    }
+
+    @Override
+    public void onCompleted() {
+        if (done) {
+            return;
+        }
+        if (header == null) {
+            reject("stream ended without header");
+            return;
+        }
+        try {
+            out.close();   // 버퍼를 디스크로 — 이후 업로드가 파일 전체를 읽는다
+            out = null;
+        } catch (IOException e) {
+            fail(Status.UNAVAILABLE.withDescription("clip staging failed").withCause(e));
+            return;
+        }
+        if (received != header.getTotalBytes()) {
+            reject("received " + received + " bytes, total_bytes says " + header.getTotalBytes());
+            return;
+        }
+
+        try {
+            boolean first = ingest.commit(header, staged);   // 오브젝트 → 행 (반환 = 커밋 완료)
+            log.info("{} clip event_id={} camera={} {} bytes {}",
+                    first ? "stored" : "replaced (retransmit)", header.getEventId(),
+                    header.getCameraId(), received, header.getContentType());
+            done = true;
+            response.onNext(ACCEPTED);
+            response.onCompleted();
+        } catch (RuntimeException e) {
+            // 스트림 콜백 안에서 직접 응답한다(예외를 던져 전역 핸들러에 맡기지 않음) → 같은 분류를 여기서 적용
+            if (StorageFailures.isTransient(e)) {
+                log.warn("clip commit failed transiently (event_id={}) -> UNAVAILABLE: {}",
+                        header.getEventId(), e.getMessage());
+                fail(Status.UNAVAILABLE.withDescription("storage temporarily unavailable").withCause(e));
+            } else {
+                log.error("clip commit failed (event_id={})", header.getEventId(), e);
+                fail(Status.INTERNAL.withDescription("clip commit failed").withCause(e));
+            }
+        } finally {
+            cleanup();
+        }
+    }
+
+    /** 재전송해도 고쳐지지 않는 결함 → INVALID_ARGUMENT (엣지 dead-letter). */
+    private void reject(String why) {
+        log.warn("rejected clip (event_id={}): {}", eventId(), why);
+        fail(Status.INVALID_ARGUMENT.withDescription(why));
+    }
+
+    private void fail(Status status) {
+        done = true;
+        cleanup();
+        response.onError(status.asRuntimeException());
+    }
+
+    /** 몇 번 불려도 안전. 스테이징 파일은 성공·실패·취소 모든 경로에서 지워진다. */
+    private void cleanup() {
+        if (out != null) {
+            try {
+                out.close();
+            } catch (IOException ignored) {
+                // 지울 파일이므로 무시
+            }
+            out = null;
+        }
+        if (staged != null) {
+            try {
+                Files.deleteIfExists(staged);
+            } catch (IOException e) {
+                log.warn("could not delete staging file {}: {}", staged, e.getMessage());
+            }
+            staged = null;
+        }
+    }
+
+    private String eventId() {
+        return header == null ? "?" : header.getEventId();
+    }
+}
