@@ -1,0 +1,118 @@
+package com.spatialcam.server.unknown;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.spatialcam.edge.event.v1.EventDTO;
+import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.storage.ObjectStorageException;
+import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+
+/**
+ * Unknown 스냅샷을 events.raw 에서 꺼내 오브젝트 스토리지로 옮긴다.
+ *
+ * <p><b>왜 수신 경로에서 바로 올리지 않나</b>: 엣지 메타 전송은 FIFO(맨 앞 이벤트가 성공해야 다음으로)다.
+ * 수신 중에 업로드하면 스토리지 장애 동안 Unknown 이벤트가 UNAVAILABLE 로 큐 맨 앞에 묶여
+ * 뒤의 모든 이벤트가 멈춘다. 원본 JPEG 는 이미 events.raw 에 커밋돼 있으므로, 수신은 DB 만으로 끝내고
+ * 업로드는 여기서 비동기·재시도한다 — 메타 수신이 스토리지 가용성과 무관해진다.
+ *
+ * <p>같은 감지를 수신 직후 트리거와 주기 sweep 이 동시에 처리해도 안전하다:
+ * 같은 키 덮어쓰기 + 같은 값으로 상태 갱신이라 결과가 같다.
+ */
+@Slf4j
+@Component
+public class SnapshotMaterializer {
+
+    private static final int SWEEP_BATCH = 50;
+
+    private final UnknownStore unknowns;
+    private final ObjectStorage storage;
+
+    // 업로드 전용 스레드 1개 — Unknown 은 드문 사건이라 직렬 처리로 충분하고, 스토리지 장애 시
+    // 동시에 수십 개 요청이 타임아웃을 기다리며 스레드를 붙잡는 일이 없다. 자동 설정 executor 에 의존하지 않음.
+    private final ExecutorService uploader = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "snapshot-uploader");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public SnapshotMaterializer(UnknownStore unknowns, ObjectStorage storage) {
+        this.unknowns = unknowns;
+        this.storage = storage;
+    }
+
+    /** 수신 직후 호출 - 요청 스레드를 막지 않음. 실패하면 다음 sweep이 다시 함 */
+    public void trigger(String eventId){
+        try{
+            uploader.execute(()->materializeQuietly(eventId));
+        } catch (RejectedExecutionException e){
+            // 종료 중 - pending으로 남아 다음 기동의 sweep이 처리
+        }
+    }
+
+    @PreDestroy
+    void shutdown(){
+        uploader.shutdownNow();
+    }
+
+    /** 주기 재시도: 스토리지 장애 동안 쌓인 것, 서버 재시작 전 못 끝낸 것, 백필된 것 */
+    @Scheduled(initialDelayString = "${spatialcam.unknown.snapshot-retry-ms:30000}",
+                fixedDelayString = "${spatialcam.unknown.snapshot-retry-ms:30000}")
+    public void sweep(){
+        List<String> pending = unknowns.findPendingSnapshots(SWEEP_BATCH);
+        for(String eventId : pending){
+            if(!materializeQuietly(eventId)){
+                return; // 스토리지가 죽어 있으면 나머지도 실패 - 다음 주기에
+            }
+        }
+    }
+
+    /** @return false = 스토리지 일시 장애 (재시도 대상) */
+    boolean materializeQuietly(String eventId){
+        try{
+            materialize(eventId);
+            return true;
+        }catch (ObjectStorageException e){
+            log.warn("snapshot upload deffered (event_id={}): {}", eventId, e.getMessage());
+            return false;
+        }catch (RuntimeException e){
+            // DB 일시 장애 등 - pending 으로 남아 다음 sweep에서 다시
+            log.warn("snapshot materialize failed (event_id={}): {}", eventId, e.toString());
+            return false;
+        }
+    }
+
+    void materialize(String eventId){
+        byte[] raw = unknowns.loadRawEvent(eventId).orElse(null);
+        if(raw == null){
+            log.warn("snapshot source missing (event_id={}) - no events row", eventId);
+            unknowns.markSnapshotAbsent(eventId);
+            return;
+        }
+        ByteString jpeg;
+        try{
+            jpeg = EventDTO.parseFrom(raw).getUnknown().getSnapshotJpeg();
+        }catch (InvalidProtocolBufferException e){
+            log.warn("snapshot source unreadable (event_id={}): {}", eventId, e.getMessage());
+            unknowns.markSnapshotAbsent(eventId);
+            return;
+        }
+        if(jpeg.isEmpty()){
+            unknowns.markSnapshotAbsent(eventId); // 엣지가 crop 인코딩에 실패한 경우 등
+            return;
+        }
+
+        String key = "snapshots/" + eventId + ".jpg";
+        storage.put(key, jpeg.toByteArray(), "image/jpeg");
+        unknowns.markSnapshotStored(eventId, key);
+        log.info("snapshot stored event_id={} ({} bytes)", eventId, jpeg.size());
+    }
+
+}

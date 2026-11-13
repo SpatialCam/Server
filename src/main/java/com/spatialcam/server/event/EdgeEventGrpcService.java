@@ -10,6 +10,7 @@ import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
 import com.spatialcam.edge.event.v1.EventDTO;
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.clip.ClipReceiver;
+import com.spatialcam.server.unknown.UnknownIngest;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
@@ -27,6 +28,8 @@ import io.grpc.stub.StreamObserver;
  * {@link com.spatialcam.server.grpc.TransientStorageExceptionHandler} 가 일시 장애를
  * UNAVAILABLE 로 바꾼다. 예외가 나면 onNext(ack) 에 도달하지 않으므로 "커밋 실패 = ack 없음" 이 보장된다.
  *
+ * <p>UnknownDetected 이벤트는 저장 후 {@link UnknownIngest} 가 후보 목록에 올린다(ack 전, DB 만 — 스냅샷 업로드는 비동기).
+ *
  * <p>StreamVideoClip(client-streaming)은 스트림마다 {@link ClipReceiver} 가 만든 수신기에 맡긴다.
  */
 @Slf4j
@@ -38,6 +41,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
 
     private final EventStore store;
     private final ClipReceiver clipReceiver;
+    private final UnknownIngest unknownIngest;
 
     @Override
     public void sendMetadata(EventDTO request, StreamObserver<Ack> responseObserver) {
@@ -64,6 +68,9 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
         } else {
             log.info("duplicate event id={} (already stored) -> ack", request.getEventId());
         }
+
+        // 중복이어도 호출: events 만 커밋되고 죽었던 경우를 재전송이 메운다 (내부 INSERT 도 멱등)
+        unknownIngest.onEventStored(request);
 
         responseObserver.onNext(ACCEPTED);
         responseObserver.onCompleted();
