@@ -49,12 +49,19 @@ dependencies {
 	// 오브젝트 스토리지: 벤더 SDK(minio-java)가 아니라 S3 API 클라이언트 — 백엔드 교체 시 코드 변경 없음
 	implementation 'software.amazon.awssdk:s3'
 
+	// REST API (웹 대시보드·앱용, 8080). gRPC 는 Netty(50051)에 그대로 — grpc-netty 를 빼지 않는 한 서블릿으로 옮겨가지 않는다
+	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+	// JWT: Spring Security 의 resource server 지원(Nimbus) — 서명·검증을 직접 구현하지 않는다
+	implementation 'org.springframework.boot:spring-boot-starter-security-oauth2-resource-server'
+
 	testImplementation 'org.springframework.boot:spring-boot-starter-flyway-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-grpc-server-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-jdbc-test'
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
 	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testImplementation 'org.testcontainers:testcontainers-postgresql'
+	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+	testImplementation 'org.springframework.boot:spring-boot-starter-security-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 
 	implementation 'com.google.protobuf:protobuf-java-util'
