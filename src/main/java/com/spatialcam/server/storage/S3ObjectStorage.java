@@ -1,19 +1,20 @@
 package com.spatialcam.server.storage;
 
-import java.nio.file.Path;
-
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
-
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
+
+import java.nio.file.Path;
 
 /**
  * S3 API 구현. MinIO / SeaweedFS / Garage / AWS S3 어디에 붙어도 같은 코드.
@@ -28,6 +29,7 @@ public class S3ObjectStorage implements ObjectStorage {
 
     private final S3Client s3;
     private final S3Properties props;
+    private final S3Presigner presigner;
 
     private volatile boolean bucketReady;
 
@@ -59,6 +61,15 @@ public class S3ObjectStorage implements ObjectStorage {
         } catch (SdkException e) {
             throw new ObjectStorageException("put failed: " + key, e);
         }
+    }
+
+    @Override
+    public String downloadUrl(String key) {
+        return presigner.presignGetObject(GetObjectPresignRequest.builder()
+                        .signatureDuration(props.downloadUrlTtl())
+                        .getObjectRequest(b -> b.bucket(props.bucket()).key(key))
+                        .build())
+                .url().toString();
     }
 
     private PutObjectRequest request(String key, String contentType) {

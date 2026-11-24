@@ -1,0 +1,259 @@
+package com.spatialcam.server.profile;
+
+import com.spatialcam.server.S3TestcontainersConfiguration;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.unknown.UnknownDetection;
+import com.spatialcam.server.unknown.UnknownStore;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.web.client.RestClient;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
+
+/**
+ * 프로필 REST API 통합 테스트: 실제 Tomcat + Postgres + S3 호환 스토리지, 로그인 토큰으로 호출.
+ * 테스트마다 카메라 id 를 새로 써서 version 이 1 부터 시작한다(테스트 간 간섭 없음).
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spring.grpc.server.port=0",
+        "spatialcam.auth.admin-password=" + ProfileApiTests.PASSWORD,
+        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY="
+})
+@Import({TestcontainersConfiguration.class, S3TestcontainersConfiguration.class})
+class ProfileApiTests {
+
+    static final String PASSWORD = "profile-test-password";
+
+    @Value("${local.server.port}")
+    int port;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    UnknownStore unknownStore;
+
+    @Autowired
+    ObjectStorage storage;
+
+    private RestClient http;
+    private String camera;
+
+    @BeforeEach
+    void setUp() {
+        RestClient anonymous = RestClient.builder().baseUrl("http://localhost:" + port)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
+        String token = (String) anonymous.post().uri("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", "admin", "password", PASSWORD))
+                .retrieve().body(Map.class).get("access_token");
+        http = anonymous.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token).build();
+        camera = "cam-" + UUID.randomUUID();
+    }
+
+    // ---------------------------------------------------------------- 인증
+
+    @Test
+    void apiRequiresToken() {
+        int status = RestClient.builder().baseUrl("http://localhost:" + port)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build()
+                .get().uri("/api/unknowns").retrieve().toBodilessEntity().getStatusCode().value();
+        assertThat(status).isEqualTo(401);
+    }
+
+    // ---------------------------------------------------------------- 후보 목록
+
+    @Test
+    void unassignedUnknownIsListedWithDownloadableSnapshot() throws Exception {
+        byte[] jpeg = randomBytes(1_500);
+        String id = seedUnknown("unknown-3", jpeg);
+
+        Map<String, Object> item = unknowns().stream()
+                .filter(u -> id.equals(u.get("eventId"))).findFirst().orElseThrow();
+
+        assertThat(item).containsEntry("localId", "unknown-3").containsEntry("cameraId", camera);
+        // 브라우저가 하듯 presigned URL 로 서버를 거치지 않고 스토리지에서 직접 받는다
+        HttpResponse<byte[]> res = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create((String) item.get("snapshotUrl"))).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertThat(res.statusCode()).isEqualTo(200);
+        assertThat(res.body()).isEqualTo(jpeg);
+    }
+
+    // ---------------------------------------------------------------- 등록 (파편 병합)
+
+    @Test
+    void registeringMergesFragmentsIntoOneProfile() {
+        String a = seedUnknown("unknown-3", randomBytes(100));
+        String b = seedUnknown("unknown-7", randomBytes(100));
+
+        ResponseEntity<Map> res = post("/api/profiles", Map.of("name", " 엄마 ", "unknownEventIds", List.of(a, b)));
+
+        assertThat(res.getStatusCode().value()).isEqualTo(201);
+        assertThat(res.getHeaders().getLocation()).hasPath("/api/profiles/" + res.getBody().get("profileId"));
+        assertThat(res.getBody()).containsEntry("name", "엄마").containsEntry("cameraId", camera);
+        assertThat((List<String>) res.getBody().get("localIds")).containsExactly("unknown-3", "unknown-7");
+        assertThat(version(res)).isEqualTo(1);
+        // 등록된 Unknown 은 후보 목록에서 빠진다
+        assertThat(unknowns()).extracting(u -> u.get("eventId")).doesNotContain(a, b);
+        // 대표 임베딩: 512-d 단위벡터
+        float[] e = embeddingOf((String) res.getBody().get("profileId"));
+        assertThat(e).hasSize(512);
+        assertThat(Embeddings.norm(e)).isCloseTo(1.0, within(1e-4));
+    }
+
+    @Test
+    void anUnknownCanBelongToOnlyOneProfile() {
+        String a = seedUnknown("unknown-1", randomBytes(100));
+        assertThat(post("/api/profiles", Map.of("name", "A", "unknownEventIds", List.of(a)))
+                .getStatusCode().value()).isEqualTo(201);
+
+        assertThat(post("/api/profiles", Map.of("name", "B", "unknownEventIds", List.of(a)))
+                .getStatusCode().value()).isEqualTo(409);
+    }
+
+    @Test
+    void concurrentRegistrationsOfTheSameUnknownHaveExactlyOneWinner() {
+        String a = seedUnknown("unknown-2", randomBytes(100));
+
+        // 두 요청이 동시에 같은 Unknown 을 등록 — 행 잠금 때문에 한쪽만 성공해야 한다
+        CompletableFuture<Integer> first = CompletableFuture.supplyAsync(() ->
+                post("/api/profiles", Map.of("name", "X", "unknownEventIds", List.of(a))).getStatusCode().value());
+        CompletableFuture<Integer> second = CompletableFuture.supplyAsync(() ->
+                post("/api/profiles", Map.of("name", "Y", "unknownEventIds", List.of(a))).getStatusCode().value());
+
+        assertThat(List.of(first.join(), second.join())).containsExactlyInAnyOrder(201, 409);
+        assertThat(jdbc.sql("select count(*) from profiles where camera_id = ?").param(camera)
+                .query(Integer.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    void invalidRequestsAreRejected() {
+        String a = seedUnknown("unknown-4", randomBytes(100));
+        String otherCamera = seedUnknownOn("cam-other-" + UUID.randomUUID(), "unknown-4", randomBytes(100));
+
+        assertThat(post("/api/profiles", Map.of("name", "", "unknownEventIds", List.of(a)))
+                .getStatusCode().value()).isEqualTo(400);                                   // 빈 이름
+        assertThat(post("/api/profiles", Map.of("name", "A", "unknownEventIds", List.of(a, otherCamera)))
+                .getStatusCode().value()).isEqualTo(400);                                   // 카메라 혼합
+        assertThat(post("/api/profiles", Map.of("name", "A", "unknownEventIds", List.of("no-such-event")))
+                .getStatusCode().value()).isEqualTo(404);                                   // 없는 Unknown
+        // 실패한 요청은 아무것도 남기지 않는다 (트랜잭션 롤백)
+        assertThat(unknowns()).extracting(u -> u.get("eventId")).contains(a, otherCamera);
+    }
+
+    // ---------------------------------------------------------------- 변경마다 version 증가
+
+    @Test
+    void renameAttachAndDeleteEachBumpTheCameraVersion() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String b = seedUnknown("unknown-9", randomBytes(100));
+        ResponseEntity<Map> created = post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a)));
+        String id = (String) created.getBody().get("profileId");
+        assertThat(version(created)).isEqualTo(1);
+
+        ResponseEntity<Map> renamed = http.patch().uri("/api/profiles/" + id)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("name", "아버지"))
+                .retrieve().toEntity(Map.class);
+        assertThat(renamed.getBody()).containsEntry("name", "아버지");
+        assertThat(version(renamed)).isEqualTo(2);
+
+        ResponseEntity<Map> attached = post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(b)));
+        assertThat((List<String>) attached.getBody().get("localIds")).containsExactly("unknown-5", "unknown-9");
+        assertThat(version(attached)).isEqualTo(3);
+
+        int deleted = http.delete().uri("/api/profiles/" + id).retrieve().toBodilessEntity().getStatusCode().value();
+        assertThat(deleted).isEqualTo(204);
+
+        // tombstone: 목록에서는 빠지지만 행은 남아 version 4 로 삭제를 기록한다. 식별 정보는 지워진다.
+        assertThat(profiles()).extracting(p -> p.get("profileId")).doesNotContain(id);
+        Map<String, Object> row = jdbc.sql("""
+                        select deleted, name, version, embedding is null as no_embedding from profiles
+                        where profile_id = ?""").param(id).query().singleRow();
+        assertThat(row).containsEntry("deleted", true).containsEntry("version", 4L)
+                .containsEntry("no_embedding", true);
+        assertThat(row.get("name")).isNull();
+        assertThat(jdbc.sql("select count(*) from unknowns where profile_id = ? and embedding is not null")
+                .param(id).query(Integer.class).single()).isZero();
+        // 삭제된 프로필은 더 바꿀 수 없다
+        assertThat(http.patch().uri("/api/profiles/" + id).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", "x")).retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(404);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private String seedUnknown(String localId, byte[] jpeg) {
+        return seedUnknownOn(camera, localId, jpeg);
+    }
+
+    /** 4a 수신 경로가 남기는 상태를 직접 만든다: unknowns 행 + 스토리지의 스냅샷. */
+    private String seedUnknownOn(String cameraId, String localId, byte[] jpeg) {
+        String eventId = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        Random r = new Random(eventId.hashCode());
+        for (int i = 0; i < embedding.length; i++) {
+            embedding[i] = (float) r.nextGaussian();
+        }
+        unknownStore.insertIfAbsent(new UnknownDetection(eventId, cameraId, localId,
+                Instant.now(), embedding, -1f, null));
+        String key = "snapshots/" + eventId + ".jpg";
+        storage.put(key, jpeg, "image/jpeg");
+        unknownStore.markSnapshotStored(eventId, key);
+        return eventId;
+    }
+
+    private List<Map<String, Object>> unknowns() {
+        return http.get().uri("/api/unknowns?limit=200").retrieve().body(List.class);
+    }
+
+    private List<Map<String, Object>> profiles() {
+        return http.get().uri("/api/profiles").retrieve().body(List.class);
+    }
+
+    private ResponseEntity<Map> post(String uri, Map<String, Object> body) {
+        return http.post().uri(uri).contentType(MediaType.APPLICATION_JSON).body(body)
+                .retrieve().toEntity(Map.class);
+    }
+
+    private static long version(ResponseEntity<Map> res) {
+        return ((Number) res.getBody().get("version")).longValue();
+    }
+
+    private float[] embeddingOf(String profileId) {
+        Float[] boxed = jdbc.sql("select embedding from profiles where profile_id = ?").param(profileId)
+                .query((rs, n) -> (Float[]) rs.getArray(1).getArray()).single();
+        float[] values = new float[boxed.length];
+        for (int i = 0; i < boxed.length; i++) {
+            values[i] = boxed[i];
+        }
+        return values;
+    }
+
+    private static byte[] randomBytes(int n) {
+        byte[] b = new byte[n];
+        new Random(n).nextBytes(b);
+        return b;
+    }
+}
