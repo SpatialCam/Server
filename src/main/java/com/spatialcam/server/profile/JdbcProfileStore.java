@@ -1,0 +1,264 @@
+package com.spatialcam.server.profile;
+
+import java.sql.Array;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import org.springframework.jdbc.core.SqlParameterValue;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.core.support.AbstractSqlTypeValue;
+import org.springframework.stereotype.Repository;
+
+import lombok.RequiredArgsConstructor;
+
+@Repository
+@RequiredArgsConstructor
+public class JdbcProfileStore implements ProfileStore {
+
+    private static final String PROFILE_SELECT = """
+            select p.profile_id, p.camera_id, p.name, p.snapshot_key, p.version, p.created_at, p.updated_at,
+                   coalesce(array_agg(distinct u.local_id) filter (where u.local_id is not null), '{}') as local_ids
+            from profiles p
+            left join unknowns u on u.profile_id = p.profile_id
+            where not p.deleted
+            """;
+
+    private final JdbcClient jdbc;
+
+    @Override
+    public List<UnknownCandidate> listUnassignedUnknowns(int limit) {
+        return jdbc.sql("""
+                        select event_id, camera_id, local_id, detected_at, snapshot_key,
+                               best_score, best_profile_id, profile_id
+                        from unknowns
+                        where profile_id is null
+                        order by detected_at desc
+                        limit :limit
+                        """)
+                .param("limit", limit)
+                .query((rs, n) -> candidate(rs, new float[0]))
+                .list();
+    }
+
+    @Override
+    public List<UnknownCandidate> lockUnknowns(Collection<String> eventIds) {
+        // order by 가 for update 보다 먼저 적용된다 (LockRows 노드가 Sort 위) → 행을 항상 event_id 순으로 잠근다.
+        // 없으면 실행계획(bitmap scan 등)에 따라 잠금 순서가 요청마다 달라질 수 있고, {a,b} 와 {b,a} 를
+        // 동시에 등록하면 서로를 기다리는 교착 → Postgres 가 한쪽을 40P01 로 죽여 409 가 아니라 500 이 된다.
+        return jdbc.sql("""
+                        select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
+                               best_score, best_profile_id, profile_id
+                        from unknowns
+                        where event_id in (:ids)
+                        order by event_id
+                        for update
+                        """)
+                .param("ids", eventIds)
+                .query((rs, n) -> candidate(rs, readReal(rs.getArray("embedding"))))
+                .list();
+    }
+
+    @Override
+    public Optional<String> lockProfileCamera(String profileId) {
+        return jdbc.sql("select camera_id from profiles where profile_id = :id and not deleted for update")
+                .param("id", profileId)
+                .query(String.class)
+                .optional();
+    }
+
+    @Override
+    public long nextVersion(String cameraId) {
+        return jdbc.sql("""
+                        insert into camera_profile_versions (camera_id, version) values (:camera, 1)
+                        on conflict (camera_id) do update set version = camera_profile_versions.version + 1
+                        returning version
+                        """)
+                .param("camera", cameraId)
+                .query(Long.class)
+                .single();
+    }
+
+    @Override
+    public void insertProfile(String profileId, String cameraId, String name,
+                              float[] embedding, String snapshotKey, long version) {
+        jdbc.sql("""
+                        insert into profiles (profile_id, camera_id, name, embedding, snapshot_key, version)
+                        values (:id, :camera, :name, :embedding, :snapshot, :version)
+                        """)
+                .param("id", profileId)
+                .param("camera", cameraId)
+                .param("name", name)
+                .param("embedding", realArray(embedding))
+                .param("snapshot", snapshotKey, Types.VARCHAR)
+                .param("version", version)
+                .update();
+    }
+
+    @Override
+    public int assignUnknowns(Collection<String> eventIds, String profileId) {
+        return jdbc.sql("""
+                        update unknowns set profile_id = :profile
+                        where event_id in (:ids) and profile_id is null
+                        """)
+                .param("profile", profileId)
+                .param("ids", eventIds)
+                .update();
+    }
+
+    @Override
+    public List<UnknownCandidate> unknownsOf(String profileId) {
+        return jdbc.sql("""
+                        select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
+                               best_score, best_profile_id, profile_id
+                        from unknowns
+                        where profile_id = :profile
+                        order by detected_at desc
+                        """)
+                .param("profile", profileId)
+                .query((rs, n) -> candidate(rs, readReal(rs.getArray("embedding"))))
+                .list();
+    }
+
+    @Override
+    public void updateName(String profileId, String name, long version) {
+        jdbc.sql("update profiles set name = :name, version = :version, updated_at = now() where profile_id = :id")
+                .param("name", name)
+                .param("version", version)
+                .param("id", profileId)
+                .update();
+    }
+
+    @Override
+    public void updateRepresentation(String profileId, float[] embedding, String snapshotKey, long version) {
+        jdbc.sql("""
+                        update profiles set embedding = :embedding, snapshot_key = :snapshot,
+                                            version = :version, updated_at = now()
+                        where profile_id = :id
+                        """)
+                .param("embedding", realArray(embedding))
+                .param("snapshot", snapshotKey, Types.VARCHAR)
+                .param("version", version)
+                .param("id", profileId)
+                .update();
+    }
+
+    @Override
+    public void markDeleted(String profileId, long version) {
+        jdbc.sql("""
+                        update profiles set deleted = true, name = null, embedding = null, snapshot_key = null,
+                                            version = :version, updated_at = now()
+                        where profile_id = :id
+                        """)
+                .param("version", version)
+                .param("id", profileId)
+                .update();
+        // 사람을 식별하는 특징 벡터는 서버 어디에도 남기지 않는다 (감지 기록·스냅샷은 이벤트 이력으로 남음)
+        jdbc.sql("update unknowns set embedding = null where profile_id = :id")
+                .param("id", profileId)
+                .update();
+    }
+
+    @Override
+    public Optional<Profile> findProfile(String profileId) {
+        return jdbc.sql(PROFILE_SELECT + " and p.profile_id = :id group by p.profile_id")
+                .param("id", profileId)
+                .query((rs, n) -> profile(rs))
+                .optional();
+    }
+
+    @Override
+    public List<Profile> listProfiles() {
+        return jdbc.sql(PROFILE_SELECT + " group by p.profile_id order by p.created_at")
+                .query((rs, n) -> profile(rs))
+                .list();
+    }
+
+    @Override
+    public Map<String, String> namesOf(Collection<String> profileIds) {
+        Map<String, String> names = new HashMap<>();
+        if (profileIds.isEmpty()) {
+            return names;
+        }
+        jdbc.sql("select profile_id, name from profiles where profile_id in (:ids) and not deleted")
+                .param("ids", profileIds)
+                .query(rs -> {
+                    names.put(rs.getString("profile_id"), rs.getString("name"));
+                });
+        return names;
+    }
+
+    // ------------------------------------------------------------------ 매핑
+
+    private static UnknownCandidate candidate(ResultSet rs, float[] embedding) throws SQLException {
+        float best = rs.getFloat("best_score");
+        boolean bestMissing = rs.wasNull();   // wasNull 은 '직전에 읽은 컬럼' 기준 — 다른 컬럼을 읽기 전에 확인
+        return new UnknownCandidate(
+                rs.getString("event_id"),
+                rs.getString("camera_id"),
+                rs.getString("local_id"),
+                instant(rs, "detected_at"),
+                rs.getString("snapshot_key"),
+                embedding,
+                bestMissing ? -1f : best,
+                rs.getString("best_profile_id"),
+                rs.getString("profile_id"));
+    }
+
+    private static Profile profile(ResultSet rs) throws SQLException {
+        String[] localIds = (String[]) rs.getArray("local_ids").getArray();
+        return new Profile(
+                rs.getString("profile_id"),
+                rs.getString("camera_id"),
+                rs.getString("name"),
+                rs.getString("snapshot_key"),
+                rs.getLong("version"),
+                Arrays.asList(localIds),
+                instant(rs, "created_at"),
+                instant(rs, "updated_at"));
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime t = rs.getObject(column, OffsetDateTime.class);
+        return t == null ? null : t.toInstant();
+    }
+
+    /** real[] → float[]. pgjdbc 는 float4[] 를 Float[] 로 돌려준다. null 이면 길이 0. */
+    private static float[] readReal(Array array) throws SQLException {
+        if (array == null) {
+            return new float[0];
+        }
+        Object[] boxed = (Object[]) array.getArray();
+        float[] values = new float[boxed.length];
+        for (int i = 0; i < boxed.length; i++) {
+            values[i] = ((Number) boxed[i]).floatValue();
+        }
+        return values;
+    }
+
+    /** float[] → real[] (JDBC 표준 createArrayOf, JdbcUnknownStore 와 같은 방식). 비면 SQL NULL. */
+    private static SqlParameterValue realArray(float[] values) {
+        if (values == null || values.length == 0) {
+            return new SqlParameterValue(Types.ARRAY, null);
+        }
+        Float[] boxed = new Float[values.length];
+        for (int i = 0; i < values.length; i++) {
+            boxed[i] = values[i];
+        }
+        return new SqlParameterValue(Types.ARRAY, new AbstractSqlTypeValue() {
+            @Override
+            protected Object createTypeValue(Connection con, int sqlType, String typeName) throws SQLException {
+                return con.createArrayOf("float4", boxed);
+            }
+        });
+    }
+}

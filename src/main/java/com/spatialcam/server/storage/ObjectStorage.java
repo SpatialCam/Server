@@ -14,4 +14,11 @@ public interface ObjectStorage {
     void put(String key, Path file, String contentType);
 
     void put(String key, byte[] bytes, String contentType);
+
+    /**
+     *  브라우저가 서버를 거치지 않고 직접 내려받을 수 있는 시간 제한 URL (presigned GET)
+     *  로컬 서명 계산이라 스토리지에 접속하지 않고, 스토리지 장애와 무관하게 만들어짐
+     *  영상 seek에 필요한 HTTP Range 요청도 스토리지가 그대로 처리
+     */
+    String downloadUrl(String key);
 }

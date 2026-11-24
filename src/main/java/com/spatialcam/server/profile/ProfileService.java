@@ -1,0 +1,233 @@
+package com.spatialcam.server.profile;
+
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import com.spatialcam.server.common.ConflictException;
+import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.common.NotFoundException;
+import com.spatialcam.server.storage.ObjectStorage;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * 프로필 업무 계층 (REQ-02 "사용자가 이름 입력"). 컨트롤러는 이 클래스만 안다 — 저장소(ProfileStore)와
+ * 오브젝트 스토리지(ObjectStorage)는 이 아래에 숨는다.
+ *
+ * <p>모든 변경은 version 을 하나 먹는다 → 5단계 엣지 동기화의 원본.
+ *
+ * <p><b>여기는 트랜잭션을 쓴다</b> (gRPC 수신은 단일 문장 auto-commit 이었다): 등록 하나가
+ * 프로필 생성 + Unknown 연결 + version 증가라는 여러 행 변경이고, 일부만 반영되면 안 되기 때문이다.
+ * 컨트롤러는 이 메서드가 반환한(= 커밋된) 뒤에 응답한다.
+ *
+ * <p>잠금 순서: 프로필 → Unknown(event_id 순) → 카메라 version 카운터. 남이 쥐고 있을 수 있는 잠금
+ * (프로필·Unknown)은 항상 카운터보다 먼저 잡는다. 예외 하나 — {@link #delete} 는 카운터 뒤에 자기 프로필에
+ * 묶인 Unknown 을 갱신한다. 그 행에 닿는 다른 경로는 (1) attach: 같은 프로필 잠금에서 먼저 막히고,
+ * (2) register/attach(다른 프로필): 잠근 뒤 409 로 끝나 카운터를 요청하지 않는다. 따라서 대기 사이클이 없다.
+ *
+ * <p>로그에는 이름을 남기지 않는다 — 삭제(tombstone)가 DB 에서 이름을 지워도 로그 파일에는 남기 때문.
+ * 추적은 profileId 로 한다.
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class ProfileService {
+
+    static final int MAX_NAME_LENGTH = 50;
+    static final int MAX_UNKNOWNS_PER_REQUEST = 50;
+    static final int MAX_CANDIDATE_LIMIT = 200;
+
+    private final ProfileStore store;
+    private final ObjectStorage storage;
+
+    // ------------------------------------------------------------------ 조회
+
+    /** 아직 이름이 없는 후보, 최근 감지부터. limit 은 1..MAX_CANDIDATE_LIMIT 로 자른다. */
+    @Transactional(readOnly = true)
+    public List<CandidateResult> listCandidates(int limit) {
+        int bounded = Math.max(1, Math.min(limit, MAX_CANDIDATE_LIMIT));   // Math.clamp 는 Java 21 — toolchain 17
+        List<UnknownCandidate> unknowns = store.listUnassignedUnknowns(bounded);
+        // 제안 이름을 한 번에 조회 (행마다 조회하는 N+1 회피)
+        Map<String, String> names = store.namesOf(unknowns.stream()
+                .map(UnknownCandidate::bestProfileId).filter(Objects::nonNull).distinct().toList());
+        return unknowns.stream().map(u -> toCandidateResult(u, names)).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public List<ProfileResult> list() {
+        return store.listProfiles().stream().map(this::toProfileResult).toList();
+    }
+
+    // ------------------------------------------------------------------ 변경
+
+    /**
+     * 이름 등록. 트랙 파편화로 한 사람이 여러 Unknown(unknown-3, unknown-7 …)으로 갈라졌으면 한 번에 묶는다.
+     */
+    @Transactional
+    public ProfileResult register(String name, List<String> unknownEventIds) {
+        String cleanName = validName(name);
+        Set<String> ids = validIds(unknownEventIds);
+
+        List<UnknownCandidate> unknowns = lockAvailableUnknowns(ids);
+        Set<String> cameras = unknowns.stream().map(UnknownCandidate::cameraId).collect(Collectors.toSet());
+        if (cameras.size() > 1) {
+            // 프로필은 엣지 갤러리 하나에 속한다 (동기화가 camera_id 단위)
+            throw new InvalidRequestException("unknowns from different cameras cannot be merged: " + cameras);
+        }
+        String cameraId = cameras.iterator().next();
+
+        long version = store.nextVersion(cameraId);
+        String profileId = "p-" + UUID.randomUUID();
+        store.insertProfile(profileId, cameraId, cleanName,
+                Embeddings.meanDirection(unknowns), latestSnapshot(unknowns), version);
+        assign(ids, profileId);
+
+        log.info("profile registered id={} camera={} from {} unknown(s) v{}",
+                profileId, cameraId, ids.size(), version);
+        return reload(profileId);
+    }
+
+    /** 이미 등록된 사람이 새 Unknown 으로 다시 잡힌 경우(엣지 갤러리 초기화 등) 기존 프로필에 붙인다. */
+    @Transactional
+    public ProfileResult attach(String profileId, List<String> unknownEventIds) {
+        Set<String> ids = validIds(unknownEventIds);
+        String cameraId = store.lockProfileCamera(profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+
+        List<UnknownCandidate> unknowns = lockAvailableUnknowns(ids);
+        for (UnknownCandidate u : unknowns) {
+            if (!u.cameraId().equals(cameraId)) {
+                throw new InvalidRequestException("unknown " + u.eventId() + " is from camera " + u.cameraId()
+                        + ", profile belongs to " + cameraId);
+            }
+        }
+
+        long version = store.nextVersion(cameraId);
+        assign(ids, profileId);
+        List<UnknownCandidate> all = store.unknownsOf(profileId);   // 새로 붙인 것 포함
+        store.updateRepresentation(profileId, Embeddings.meanDirection(all), latestSnapshot(all), version);
+
+        log.info("profile {} attached {} unknown(s) v{}", profileId, ids.size(), version);
+        return reload(profileId);
+    }
+
+    @Transactional
+    public ProfileResult rename(String profileId, String name) {
+        String cleanName = validName(name);
+        String cameraId = store.lockProfileCamera(profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        long version = store.nextVersion(cameraId);
+        store.updateName(profileId, cleanName, version);
+        log.info("profile {} renamed v{}", profileId, version);
+        return reload(profileId);
+    }
+
+    /**
+     * tombstone 삭제. 행을 지우지 않는 이유: 엣지는 "since_version 이후 변경" 만 묻는다 — 행이 사라지면
+     * 삭제가 변경분에 잡히지 않아 엣지 갤러리에 그 사람이 영원히 남는다(개인정보).
+     */
+    @Transactional
+    public void delete(String profileId) {
+        String cameraId = store.lockProfileCamera(profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        long version = store.nextVersion(cameraId);
+        store.markDeleted(profileId, version);
+        log.info("profile {} deleted (tombstone) v{}", profileId, version);
+    }
+
+    // ------------------------------------------------------------------ 규칙
+
+    /** 잠근 뒤 검사: 없으면 404, 이미 다른 프로필에 묶였으면 409. 잠금 덕분에 검사와 연결 사이에 끼어들 수 없다. */
+    private List<UnknownCandidate> lockAvailableUnknowns(Set<String> ids) {
+        List<UnknownCandidate> unknowns = store.lockUnknowns(ids);
+        if (unknowns.size() != ids.size()) {
+            Set<String> found = unknowns.stream().map(UnknownCandidate::eventId).collect(Collectors.toSet());
+            Set<String> missing = new LinkedHashSet<>(ids);
+            missing.removeAll(found);
+            throw new NotFoundException("unknown not found: " + missing);
+        }
+        List<String> taken = unknowns.stream().filter(u -> u.profileId() != null)
+                .map(UnknownCandidate::eventId).toList();
+        if (!taken.isEmpty()) {
+            throw new ConflictException("already assigned to a profile: " + taken);
+        }
+        return unknowns;
+    }
+
+    private void assign(Set<String> ids, String profileId) {
+        int assigned = store.assignUnknowns(ids, profileId);
+        if (assigned != ids.size()) {
+            // 잠금 아래서는 일어나지 않아야 한다 — 일어나면 트랜잭션 전체를 되돌린다
+            throw new ConflictException("unknowns changed concurrently, retry");
+        }
+    }
+
+    private static String latestSnapshot(List<UnknownCandidate> unknowns) {
+        return unknowns.stream()
+                .filter(u -> u.snapshotKey() != null)
+                .max((a, b) -> a.detectedAt().compareTo(b.detectedAt()))
+                .map(UnknownCandidate::snapshotKey)
+                .orElse(null);
+    }
+
+    private static String validName(String name) {
+        if (name == null || name.isBlank()) {
+            throw new InvalidRequestException("name is required");
+        }
+        String trimmed = name.strip();
+        if (trimmed.length() > MAX_NAME_LENGTH) {
+            throw new InvalidRequestException("name must be at most " + MAX_NAME_LENGTH + " characters");
+        }
+        return trimmed;
+    }
+
+    private static Set<String> validIds(List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            throw new InvalidRequestException("unknownEventIds is required");
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (String id : ids) {
+            if (id == null || id.isBlank()) {
+                throw new InvalidRequestException("unknownEventIds must not contain blanks");
+            }
+            unique.add(id);
+        }
+        if (unique.size() > MAX_UNKNOWNS_PER_REQUEST) {
+            throw new InvalidRequestException("at most " + MAX_UNKNOWNS_PER_REQUEST + " unknowns per request");
+        }
+        return unique;
+    }
+
+    // ------------------------------------------------------------------ 결과 변환 (저장 모델 → 서비스 결과)
+
+    /** 방금 쓴 프로필을 다시 읽는다 — localIds(집계)·created_at(now()) 은 DB 가 만든 값이라. */
+    private ProfileResult reload(String profileId) {
+        return toProfileResult(store.findProfile(profileId).orElseThrow());
+    }
+
+    private ProfileResult toProfileResult(Profile p) {
+        return new ProfileResult(p.profileId(), p.cameraId(), p.name(), linkOf(p.snapshotKey()),
+                p.localIds(), p.version(), p.createdAt(), p.updatedAt());
+    }
+
+    private CandidateResult toCandidateResult(UnknownCandidate u, Map<String, String> names) {
+        CandidateResult.Suggestion suggestion = u.bestProfileId() == null || u.bestScore() < 0 ? null
+                : new CandidateResult.Suggestion(u.bestProfileId(), names.get(u.bestProfileId()), u.bestScore());
+        return new CandidateResult(u.eventId(), u.cameraId(), u.localId(), u.detectedAt(),
+                linkOf(u.snapshotKey()), suggestion);
+    }
+
+    /** 저장소 key → 시간 제한 링크. 로컬 서명 계산이라 스토리지에 접속하지 않는다. */
+    private String linkOf(String snapshotKey) {
+        return snapshotKey == null ? null : storage.downloadUrl(snapshotKey);
+    }
+}

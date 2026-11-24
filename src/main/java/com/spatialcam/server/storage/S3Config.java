@@ -9,6 +9,8 @@ import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 @Configuration(proxyBeanMethods = false)
 public class S3Config {
@@ -29,5 +31,20 @@ public class S3Config {
                 // 무응답 스토리지에서 요청 스레드가 기본값(사실상 무제한)만큼 묶이지 않게
                 .overrideConfiguration(o -> o.apiCallTimeout(props.timeout()))
                 .build();
+    }
+
+    /**
+     * presigned URL 서명기. S3Client 와 따로 두는 이유: 서명에 <b>호스트가 포함</b>된다.
+     * 서버용 주소(localhost:9000)로 서명한 URL 의 호스트만 바꿔 치기하면 서명이 깨진다 →
+     * 브라우저가 접속할 주소(public endpoint)로 처음부터 서명한다. 서명은 로컬 계산이라 스토리지에 접속하지 않는다.
+     */
+    @Bean
+    S3Presigner s3Presigner(S3Properties props) {
+        return S3Presigner.builder()
+                .endpointOverride(props.effectivePublicEndpoint())
+                .region(Region.of(props.region()))
+                .credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create(props.accessKey(), props.secretKey())))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build()).build();
     }
 }
