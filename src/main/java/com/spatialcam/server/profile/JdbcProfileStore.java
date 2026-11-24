@@ -52,11 +52,15 @@ public class JdbcProfileStore implements ProfileStore {
 
     @Override
     public List<UnknownCandidate> lockUnknowns(Collection<String> eventIds) {
+        // order by 가 for update 보다 먼저 적용된다 (LockRows 노드가 Sort 위) → 행을 항상 event_id 순으로 잠근다.
+        // 없으면 실행계획(bitmap scan 등)에 따라 잠금 순서가 요청마다 달라질 수 있고, {a,b} 와 {b,a} 를
+        // 동시에 등록하면 서로를 기다리는 교착 → Postgres 가 한쪽을 40P01 로 죽여 409 가 아니라 500 이 된다.
         return jdbc.sql("""
                         select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
                                best_score, best_profile_id, profile_id
                         from unknowns
                         where event_id in (:ids)
+                        order by event_id
                         for update
                         """)
                 .param("ids", eventIds)

@@ -9,42 +9,45 @@ import java.util.Optional;
  * 프로필 영속화 포트. unknowns 의 프로필 연결(profile_id 컬럼)도 여기서 다룬다.
  *
  * <p>쓰기 메서드는 호출자의 트랜잭션 안에서 실행된다는 전제 — {@link ProfileService} 가 경계를 잡는다.
- * "...ForUpdate" 는 행 잠금(SELECT … FOR UPDATE)을 커밋까지 쥔다.
+ * "lock..." 은 행 잠금(SELECT … FOR UPDATE)을 커밋까지 쥔다.
  */
 public interface ProfileStore {
 
-    /** 아직 이름이 없는 후보, 최근 감지부터 */
+    /** 아직 이름이 없는 후보, 최근 감지부터. */
     List<UnknownCandidate> listUnassignedUnknowns(int limit);
 
-
-    /** 해당 Unknown 들을 잠그고 읽음 (embedding 포함). 없는 id는 결과에서 빠짐 */
+    /**
+     * 해당 Unknown 들을 잠그고 읽는다(임베딩 포함). 없는 id 는 결과에서 빠진다.
+     * 구현은 행을 항상 같은 순서(event_id 순)로 잠가야 한다 — 겹치는 집합을 동시에 잠그는 요청끼리 교착하지 않도록.
+     */
     List<UnknownCandidate> lockUnknowns(Collection<String> eventIds);
 
-    /** 삭제되지 않은 프로필을 잠그고 camera_id를 돌려줌 */
+    /** 삭제되지 않은 프로필을 잠그고 camera_id 를 돌려준다. */
     Optional<String> lockProfileCamera(String profileId);
 
-    /** 카메라의 다음 version. 카운터 행 잠금이 커밋까지 유지돼 가튼 카메라 변경을 직렬화 */
+    /** 카메라의 다음 version. 카운터 행 잠금이 커밋까지 유지돼 같은 카메라 변경을 직렬화한다. */
     long nextVersion(String cameraId);
 
-    void insertProfile(String profileId, String cameraId, String name, float[] embedding, String snapshotKey, long verison);
+    void insertProfile(String profileId, String cameraId, String name,
+                       float[] embedding, String snapshotKey, long version);
 
-    /** profile_id가 비어 있는 것만 연결 */
+    /** profile_id 가 비어 있는 것만 연결. @return 연결된 행 수 */
     int assignUnknowns(Collection<String> eventIds, String profileId);
 
-    /** 프로필에 묶인 Unknown들 */
+    /** 프로필에 묶인 Unknown 들 (임베딩 포함, 최근 감지부터). */
     List<UnknownCandidate> unknownsOf(String profileId);
 
     void updateName(String profileId, String name, long version);
 
     void updateRepresentation(String profileId, float[] embedding, String snapshotKey, long version);
 
-    /** tombstone: 이름, 임베딩, 썸네일을 지우고 delete=true. 묶인 Unknown의 임베딛도 지움 */
+    /** tombstone: 이름·임베딩·썸네일을 지우고 deleted=true. 묶인 Unknown 의 임베딩도 지운다. */
     void markDeleted(String profileId, long version);
 
     Optional<Profile> findProfile(String profileId);
 
     List<Profile> listProfiles();
 
-    /** 삭제되지 않은 프로필의 이름 */
+    /** 삭제되지 않은 프로필의 이름. 없는 id 는 맵에 없다. */
     Map<String, String> namesOf(Collection<String> profileIds);
 }

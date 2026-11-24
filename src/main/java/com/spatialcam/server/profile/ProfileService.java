@@ -29,8 +29,13 @@ import lombok.extern.slf4j.Slf4j;
  * 프로필 생성 + Unknown 연결 + version 증가라는 여러 행 변경이고, 일부만 반영되면 안 되기 때문이다.
  * 컨트롤러는 이 메서드가 반환한(= 커밋된) 뒤에 응답한다.
  *
- * <p>잠금 순서는 항상 프로필 → Unknown → 카메라 version 카운터. 카운터를 쥔 채 다른 잠금을 기다리는
- * 경로가 없으므로 교착(deadlock)이 생기지 않는다.
+ * <p>잠금 순서: 프로필 → Unknown(event_id 순) → 카메라 version 카운터. 남이 쥐고 있을 수 있는 잠금
+ * (프로필·Unknown)은 항상 카운터보다 먼저 잡는다. 예외 하나 — {@link #delete} 는 카운터 뒤에 자기 프로필에
+ * 묶인 Unknown 을 갱신한다. 그 행에 닿는 다른 경로는 (1) attach: 같은 프로필 잠금에서 먼저 막히고,
+ * (2) register/attach(다른 프로필): 잠근 뒤 409 로 끝나 카운터를 요청하지 않는다. 따라서 대기 사이클이 없다.
+ *
+ * <p>로그에는 이름을 남기지 않는다 — 삭제(tombstone)가 DB 에서 이름을 지워도 로그 파일에는 남기 때문.
+ * 추적은 profileId 로 한다.
  */
 @Slf4j
 @Service
@@ -86,8 +91,8 @@ public class ProfileService {
                 Embeddings.meanDirection(unknowns), latestSnapshot(unknowns), version);
         assign(ids, profileId);
 
-        log.info("profile registered id={} camera={} name='{}' from {} unknown(s) v{}",
-                profileId, cameraId, cleanName, ids.size(), version);
+        log.info("profile registered id={} camera={} from {} unknown(s) v{}",
+                profileId, cameraId, ids.size(), version);
         return reload(profileId);
     }
 
@@ -122,7 +127,7 @@ public class ProfileService {
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
         long version = store.nextVersion(cameraId);
         store.updateName(profileId, cleanName, version);
-        log.info("profile {} renamed to '{}' v{}", profileId, cleanName, version);
+        log.info("profile {} renamed v{}", profileId, version);
         return reload(profileId);
     }
 

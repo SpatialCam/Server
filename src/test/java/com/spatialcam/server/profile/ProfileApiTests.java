@@ -1,10 +1,19 @@
 package com.spatialcam.server.profile;
 
-import com.spatialcam.server.S3TestcontainersConfiguration;
-import com.spatialcam.server.TestcontainersConfiguration;
-import com.spatialcam.server.storage.ObjectStorage;
-import com.spatialcam.server.unknown.UnknownDetection;
-import com.spatialcam.server.unknown.UnknownStore;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,19 +27,11 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.web.client.RestClient;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Instant;
-import java.util.List;
-import java.util.Map;
-import java.util.Random;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.within;
+import com.spatialcam.server.S3TestcontainersConfiguration;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.unknown.UnknownDetection;
+import com.spatialcam.server.unknown.UnknownStore;
 
 /**
  * 프로필 REST API 통합 테스트: 실제 Tomcat + Postgres + S3 호환 스토리지, 로그인 토큰으로 호출.
@@ -171,6 +172,7 @@ class ProfileApiTests {
         String a = seedUnknown("unknown-5", randomBytes(100));
         String b = seedUnknown("unknown-9", randomBytes(100));
         ResponseEntity<Map> created = post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a)));
+        assertThat(created.getStatusCode().value()).isEqualTo(201);
         String id = (String) created.getBody().get("profileId");
         assertThat(version(created)).isEqualTo(1);
 
@@ -237,7 +239,15 @@ class ProfileApiTests {
                 .retrieve().toEntity(Map.class);
     }
 
+    /**
+     * 응답의 version. 오류 응답(ProblemDetail)에는 version 이 없다 — NPE 대신 상태 코드와 본문을 보여주며 실패하게
+     * 먼저 확인한다 (앞서 404 가 NPE 로 가려졌던 경우).
+     */
     private static long version(ResponseEntity<Map> res) {
+        assertThat(res.getBody())
+                .as("status %s, body %s", res.getStatusCode(), res.getBody())
+                .isNotNull()
+                .containsKey("version");
         return ((Number) res.getBody().get("version")).longValue();
     }
 
