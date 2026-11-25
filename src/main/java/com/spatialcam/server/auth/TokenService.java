@@ -25,6 +25,12 @@ import java.util.List;
 
 @Service
 public class TokenService {
+    /**
+     * 로그인 토큰의 aud. 검증기(JwtConfig)는 이 값이 있는 토큰만 API 에 받아 준다 — 같은 키로 서명하는 다른 용도의
+     * 토큰(4d-1b-2 의 비밀번호 재설정 토큰)이 로그인 토큰으로 쓰이는 것을 막는다.
+     */
+    public static final String ACCESS_AUDIENCE = "spatialcam-api";
+
     private final JwtEncoder encoder;
     private final AuthProperties props;
     private final Clock clock;
@@ -46,6 +52,7 @@ public class TokenService {
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer(props.issuer())
                 .subject(user.username())
+                .audience(List.of(ACCESS_AUDIENCE))
                 .issuedAt(now)
                 .expiresAt(expiredAt)
                 .claim(SecurityConfig.ROLES_CLAIM, List.of(user.role()))

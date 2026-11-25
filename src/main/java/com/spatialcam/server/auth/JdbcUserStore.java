@@ -1,10 +1,14 @@
 package com.spatialcam.server.auth;
 
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Optional;
+
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
-
-import java.util.Optional;
 
 @Repository
 @RequiredArgsConstructor
@@ -28,15 +32,29 @@ public class JdbcUserStore implements UserStore {
     }
 
     @Override
-    public boolean insertIfAbsent(String username, String passwordHash, String role) {
+    public boolean insertIfAbsent(NewUser user) {
         return jdbc.sql("""
-                        insert into users (username, password_hash, role)
-                        values(:username, :passwordHash, :role)
+                        insert into users (username, password_hash, role, privacy_consented_at, credentials_changed_at)
+                        values (:username, :passwordHash, :role, :consentedAt, :credentialsChangedAt)
                         on conflict (username) do nothing
                         """)
-                .param("username", username)
-                .param("passwordHash", passwordHash)
-                .param("role",role)
+                .param("username", user.username())
+                .param("passwordHash", user.passwordHash())
+                .param("role", user.role())
+                .param("consentedAt", utc(user.privacyConsentedAt()), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("credentialsChangedAt", utc(user.credentialsChangedAt()), Types.TIMESTAMP_WITH_TIMEZONE)
                 .update() == 1;
+    }
+
+    @Override
+    public Optional<Instant> credentialsChangedAt(String username) {
+        return jdbc.sql("select credentials_changed_at from users where username = :username")
+                .param("username", username)
+                .query((rs, n) -> rs.getObject("credentials_changed_at", OffsetDateTime.class).toInstant())
+                .optional();
+    }
+
+    private static OffsetDateTime utc(Instant instant) {
+        return instant == null ? null : OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }
 }

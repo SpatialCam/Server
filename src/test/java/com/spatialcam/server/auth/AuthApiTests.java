@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 
@@ -129,6 +131,7 @@ class AuthApiTests {
         Instant past = Instant.now().minus(Duration.ofHours(1));
         String expired = sign(JwtClaimsSet.builder()
                 .issuer("spatialcam-server").subject("admin")
+                .audience(List.of(TokenService.ACCESS_AUDIENCE))   // 실패 이유를 하나로 좁힌다
                 .issuedAt(past).expiresAt(past.plus(Duration.ofMinutes(5)))   // 55분 전 만료 (시계 오차 60 s 초과)
                 .claim("roles", List.of("ADMIN")).build());
 
@@ -140,13 +143,53 @@ class AuthApiTests {
         Instant now = Instant.now();
         String foreign = sign(JwtClaimsSet.builder()
                 .issuer("someone-else").subject("admin")
+                .audience(List.of(TokenService.ACCESS_AUDIENCE))   // 실패 이유를 하나로 좁힌다
                 .issuedAt(now).expiresAt(now.plus(Duration.ofHours(1)))
                 .claim("roles", List.of("ADMIN")).build());
 
         assertThat(me(foreign).getStatusCode().value()).isEqualTo(401);
     }
 
+    @Test
+    void tokenWithoutLoginAudienceIs401() {
+        // 서명·발급자·만료는 모두 정상 — aud 만 없다 (4d-1 이전 토큰, 또는 다른 용도의 토큰)
+        Instant now = Instant.now();
+        String noAudience = sign(JwtClaimsSet.builder()
+                .issuer("spatialcam-server").subject("admin")
+                .issuedAt(now).expiresAt(now.plus(Duration.ofHours(1)))
+                .claim("roles", List.of("ADMIN")).build());
+
+        assertThat(me(noAudience).getStatusCode().value()).isEqualTo(401);
+    }
+
+    @Test
+    void tokenIssuedBeforeCredentialsChangeIs401() {
+        String token = (String) login("admin", ADMIN_PASSWORD).getBody().get("access_token");
+        assertThat(me(token).getStatusCode().value()).isEqualTo(200);
+
+        Instant original = credentialsChangedAt("admin");
+        try {
+            // 비밀번호 재설정(4d-1b-2)이 하는 일을 흉내: 변경 시각을 토큰 발급 이후로
+            setCredentialsChangedAt("admin", Instant.now().plusSeconds(5));
+            assertThat(me(token).getStatusCode().value()).isEqualTo(401);
+        } finally {
+            setCredentialsChangedAt("admin", original);
+        }
+        // 되돌리면 같은 토큰이 다시 통과 — 거부 사유가 정확히 변경 시각 비교였음을 확인
+        assertThat(me(token).getStatusCode().value()).isEqualTo(200);
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private Instant credentialsChangedAt(String username) {
+        return jdbc.sql("select credentials_changed_at from users where username = :u").param("u", username)
+                .query((rs, n) -> rs.getObject(1, OffsetDateTime.class).toInstant()).single();
+    }
+
+    private void setCredentialsChangedAt(String username, Instant at) {
+        jdbc.sql("update users set credentials_changed_at = :at where username = :u")
+                .param("at", OffsetDateTime.ofInstant(at, ZoneOffset.UTC)).param("u", username).update();
+    }
 
     private ResponseEntity<Map> login(String username, String password) {
         return http.post().uri("/api/auth/login")

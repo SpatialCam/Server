@@ -4,6 +4,7 @@ import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.oauth2.jwt.*;
 
@@ -11,6 +12,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.List;
 
 /**
  * 자체 발급 JWT (HS256, 대칭키). 발급과 검증을 이 서버 하나가 다 하므로 공개키 체계(RS256)가 필요 없다.
@@ -45,14 +47,22 @@ public class JwtConfig {
         return new NimbusJwtEncoder(new ImmutableSecret<>(jwtSigningKey));
     }
 
+    /**
+     * 검증 순서: 서명(HS256) → 기본(exp/nbf, 60 s 오차) + iss → aud = 로그인 토큰 → 비밀번호 변경 이후 발급.
+     * aud 검사가 있어야 같은 키로 서명한 다른 용도의 토큰(비밀번호 재설정 토큰)이 API 에 쓰이지 못한다.
+     * aud 가 없는 4d-1 이전 토큰도 여기서 거부된다 — 배포 후 한 번 재로그인.
+     */
     @Bean
-    JwtDecoder jwtDecoder(SecretKey jwtSigningKey, AuthProperties props){
+    JwtDecoder jwtDecoder(SecretKey jwtSigningKey, AuthProperties props, UserStore users){
         NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(jwtSigningKey)
                 .macAlgorithm(MacAlgorithm.HS256)
                 .build();
 
-        // 기본 검증 (exp/nbf, 60 s 오차 허용) + iss 일치
-        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(props.issuer()));
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+                JwtValidators.createDefaultWithIssuer(props.issuer()),
+                new JwtClaimValidator<List<String>>(JwtClaimNames.AUD,
+                        aud -> aud != null && aud.contains(TokenService.ACCESS_AUDIENCE)),
+                new CredentialsNotChangedValidator(users)));
         return decoder;
     }
 }

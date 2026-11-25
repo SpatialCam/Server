@@ -30,19 +30,16 @@ import jakarta.servlet.http.HttpServletResponse;
  *
  * <ul>
  *   <li>진짜 Authorization 헤더가 있으면 손대지 않는다 (헤더 우선, 쿠키 무시) — CSRF 판단 기준과 같다.</li>
- *   <li>로그인·로그아웃에서는 올리지 않는다: 둘 다 공개 경로인데, 무효가 된 쿠키(서버 재시작으로 키가 바뀐 경우 등)를
- *       올리면 resource server 가 401 을 내서 <b>다시 로그인하는 것조차 막힌다</b>.</li>
+ *   <li>공개 인증 경로(로그인·가입·로그아웃, {@link AuthPaths})에서는 올리지 않는다: 무효가 된 쿠키(서버 재시작으로 키가
+ *       바뀐 경우 등)를 올리면 resource server 가 401 을 내서 <b>다시 로그인하는 것조차 막힌다</b>.</li>
  * </ul>
  */
 final class CookieTokenFilter extends OncePerRequestFilter {
 
-    static final String LOGIN_PATH = "/api/auth/login";
-    static final String LOGOUT_PATH = "/api/auth/logout";
-
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        Optional<String> token = hasAuthorizationHeader(request) || isAuthEndpoint(request)
+        Optional<String> token = hasAuthorizationHeader(request) || AuthPaths.readsNoCookie(request)
                 ? Optional.empty()
                 : AuthCookies.read(request);
         chain.doFilter(token.<HttpServletRequest>map(t -> new BearerHeaderRequest(request, t)).orElse(request),
@@ -51,20 +48,6 @@ final class CookieTokenFilter extends OncePerRequestFilter {
 
     static boolean hasAuthorizationHeader(HttpServletRequest request) {
         return request.getHeader(HttpHeaders.AUTHORIZATION) != null;
-    }
-
-    static boolean isLogin(HttpServletRequest request) {
-        return LOGIN_PATH.equals(path(request));
-    }
-
-    private static boolean isAuthEndpoint(HttpServletRequest request) {
-        String path = path(request);
-        return LOGIN_PATH.equals(path) || LOGOUT_PATH.equals(path);
-    }
-
-    /** context path 를 뺀 경로. StrictHttpFirewall 이 ';'·인코딩된 '/' 등을 먼저 거부하므로 단순 비교로 충분. */
-    private static String path(HttpServletRequest request) {
-        return request.getRequestURI().substring(request.getContextPath().length());
     }
 
     /** Authorization 헤더 하나만 덧붙인 요청 (나머지는 원래 요청 그대로). */

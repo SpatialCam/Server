@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.util.List;
 
 /**
+ * POST /api/auth/signup — 가입 (공개). 201, 토큰·쿠키 없음 → 이어서 로그인.
  * POST /api/auth/login  — 토큰 발급 (공개). body 에 토큰 + 대시보드용 HttpOnly 인증 쿠키.
  * POST /api/auth/logout — 인증 쿠키 삭제 (공개, 쿠키로 호출하면 CSRF 토큰 필요).
  * GET  /api/auth/me     — 자격 증명 주인 확인 (인증 필수) + CSRF 토큰 쿠키 발급.
@@ -35,6 +36,23 @@ public class AuthController {
     public record LoginResponse(String access_token, String token_type, long expires_in) {}
 
     public record MeResponse(String username, List<String> roles){
+    }
+
+    /** role 필드는 없다 — 요청에 "role" 이 와도 Jackson 이 무시하고, 서비스는 항상 USER 로 만든다. */
+    public record SignupRequest(String username, String password, Boolean privacyConsent) {
+    }
+
+    public record SignupResponse(String username) {
+    }
+
+    /** 규칙 검사·중복 확인은 서비스가 한다 (위반 → 400, 중복 → 409; ApiExceptionHandler). */
+    @PostMapping("/signup")
+    public ResponseEntity<?> signup(@RequestBody SignupRequest req) {
+        if (req == null) {
+            return problem(HttpStatus.BAD_REQUEST, "request body is required");
+        }
+        auth.signup(req.username(), req.password(), Boolean.TRUE.equals(req.privacyConsent()));
+        return ResponseEntity.status(HttpStatus.CREATED).body(new SignupResponse(req.username()));
     }
 
     /**

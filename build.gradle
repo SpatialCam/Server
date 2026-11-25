@@ -73,6 +73,12 @@ tasks.named('test') {
 	useJUnitPlatform()
 }
 
+// 소스는 UTF-8 (한글 문자열 리터럴 포함 — 비밀번호 정책 테스트). Java 17 javac 의 기본 인코딩은 플랫폼 locale 을
+// 따르므로(UTF-8 기본은 Java 18+), POSIX locale 의 WSL/CI 에서 한글이 깨져 길이 계산이 틀어지지 않게 고정한다.
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+}
+
 // 웹 대시보드(별도 레포 SpatialCam/Dashboard)의 빌드 산출물을 jar 의 static/ 에 넣는다
 // → Spring 이 같은 출처(8080)에서 서빙: CORS 불필요, 쿠키 SameSite=Strict 유효, CSP 를 Spring 이 붙이고 테스트로 검증.
 // 경로가 없으면 대시보드 없이 빌드된다 (API 개발·테스트는 프론트 없이 돌아야 함). 산출물은 이 레포에 커밋하지 않는다.

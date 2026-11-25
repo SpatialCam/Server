@@ -25,6 +25,8 @@ import jakarta.servlet.http.HttpServletRequest;
 
 /**
  * REST API·웹 대시보드 보안 (서블릿, 8080). 엣지 gRPC(Netty, 50051)는 이 필터 체인을 거치지 않는다.
+ * gRPC 쪽에 Spring Boot 가 자동으로 거는 JWT 인증(GrpcServerOAuth2ResourceServerAutoConfiguration)은 application.properties
+ * 에서 의도적으로 제외했다 — 사람용 JWT 는 기기 인증 수단이 아니다. 엣지는 TLS + 기기 자격 증명으로 별도 단계에서 인증한다.
  *
  * <ul>
  *   <li>stateless: 서버에 세션을 두지 않는다 — 요청마다 JWT 만으로 인증 (SRS 확장성 NFR "무상태 아키텍처").
@@ -37,7 +39,7 @@ import jakarta.servlet.http.HttpServletRequest;
  *       SameSite=Strict 가 1차, CSRF 토큰이 2차 방어(심층 방어).</li>
  *   <li>보안 헤더: CSP·Referrer-Policy·Permissions-Policy 를 모든 응답에 붙인다. 기본 헤더(nosniff,
  *       X-Frame-Options: DENY, Cache-Control)는 Spring Security 기본값 유지.</li>
- *   <li>/api/auth/login·logout 만 공개, 나머지 /api/** 는 인증 필수. /api 밖(대시보드 정적 파일)은 공개.</li>
+ *   <li>공개 인증 경로({@link AuthPaths#PUBLIC})만 공개, 나머지 /api/** 는 인증 필수. /api 밖(대시보드 정적 파일)은 공개.</li>
  * </ul>
  */
 @Configuration(proxyBeanMethods = false)
@@ -71,9 +73,7 @@ public class SecurityConfig {
                 // 순서가 핵심: CsrfFilter 가 원래 요청(쿠키)을 검사한 뒤에만 쿠키 → Bearer 헤더 (CookieTokenFilter javadoc)
                 .addFilterAfter(new CookieTokenFilter(), CsrfFilter.class)
                 .authorizeHttpRequests(a -> a
-                        .requestMatchers(HttpMethod.POST,
-                                CookieTokenFilter.LOGIN_PATH,
-                                CookieTokenFilter.LOGOUT_PATH).permitAll()
+                        .requestMatchers(HttpMethod.POST, AuthPaths.publicPaths()).permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
                 // 토큰 없음, 위조, 만료 -> 401 + "WWW-Authenticate: Bearer ..." (RFC 6750) — 헤더든 쿠키든 같은 검증
@@ -86,16 +86,16 @@ public class SecurityConfig {
     }
 
     /**
-     * 쿠키가 자격 증명 역할을 하는 요청: Authorization 헤더 없음 ∧ 인증 쿠키가 실림 ∧ 로그인이 아님.
+     * 쿠키가 자격 증명 역할을 하는 요청: Authorization 헤더 없음 ∧ 인증 쿠키가 실림 ∧ CSRF 면제 경로(로그인·가입)가 아님.
      *
-     * <p>로그인 제외 이유: (1) 무효 쿠키가 남은 상태에서는 아직 CSRF 토큰이 없어 재로그인이 막힌다
-     * (2) 로그인 CSRF(공격자 계정으로 로그인시키기)는 JSON 본문 요구로 이미 막힌다 — 다른 사이트의 HTML form 은
+     * <p>로그인·가입 제외 이유({@link AuthPaths}): (1) 무효 쿠키가 남은 상태에서는 아직 CSRF 토큰이 없어 재로그인·가입이
+     * 막힌다 (2) 로그인 CSRF(공격자 계정으로 로그인시키기)는 JSON 본문 요구로 이미 막힌다 — 다른 사이트의 HTML form 은
      * application/json 을 보낼 수 없고, fetch 로 보내려면 CORS preflight 가 필요한데 허용하지 않는다(→ 415/차단).
      */
     static boolean isCookieCredentialed(HttpServletRequest request) {
         return !CookieTokenFilter.hasAuthorizationHeader(request)
                 && AuthCookies.read(request).isPresent()
-                && !CookieTokenFilter.isLogin(request);
+                && !AuthPaths.csrfExempt(request);
     }
 
     /** XSRF-TOKEN 쿠키: SPA 가 읽어 헤더로 보내야 하므로 HttpOnly 아님. 토큰 자체는 비밀이 아니라 "같은 출처" 증명용. */
