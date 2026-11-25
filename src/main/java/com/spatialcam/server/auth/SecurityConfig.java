@@ -2,28 +2,42 @@ package com.spatialcam.server.auth;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.core.convert.converter.Converter;
 import org.springframework.http.HttpMethod;
-import org.springframework.security.authentication.AbstractAuthenticationToken;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
+import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy;
+import org.springframework.security.web.util.matcher.AndRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
+
+import com.spatialcam.server.storage.S3Properties;
+import com.spatialcam.server.web.ContentSecurityPolicy;
+
+import jakarta.servlet.http.HttpServletRequest;
 
 /**
- * REST API 보안 (서블릿, 8080). 엣지 gRPC(Netty, 50051)는 이 필터 체인을 거치지 않는다.
+ * REST API·웹 대시보드 보안 (서블릿, 8080). 엣지 gRPC(Netty, 50051)는 이 필터 체인을 거치지 않는다.
  *
  * <ul>
- *   <li>stateless: 서버에 세션을 두지 않는다 — 요청마다 토큰만으로 인증 (SRS 확장성 NFR "무상태 아키텍처")</li>
- *   <li>CSRF 비활성: 인증 정보가 쿠키가 아니라 Authorization 헤더에 실리므로 브라우저가 자동으로 붙이지 않는다
- *       → CSRF 공격의 전제(자동 첨부되는 자격 증명)가 없다</li>
- *   <li>/api/auth/login 만 공개, 나머지 /api/** 는 Bearer 토큰 필수. /api 밖(4d 대시보드 정적 파일)은 공개</li>
+ *   <li>stateless: 서버에 세션을 두지 않는다 — 요청마다 JWT 만으로 인증 (SRS 확장성 NFR "무상태 아키텍처").
+ *       쿠키는 세션 id 가 아니라 JWT 를 담는 그릇일 뿐이다.</li>
+ *   <li>자격 증명 두 가지: Authorization: Bearer 헤더(API 클라이언트·테스트) 또는 HttpOnly 인증 쿠키(대시보드).
+ *       헤더가 있으면 헤더만 본다. 쿠키는 CSRF 검사를 통과한 뒤 {@link CookieTokenFilter} 가 헤더로 올려 준다.</li>
+ *   <li>CSRF: <b>쿠키가 자격 증명인 요청에만</b> 적용. 브라우저가 자동으로 붙이는 건 쿠키뿐이라 CSRF 의 전제가
+ *       거기에만 있다. Bearer 헤더 요청은 다른 사이트가 헤더를 붙일 수 없으므로(CORS 미허용) 제외 — 4b 의
+ *       "헤더 인증이라 CSRF 불필요" 판단은 헤더 경로에 대해서는 그대로 유효하다.
+ *       SameSite=Strict 가 1차, CSRF 토큰이 2차 방어(심층 방어).</li>
+ *   <li>보안 헤더: CSP·Referrer-Policy·Permissions-Policy 를 모든 응답에 붙인다. 기본 헤더(nosniff,
+ *       X-Frame-Options: DENY, Cache-Control)는 Spring Security 기본값 유지.</li>
+ *   <li>/api/auth/login·logout 만 공개, 나머지 /api/** 는 인증 필수. /api 밖(대시보드 정적 파일)은 공개.</li>
  * </ul>
  */
 @Configuration(proxyBeanMethods = false)
@@ -33,22 +47,62 @@ public class SecurityConfig {
     static final String ROLES_CLAIM = "roles";
 
     @Bean
-    SecurityFilterChain apiSecurity(HttpSecurity http, JwtDecoder jwtDecoder){
+    SecurityFilterChain apiSecurity(HttpSecurity http, JwtDecoder jwtDecoder, S3Properties s3) {
+        RequestMatcher cookieCredentialed = SecurityConfig::isCookieCredentialed;
         http
-                .csrf(AbstractHttpConfigurer::disable)
+                .csrf(c -> c
+                        // SPA 방식: XSRF-TOKEN 쿠키(JS 가 읽음) 값을 X-XSRF-TOKEN 헤더로 되돌려 보낸다 (Spring Security 7.0+)
+                        .spa()
+                        // spa() 의 저장소와 같지만 SameSite=Strict 를 추가 — spa() 뒤에 둬야 덮어쓴다
+                        .csrfTokenRepository(csrfTokenRepository())
+                        // 검사 대상 = 상태 변경 메서드(POST/PUT/PATCH/DELETE) ∧ 쿠키가 자격 증명인 요청
+                        .requireCsrfProtectionMatcher(new AndRequestMatcher(
+                                CsrfFilter.DEFAULT_CSRF_MATCHER, cookieCredentialed)))
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .httpBasic(AbstractHttpConfigurer::disable)
                 .formLogin(AbstractHttpConfigurer::disable)
+                // 로그아웃은 AuthController 가 쿠키를 지우는 것으로 끝 (서버에 지울 세션이 없다)
                 .logout(AbstractHttpConfigurer::disable)
+                .headers(h -> h
+                        .contentSecurityPolicy(csp -> csp.policyDirectives(
+                                ContentSecurityPolicy.forDashboard(s3.effectivePublicEndpoint())))
+                        .referrerPolicy(r -> r.policy(ReferrerPolicy.NO_REFERRER))
+                        .permissionsPolicyHeader(p -> p.policy("camera=(), microphone=(), geolocation=()")))
+                // 순서가 핵심: CsrfFilter 가 원래 요청(쿠키)을 검사한 뒤에만 쿠키 → Bearer 헤더 (CookieTokenFilter javadoc)
+                .addFilterAfter(new CookieTokenFilter(), CsrfFilter.class)
                 .authorizeHttpRequests(a -> a
-                        .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
+                        .requestMatchers(HttpMethod.POST,
+                                CookieTokenFilter.LOGIN_PATH,
+                                CookieTokenFilter.LOGOUT_PATH).permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
-                // 토큰 없음, 위조, 만료 -> 401 + "WWW-Authenticate: Bearer ..." (RFC 6750)
-                .oauth2ResourceServer(o -> o.jwt(j -> j
-                        .decoder(jwtDecoder)
-                        .jwtAuthenticationConverter(jwtAuthenticationConverter())));
+                // 토큰 없음, 위조, 만료 -> 401 + "WWW-Authenticate: Bearer ..." (RFC 6750) — 헤더든 쿠키든 같은 검증
+                // resolver 는 기본값(헤더) 그대로 — 쿠키를 여기서 읽으면 resource server 가 그 요청을 CSRF 면제로 만든다
+                .oauth2ResourceServer(o -> o
+                        .jwt(j -> j
+                                .decoder(jwtDecoder)
+                                .jwtAuthenticationConverter(jwtAuthenticationConverter())));
         return http.build();
+    }
+
+    /**
+     * 쿠키가 자격 증명 역할을 하는 요청: Authorization 헤더 없음 ∧ 인증 쿠키가 실림 ∧ 로그인이 아님.
+     *
+     * <p>로그인 제외 이유: (1) 무효 쿠키가 남은 상태에서는 아직 CSRF 토큰이 없어 재로그인이 막힌다
+     * (2) 로그인 CSRF(공격자 계정으로 로그인시키기)는 JSON 본문 요구로 이미 막힌다 — 다른 사이트의 HTML form 은
+     * application/json 을 보낼 수 없고, fetch 로 보내려면 CORS preflight 가 필요한데 허용하지 않는다(→ 415/차단).
+     */
+    static boolean isCookieCredentialed(HttpServletRequest request) {
+        return !CookieTokenFilter.hasAuthorizationHeader(request)
+                && AuthCookies.read(request).isPresent()
+                && !CookieTokenFilter.isLogin(request);
+    }
+
+    /** XSRF-TOKEN 쿠키: SPA 가 읽어 헤더로 보내야 하므로 HttpOnly 아님. 토큰 자체는 비밀이 아니라 "같은 출처" 증명용. */
+    private static CookieCsrfTokenRepository csrfTokenRepository() {
+        CookieCsrfTokenRepository repository = CookieCsrfTokenRepository.withHttpOnlyFalse();
+        repository.setCookieCustomizer(cookie -> cookie.sameSite("Strict"));
+        return repository;
     }
 
     private static JwtAuthenticationConverter jwtAuthenticationConverter() {

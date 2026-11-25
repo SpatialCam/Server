@@ -1,11 +1,13 @@
 package com.spatialcam.server.auth;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.web.csrf.CsrfToken;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Duration;
@@ -13,14 +15,18 @@ import java.time.Instant;
 import java.util.List;
 
 /**
- * POST /api/auth/login — 토큰 발급 (공개).
- * GET  /api/auth/me    — 토큰 주인 확인 (Bearer 필수). 대시보드가 저장된 토큰의 유효성을 확인할 때 쓴다.
+ * POST /api/auth/login  — 토큰 발급 (공개). body 에 토큰 + 대시보드용 HttpOnly 인증 쿠키.
+ * POST /api/auth/logout — 인증 쿠키 삭제 (공개, 쿠키로 호출하면 CSRF 토큰 필요).
+ * GET  /api/auth/me     — 자격 증명 주인 확인 (인증 필수) + CSRF 토큰 쿠키 발급.
  */
 @RestController
 @RequiredArgsConstructor
 @RequestMapping("/api/auth")
 public class AuthController {
+    private static final String ROLE_PREFIX = "ROLE_";
+
     private final AuthService auth;
+    private final AuthCookies cookies;
 
     public record LoginRequest(String username, String password) {
     }
@@ -31,24 +37,59 @@ public class AuthController {
     public record MeResponse(String username, List<String> roles){
     }
 
+    /**
+     * body 의 access_token 은 기존 API 클라이언트(Bearer)용으로 유지한다. 대시보드는 쿠키만 쓰고 body 의 토큰은
+     * 버린다(프론트 보안 규칙). 쿠키 Max-Age 는 토큰 남은 수명과 같다 — 둘이 같이 만료된다.
+     */
     @PostMapping("/login")
     public ResponseEntity<?> login(@RequestBody LoginRequest req){
         if(req == null || isBlank(req.username()) || isBlank(req.password())){
             return problem(HttpStatus.BAD_REQUEST, "username and password are required");
         }
         return auth.login(req.username(), req.password())
-                .<ResponseEntity<?>>map(t -> ResponseEntity.ok(new LoginResponse(
-                        t.value(), "Bearer",
-                        Math.max(0, Duration.between(Instant.now(), t.expiresAt()).toSeconds()))))
+                .<ResponseEntity<?>>map(t -> {
+                    long expiresIn = Math.max(0, Duration.between(Instant.now(), t.expiresAt()).toSeconds());
+                    return ResponseEntity.ok()
+                            .header(HttpHeaders.SET_COOKIE,
+                                    cookies.issue(t.value(), Duration.ofSeconds(expiresIn)).toString())
+                            .body(new LoginResponse(t.value(), "Bearer", expiresIn));
+                })
                 // 없는 아이디 / 틀린 비밀번호 구분 없이 같은 응답
                 .orElseGet(() -> problem(HttpStatus.UNAUTHORIZED, "invalid username or password"));
     }
 
-    @GetMapping("/me")
-    public MeResponse me(Authentication authentication){
-        return new MeResponse(authentication.getName(),
-                authentication.getAuthorities().stream().map(GrantedAuthority::getAuthority).toList());
+    /**
+     * 쿠키를 지운다. JWT 는 무상태라 서버에서 토큰 자체를 즉시 폐기할 수는 없다 — 이미 복사된 토큰은 만료(TTL)까지
+     * 유효하다. 브라우저에서는 HttpOnly 라 JS 가 복사할 수 없으므로, 쿠키를 지우면 그 브라우저의 로그인은 끝난다.
+     */
+    @PostMapping("/logout")
+    public ResponseEntity<Void> logout() {
+        return ResponseEntity.noContent()
+                .header(HttpHeaders.SET_COOKIE, cookies.clear().toString())
+                .build();
+    }
 
+    /**
+     * 대시보드는 HttpOnly 쿠키를 읽을 수 없어서, 새로고침 후 로그인 상태를 이 응답으로 안다 (200 = 로그인, 401 = 아님).
+     *
+     * <p>CSRF 토큰은 지연 로딩(deferred)이라 누군가 값을 읽기 전에는 쿠키가 발급되지 않는다. 여기서 읽어서
+     * "me 를 호출하면 XSRF-TOKEN 쿠키가 생긴다"를 대시보드와의 계약으로 만든다 (앱 시작·로그인 직후 호출).
+     */
+    @GetMapping("/me")
+    public MeResponse me(Authentication authentication, CsrfToken csrfToken){
+        csrfToken.getToken();
+        return new MeResponse(authentication.getName(), roles(authentication));
+    }
+
+    /**
+     * 역할(ROLE_*)만. Spring Security 7 은 인증 수단을 기록하는 FactorGrantedAuthority(FACTOR_BEARER 등, MFA 용)를
+     * 권한 목록에 자동으로 넣는다 — 그건 "어떻게 인증했나"이지 역할이 아니고, 클라이언트에 내보낼 이유도 없다.
+     */
+    private static List<String> roles(Authentication authentication) {
+        return authentication.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .filter(a -> a.startsWith(ROLE_PREFIX))
+                .toList();
     }
 
      private static ResponseEntity<ProblemDetail> problem(HttpStatus status, String detail) {

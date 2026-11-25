@@ -72,3 +72,14 @@ dependencies {
 tasks.named('test') {
 	useJUnitPlatform()
 }
+
+// 웹 대시보드(별도 레포 SpatialCam/Dashboard)의 빌드 산출물을 jar 의 static/ 에 넣는다
+// → Spring 이 같은 출처(8080)에서 서빙: CORS 불필요, 쿠키 SameSite=Strict 유효, CSP 를 Spring 이 붙이고 테스트로 검증.
+// 경로가 없으면 대시보드 없이 빌드된다 (API 개발·테스트는 프론트 없이 돌아야 함). 산출물은 이 레포에 커밋하지 않는다.
+// 기본 경로는 두 레포를 같은 부모 디렉터리에 나란히 clone 한 배치. 다른 위치면: ./gradlew bootJar -PdashboardDist=/path/to/dist
+def dashboardDist = layout.projectDirectory.dir(
+		providers.gradleProperty('dashboardDist').orElse('../spatialcam-dashboard/dist'))
+
+tasks.named('processResources') {
+	from(dashboardDist) { into 'static' }
+}

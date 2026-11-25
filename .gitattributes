@@ -1,0 +1,7 @@
+# 기본은 LF — core.autocrlf=true 환경(Windows/WSL)에서도 작업 트리를 LF 로 체크아웃한다.
+# Flyway 는 CRLF 마이그레이션 SQL 을 잘못 파싱해 V5 에서 syntax error 를 냈다.
+* text=auto eol=lf
+
+/gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary
