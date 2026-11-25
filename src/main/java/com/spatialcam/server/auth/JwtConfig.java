@@ -48,7 +48,8 @@ public class JwtConfig {
     }
 
     /**
-     * 검증 순서: 서명(HS256) → 기본(exp/nbf, 60 s 오차) + iss → aud = 로그인 토큰 → 비밀번호 변경 이후 발급.
+     * 검증 순서: 서명(HS256) → 기본(exp/nbf, 60 s 오차) + iss → aud = 로그인 토큰 → uid 있음 → 비밀번호 변경 이후 발급.
+     * uid 가 없는 토큰(4d-1c 이전 발급)은 소유 확인을 할 수 없으므로 여기서 거부 — 컨트롤러까지 가서 실패하지 않게.
      * aud 검사가 있어야 같은 키로 서명한 다른 용도의 토큰(비밀번호 재설정 토큰)이 API 에 쓰이지 못한다.
      * aud 가 없는 4d-1 이전 토큰도 여기서 거부된다 — 배포 후 한 번 재로그인.
      */
@@ -62,6 +63,7 @@ public class JwtConfig {
                 JwtValidators.createDefaultWithIssuer(props.issuer()),
                 new JwtClaimValidator<List<String>>(JwtClaimNames.AUD,
                         aud -> aud != null && aud.contains(TokenService.ACCESS_AUDIENCE)),
+                new JwtClaimValidator<Object>(TokenService.UID_CLAIM, uid -> uid instanceof Number),
                 new CredentialsNotChangedValidator(users)));
         return decoder;
     }

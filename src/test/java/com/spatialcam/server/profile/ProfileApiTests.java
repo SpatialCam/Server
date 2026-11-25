@@ -35,7 +35,11 @@ import com.spatialcam.server.unknown.UnknownStore;
 
 /**
  * 프로필 REST API 통합 테스트: 실제 Tomcat + Postgres + S3 호환 스토리지, 로그인 토큰으로 호출.
- * 테스트마다 카메라 id 를 새로 써서 version 이 1 부터 시작한다(테스트 간 간섭 없음).
+ * 테스트마다 카메라 id 와 사용자를 새로 써서 version 이 1 부터 시작한다(테스트 간 간섭 없음).
+ *
+ * <p>4d-1c: 얼굴 데이터는 카메라 소유자(USER)만 다룬다 → 준비 단계에서 사용자를 가입시키고 카메라를 소유하게 한다.
+ * 소유 관계는 cameras 행을 직접 넣어 만든다(출고·claim API 자체는 CameraTests 가 검증). 남의 데이터 격리는
+ * {@link ProfileOwnershipTests}.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.grpc.server.port=0",
@@ -45,7 +49,7 @@ import com.spatialcam.server.unknown.UnknownStore;
 @Import({TestcontainersConfiguration.class, S3TestcontainersConfiguration.class})
 class ProfileApiTests {
 
-    static final String PASSWORD = "profile-test-password";
+    static final String PASSWORD = "quiet-profile-river";   // 사용자 비밀번호 (19자, 정책 통과)
 
     @Value("${local.server.port}")
     int port;
@@ -60,18 +64,24 @@ class ProfileApiTests {
     ObjectStorage storage;
 
     private RestClient http;
+    private String username;
     private String camera;
 
     @BeforeEach
     void setUp() {
         RestClient anonymous = RestClient.builder().baseUrl("http://localhost:" + port)
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
+        username = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        assertThat(anonymous.post().uri("/api/auth/signup").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", username, "password", PASSWORD, "privacyConsent", true))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
         String token = (String) anonymous.post().uri("/api/auth/login")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("username", "admin", "password", PASSWORD))
+                .body(Map.of("username", username, "password", PASSWORD))
                 .retrieve().body(Map.class).get("access_token");
         http = anonymous.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token).build();
         camera = "cam-" + UUID.randomUUID();
+        own(camera);
     }
 
     // ---------------------------------------------------------------- 인증
@@ -153,7 +163,9 @@ class ProfileApiTests {
     @Test
     void invalidRequestsAreRejected() {
         String a = seedUnknown("unknown-4", randomBytes(100));
-        String otherCamera = seedUnknownOn("cam-other-" + UUID.randomUUID(), "unknown-4", randomBytes(100));
+        String otherCameraId = "cam-other-" + UUID.randomUUID();
+        own(otherCameraId);   // 내 다른 카메라 — 남의 카메라였다면 400(혼합)이 아니라 404(없음)가 된다
+        String otherCamera = seedUnknownOn(otherCameraId, "unknown-4", randomBytes(100));
 
         assertThat(post("/api/profiles", Map.of("name", "", "unknownEventIds", List.of(a)))
                 .getStatusCode().value()).isEqualTo(400);                                   // 빈 이름
@@ -205,6 +217,15 @@ class ProfileApiTests {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /** 이 테스트의 사용자가 cameraId 를 소유한 상태를 만든다 (출고 + claim 이 남기는 상태). */
+    private void own(String cameraId) {
+        jdbc.sql("""
+                        insert into cameras (camera_id, secret_hash, owner_id, claimed_at)
+                        values (:camera, '{noop}unused', (select id from users where username = :user), now())
+                        """)
+                .param("camera", cameraId).param("user", username).update();
+    }
 
     private String seedUnknown(String localId, byte[] jpeg) {
         return seedUnknownOn(camera, localId, jpeg);

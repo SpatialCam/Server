@@ -34,6 +34,10 @@ import lombok.extern.slf4j.Slf4j;
  * 묶인 Unknown 을 갱신한다. 그 행에 닿는 다른 경로는 (1) attach: 같은 프로필 잠금에서 먼저 막히고,
  * (2) register/attach(다른 프로필): 잠근 뒤 409 로 끝나 카운터를 요청하지 않는다. 따라서 대기 사이클이 없다.
  *
+ * <p><b>소유 범위 (4d-1c)</b>: 모든 공개 메서드는 요청자 id(ownerId)를 받고, 그 사용자가 소유한 카메라의 데이터만 다룬다.
+ * 남의 후보·프로필은 "없는 것" 과 같아서 404 — 403 을 주면 그 id 가 존재한다는 사실이 새어 나간다. 소유 확인은 저장소의
+ * 잠금 쿼리 안에서(같은 문장) 이뤄지므로 "확인 후 사용" 사이에 끼어들 틈이 없다.
+ *
  * <p>로그에는 이름을 남기지 않는다 — 삭제(tombstone)가 DB 에서 이름을 지워도 로그 파일에는 남기 때문.
  * 추적은 profileId 로 한다.
  */
@@ -53,18 +57,18 @@ public class ProfileService {
 
     /** 아직 이름이 없는 후보, 최근 감지부터. limit 은 1..MAX_CANDIDATE_LIMIT 로 자른다. */
     @Transactional(readOnly = true)
-    public List<CandidateResult> listCandidates(int limit) {
+    public List<CandidateResult> listCandidates(long ownerId, int limit) {
         int bounded = Math.max(1, Math.min(limit, MAX_CANDIDATE_LIMIT));   // Math.clamp 는 Java 21 — toolchain 17
-        List<UnknownCandidate> unknowns = store.listUnassignedUnknowns(bounded);
-        // 제안 이름을 한 번에 조회 (행마다 조회하는 N+1 회피)
-        Map<String, String> names = store.namesOf(unknowns.stream()
+        List<UnknownCandidate> unknowns = store.listUnassignedUnknowns(ownerId, bounded);
+        // 제안 이름을 한 번에 조회 (행마다 조회하는 N+1 회피). 이름도 내 카메라 범위에서만.
+        Map<String, String> names = store.namesOf(ownerId, unknowns.stream()
                 .map(UnknownCandidate::bestProfileId).filter(Objects::nonNull).distinct().toList());
         return unknowns.stream().map(u -> toCandidateResult(u, names)).toList();
     }
 
     @Transactional(readOnly = true)
-    public List<ProfileResult> list() {
-        return store.listProfiles().stream().map(this::toProfileResult).toList();
+    public List<ProfileResult> list(long ownerId) {
+        return store.listProfiles(ownerId).stream().map(this::toProfileResult).toList();
     }
 
     // ------------------------------------------------------------------ 변경
@@ -73,11 +77,11 @@ public class ProfileService {
      * 이름 등록. 트랙 파편화로 한 사람이 여러 Unknown(unknown-3, unknown-7 …)으로 갈라졌으면 한 번에 묶는다.
      */
     @Transactional
-    public ProfileResult register(String name, List<String> unknownEventIds) {
+    public ProfileResult register(long ownerId, String name, List<String> unknownEventIds) {
         String cleanName = validName(name);
         Set<String> ids = validIds(unknownEventIds);
 
-        List<UnknownCandidate> unknowns = lockAvailableUnknowns(ids);
+        List<UnknownCandidate> unknowns = lockAvailableUnknowns(ownerId, ids);
         Set<String> cameras = unknowns.stream().map(UnknownCandidate::cameraId).collect(Collectors.toSet());
         if (cameras.size() > 1) {
             // 프로필은 엣지 갤러리 하나에 속한다 (동기화가 camera_id 단위)
@@ -98,12 +102,12 @@ public class ProfileService {
 
     /** 이미 등록된 사람이 새 Unknown 으로 다시 잡힌 경우(엣지 갤러리 초기화 등) 기존 프로필에 붙인다. */
     @Transactional
-    public ProfileResult attach(String profileId, List<String> unknownEventIds) {
+    public ProfileResult attach(long ownerId, String profileId, List<String> unknownEventIds) {
         Set<String> ids = validIds(unknownEventIds);
-        String cameraId = store.lockProfileCamera(profileId)
+        String cameraId = store.lockProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
 
-        List<UnknownCandidate> unknowns = lockAvailableUnknowns(ids);
+        List<UnknownCandidate> unknowns = lockAvailableUnknowns(ownerId, ids);
         for (UnknownCandidate u : unknowns) {
             if (!u.cameraId().equals(cameraId)) {
                 throw new InvalidRequestException("unknown " + u.eventId() + " is from camera " + u.cameraId()
@@ -121,9 +125,9 @@ public class ProfileService {
     }
 
     @Transactional
-    public ProfileResult rename(String profileId, String name) {
+    public ProfileResult rename(long ownerId, String profileId, String name) {
         String cleanName = validName(name);
-        String cameraId = store.lockProfileCamera(profileId)
+        String cameraId = store.lockProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
         long version = store.nextVersion(cameraId);
         store.updateName(profileId, cleanName, version);
@@ -136,8 +140,8 @@ public class ProfileService {
      * 삭제가 변경분에 잡히지 않아 엣지 갤러리에 그 사람이 영원히 남는다(개인정보).
      */
     @Transactional
-    public void delete(String profileId) {
-        String cameraId = store.lockProfileCamera(profileId)
+    public void delete(long ownerId, String profileId) {
+        String cameraId = store.lockProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
         long version = store.nextVersion(cameraId);
         store.markDeleted(profileId, version);
@@ -146,9 +150,12 @@ public class ProfileService {
 
     // ------------------------------------------------------------------ 규칙
 
-    /** 잠근 뒤 검사: 없으면 404, 이미 다른 프로필에 묶였으면 409. 잠금 덕분에 검사와 연결 사이에 끼어들 수 없다. */
-    private List<UnknownCandidate> lockAvailableUnknowns(Set<String> ids) {
-        List<UnknownCandidate> unknowns = store.lockUnknowns(ids);
+    /**
+     * 잠근 뒤 검사: 없거나 남의 것이면 404 (구분하지 않음), 이미 다른 프로필에 묶였으면 409.
+     * 잠금 덕분에 검사와 연결 사이에 끼어들 수 없다.
+     */
+    private List<UnknownCandidate> lockAvailableUnknowns(long ownerId, Set<String> ids) {
+        List<UnknownCandidate> unknowns = store.lockUnknowns(ownerId, ids);
         if (unknowns.size() != ids.size()) {
             Set<String> found = unknowns.stream().map(UnknownCandidate::eventId).collect(Collectors.toSet());
             Set<String> missing = new LinkedHashSet<>(ids);

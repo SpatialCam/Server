@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,7 +34,9 @@ import com.spatialcam.server.TestcontainersConfiguration;
 @Import(TestcontainersConfiguration.class)
 class DashboardSecurityTests {
 
-    static final String PASSWORD = "dashboard-test-password";
+    static final String PASSWORD = "dashboard-test-password";            // admin (정책 미적용)
+    /** 4d-1c: 데이터 API(/api/profiles)는 USER 전용 — CSRF 판정용 요청은 가입한 사용자로 보낸다. */
+    static final String USER_PASSWORD = "quiet-dashboard-lake";
     static final String STORAGE = "http://192.168.0.10:9000";
     static final String XSRF_COOKIE = "XSRF-TOKEN";
     static final String XSRF_HEADER = "X-XSRF-TOKEN";
@@ -44,6 +47,7 @@ class DashboardSecurityTests {
     int port;
 
     private RestClient http;
+    private String username;
 
     @BeforeEach
     void client() {
@@ -51,6 +55,10 @@ class DashboardSecurityTests {
                 .baseUrl("http://localhost:" + port)
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { })
                 .build();
+        username = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        assertThat(http.post().uri("/api/auth/signup").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", username, "password", USER_PASSWORD, "privacyConsent", true))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
     }
 
     // ---------------------------------------------------------------- 인증 쿠키
@@ -78,7 +86,7 @@ class DashboardSecurityTests {
                 .retrieve().toBodilessEntity().getStatusCode().value();
 
         assertThat(me.getStatusCode().value()).isEqualTo(200);
-        assertThat(me.getBody()).containsEntry("username", "admin");
+        assertThat(me.getBody()).containsEntry("username", username);
         assertThat(profiles).isEqualTo(200);
     }
 
@@ -95,7 +103,7 @@ class DashboardSecurityTests {
         ResponseEntity<Map> login = http.post().uri("/api/auth/login")
                 .header(HttpHeaders.COOKIE, AuthCookies.NAME + "=not-a-jwt")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("username", "admin", "password", PASSWORD))
+                .body(Map.of("username", username, "password", USER_PASSWORD))
                 .retrieve().toEntity(Map.class);
         assertThat(login.getStatusCode().value()).isEqualTo(200);
     }
@@ -219,7 +227,7 @@ class DashboardSecurityTests {
     private ResponseEntity<Map> login() {
         return http.post().uri("/api/auth/login")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("username", "admin", "password", PASSWORD))
+                .body(Map.of("username", username, "password", USER_PASSWORD))
                 .retrieve().toEntity(Map.class);
     }
 

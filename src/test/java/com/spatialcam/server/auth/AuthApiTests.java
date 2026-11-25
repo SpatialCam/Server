@@ -132,6 +132,7 @@ class AuthApiTests {
         String expired = sign(JwtClaimsSet.builder()
                 .issuer("spatialcam-server").subject("admin")
                 .audience(List.of(TokenService.ACCESS_AUDIENCE))   // 실패 이유를 하나로 좁힌다
+                .claim(TokenService.UID_CLAIM, adminId())
                 .issuedAt(past).expiresAt(past.plus(Duration.ofMinutes(5)))   // 55분 전 만료 (시계 오차 60 s 초과)
                 .claim("roles", List.of("ADMIN")).build());
 
@@ -144,6 +145,7 @@ class AuthApiTests {
         String foreign = sign(JwtClaimsSet.builder()
                 .issuer("someone-else").subject("admin")
                 .audience(List.of(TokenService.ACCESS_AUDIENCE))   // 실패 이유를 하나로 좁힌다
+                .claim(TokenService.UID_CLAIM, adminId())
                 .issuedAt(now).expiresAt(now.plus(Duration.ofHours(1)))
                 .claim("roles", List.of("ADMIN")).build());
 
@@ -156,10 +158,24 @@ class AuthApiTests {
         Instant now = Instant.now();
         String noAudience = sign(JwtClaimsSet.builder()
                 .issuer("spatialcam-server").subject("admin")
+                .claim(TokenService.UID_CLAIM, adminId())
                 .issuedAt(now).expiresAt(now.plus(Duration.ofHours(1)))
                 .claim("roles", List.of("ADMIN")).build());
 
         assertThat(me(noAudience).getStatusCode().value()).isEqualTo(401);
+    }
+
+    @Test
+    void tokenWithoutUidIs401() {
+        // aud·발급자·만료는 정상, uid 만 없다 (4d-1c 이전 토큰) — 소유 확인을 할 수 없으므로 거부
+        Instant now = Instant.now();
+        String noUid = sign(JwtClaimsSet.builder()
+                .issuer("spatialcam-server").subject("admin")
+                .audience(List.of(TokenService.ACCESS_AUDIENCE))
+                .issuedAt(now).expiresAt(now.plus(Duration.ofHours(1)))
+                .claim("roles", List.of("ADMIN")).build());
+
+        assertThat(me(noUid).getStatusCode().value()).isEqualTo(401);
     }
 
     @Test
@@ -180,6 +196,10 @@ class AuthApiTests {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private long adminId() {
+        return jdbc.sql("select id from users where username = 'admin'").query(Long.class).single();
+    }
 
     private Instant credentialsChangedAt(String username) {
         return jdbc.sql("select credentials_changed_at from users where username = :u").param("u", username)

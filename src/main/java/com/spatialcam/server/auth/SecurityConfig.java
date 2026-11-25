@@ -39,7 +39,7 @@ import jakarta.servlet.http.HttpServletRequest;
  *       SameSite=Strict 가 1차, CSRF 토큰이 2차 방어(심층 방어).</li>
  *   <li>보안 헤더: CSP·Referrer-Policy·Permissions-Policy 를 모든 응답에 붙인다. 기본 헤더(nosniff,
  *       X-Frame-Options: DENY, Cache-Control)는 Spring Security 기본값 유지.</li>
- *   <li>공개 인증 경로({@link AuthPaths#PUBLIC})만 공개, /api/admin/** 는 ADMIN, /api/cameras/** 는 USER,
+ *   <li>공개 인증 경로({@link AuthPaths#PUBLIC})만 공개, /api/admin/** 는 ADMIN, /api/cameras·unknowns·profiles 는 USER,
  *       나머지 /api/** 는 인증 필수. /api 밖(대시보드 정적 파일)은 공개.</li>
  * </ul>
  */
@@ -79,6 +79,9 @@ public class SecurityConfig {
                         // (운영자는 카메라를 소유하지 않는다 → 얼굴 데이터 접근 경로가 생기지 않는다, 4d-1c 에서 마저 막음)
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
                         .requestMatchers("/api/cameras", "/api/cameras/**").hasRole("USER")
+                        // 얼굴 데이터(후보·프로필)는 카메라 소유자만 — 운영자 계정으로는 볼 수 없다 (최소 권한)
+                        .requestMatchers("/api/unknowns", "/api/unknowns/**",
+                                "/api/profiles", "/api/profiles/**").hasRole("USER")
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
                 // 토큰 없음, 위조, 만료 -> 401 + "WWW-Authenticate: Bearer ..." (RFC 6750) — 헤더든 쿠키든 같은 검증

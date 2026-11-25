@@ -39,6 +39,8 @@ public class TokenService {
     public static final String RESET_AUDIENCE = "spatialcam-password-reset";
     /** 재설정 토큰 유효 시간 — 기기 인증 직후 바로 재설정 화면으로 가므로 짧게. */
     public static final Duration RESET_TTL = Duration.ofMinutes(10);
+    /** 로그인 토큰의 사용자 id (users.id). 데이터 소유 확인(내 카메라)은 이 값으로 — 요청마다 아이디로 id 를 찾지 않는다. */
+    public static final String UID_CLAIM = "uid";
     /** 재설정 토큰이 발급될 때의 비밀번호 해시 지문. 비밀번호가 바뀌면 달라져 토큰이 1회용이 된다. */
     static final String PASSWORD_FINGERPRINT_CLAIM = "pwf";
 
@@ -74,6 +76,7 @@ public class TokenService {
                 .issuedAt(now)
                 .expiresAt(expiredAt)
                 .claim(SecurityConfig.ROLES_CLAIM, List.of(user.role()))
+                .claim(UID_CLAIM, user.id())
                 .build();
         return new IssuedToken(sign(claims), expiredAt);
     }

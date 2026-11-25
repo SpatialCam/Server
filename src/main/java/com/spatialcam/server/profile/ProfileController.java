@@ -6,6 +6,7 @@ import java.util.List;
 
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -14,13 +15,15 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.spatialcam.server.auth.CurrentUser;
 import com.spatialcam.server.common.InvalidRequestException;
 
 import lombok.RequiredArgsConstructor;
 
 /**
- * 등록된 사람 관리 (설계문서 ProfileController). 전부 Bearer 토큰 필요 (SecurityConfig: /api/**).
- * 이 클래스는 {@link ProfileService} 만 안다 — HTTP ↔ 서비스 호출 변환만 한다.
+ * 등록된 사람 관리 (설계문서 ProfileController). USER 만 (SecurityConfig) — 운영자는 얼굴 데이터에 접근하지 않는다.
+ * 이 클래스는 {@link ProfileService} 만 안다 — HTTP ↔ 서비스 호출 변환과 요청자 id 전달({@link CurrentUser})만 한다.
+ * 내 카메라의 것만 보이고, 남의 프로필 id 로 요청하면 404.
  *
  * <pre>
  *   GET    /api/profiles                      목록
@@ -61,29 +64,29 @@ public class ProfileController {
     }
 
     @GetMapping
-    public List<ProfileView> list() {
-        return profiles.list().stream().map(ProfileView::from).toList();
+    public List<ProfileView> list(Authentication auth) {
+        return profiles.list(CurrentUser.id(auth)).stream().map(ProfileView::from).toList();
     }
 
     @PostMapping
-    public ResponseEntity<ProfileView> register(@RequestBody RegisterRequest req) {
-        ProfileResult p = profiles.register(body(req).name(), req.unknownEventIds());
+    public ResponseEntity<ProfileView> register(Authentication auth, @RequestBody RegisterRequest req) {
+        ProfileResult p = profiles.register(CurrentUser.id(auth), body(req).name(), req.unknownEventIds());
         return ResponseEntity.created(URI.create("/api/profiles/" + p.profileId())).body(ProfileView.from(p));
     }
 
     @PatchMapping("/{id}")
-    public ProfileView rename(@PathVariable String id, @RequestBody RenameRequest req) {
-        return ProfileView.from(profiles.rename(id, body(req).name()));
+    public ProfileView rename(Authentication auth, @PathVariable String id, @RequestBody RenameRequest req) {
+        return ProfileView.from(profiles.rename(CurrentUser.id(auth), id, body(req).name()));
     }
 
     @PostMapping("/{id}/unknowns")
-    public ProfileView attach(@PathVariable String id, @RequestBody AttachRequest req) {
-        return ProfileView.from(profiles.attach(id, body(req).unknownEventIds()));
+    public ProfileView attach(Authentication auth, @PathVariable String id, @RequestBody AttachRequest req) {
+        return ProfileView.from(profiles.attach(CurrentUser.id(auth), id, body(req).unknownEventIds()));
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Void> delete(@PathVariable String id) {
-        profiles.delete(id);
+    public ResponseEntity<Void> delete(Authentication auth, @PathVariable String id) {
+        profiles.delete(CurrentUser.id(auth), id);
         return ResponseEntity.noContent().build();
     }
 

@@ -10,20 +10,25 @@ import java.util.Optional;
  *
  * <p>쓰기 메서드는 호출자의 트랜잭션 안에서 실행된다는 전제 — {@link ProfileService} 가 경계를 잡는다.
  * "lock..." 은 행 잠금(SELECT … FOR UPDATE)을 커밋까지 쥔다.
+ *
+ * <p><b>ownerId 를 받는 메서드는 그 사용자가 소유한 카메라(cameras.owner_id)의 행만 다룬다</b> — 남의 행은 "없는 행" 과
+ * 같다(호출자는 404 로 바꾼다). 요청자가 고른 id 로 시작하는 진입점(목록·잠금·이름 조회)만 거르면 충분하다: 나머지
+ * 메서드는 이 진입점을 통과한 id 에만 쓰인다. 카메라 소유는 한 번 정해지면 바뀌지 않으므로(해제 기능 없음) cameras 행은
+ * 잠그지 않는다 — 해제를 만들면 여기서 소유 행도 잠가야 한다.
  */
 public interface ProfileStore {
 
-    /** 아직 이름이 없는 후보, 최근 감지부터. */
-    List<UnknownCandidate> listUnassignedUnknowns(int limit);
+    /** 내 카메라의, 아직 이름이 없는 후보, 최근 감지부터. */
+    List<UnknownCandidate> listUnassignedUnknowns(long ownerId, int limit);
 
     /**
-     * 해당 Unknown 들을 잠그고 읽는다(임베딩 포함). 없는 id 는 결과에서 빠진다.
+     * 해당 Unknown 들 중 내 카메라의 것을 잠그고 읽는다(임베딩 포함). 없는 id·남의 id 는 결과에서 빠진다.
      * 구현은 행을 항상 같은 순서(event_id 순)로 잠가야 한다 — 겹치는 집합을 동시에 잠그는 요청끼리 교착하지 않도록.
      */
-    List<UnknownCandidate> lockUnknowns(Collection<String> eventIds);
+    List<UnknownCandidate> lockUnknowns(long ownerId, Collection<String> eventIds);
 
-    /** 삭제되지 않은 프로필을 잠그고 camera_id 를 돌려준다. */
-    Optional<String> lockProfileCamera(String profileId);
+    /** 내 카메라의 삭제되지 않은 프로필을 잠그고 camera_id 를 돌려준다. 남의 프로필은 empty. */
+    Optional<String> lockProfileCamera(long ownerId, String profileId);
 
     /** 카메라의 다음 version. 카운터 행 잠금이 커밋까지 유지돼 같은 카메라 변경을 직렬화한다. */
     long nextVersion(String cameraId);
@@ -46,8 +51,9 @@ public interface ProfileStore {
 
     Optional<Profile> findProfile(String profileId);
 
-    List<Profile> listProfiles();
+    /** 내 카메라들의 프로필. */
+    List<Profile> listProfiles(long ownerId);
 
-    /** 삭제되지 않은 프로필의 이름. 없는 id 는 맵에 없다. */
-    Map<String, String> namesOf(Collection<String> profileIds);
+    /** 내 카메라의 삭제되지 않은 프로필 이름. 없는 id·남의 id 는 맵에 없다. */
+    Map<String, String> namesOf(long ownerId, Collection<String> profileIds);
 }

@@ -33,45 +33,56 @@ public class JdbcProfileStore implements ProfileStore {
             where not p.deleted
             """;
 
+    /** 소유 범위: 그 사용자가 소유한 카메라 목록 (cameras_owner_idx). */
+    private static final String OWNED_CAMERAS = "(select camera_id from cameras where owner_id = :owner)";
+
     private final JdbcClient jdbc;
 
     @Override
-    public List<UnknownCandidate> listUnassignedUnknowns(int limit) {
+    public List<UnknownCandidate> listUnassignedUnknowns(long ownerId, int limit) {
         return jdbc.sql("""
                         select event_id, camera_id, local_id, detected_at, snapshot_key,
                                best_score, best_profile_id, profile_id
                         from unknowns
-                        where profile_id is null
+                        where profile_id is null and camera_id in %s
                         order by detected_at desc
                         limit :limit
-                        """)
+                        """.formatted(OWNED_CAMERAS))
+                .param("owner", ownerId)
                 .param("limit", limit)
                 .query((rs, n) -> candidate(rs, new float[0]))
                 .list();
     }
 
     @Override
-    public List<UnknownCandidate> lockUnknowns(Collection<String> eventIds) {
+    public List<UnknownCandidate> lockUnknowns(long ownerId, Collection<String> eventIds) {
         // order by 가 for update 보다 먼저 적용된다 (LockRows 노드가 Sort 위) → 행을 항상 event_id 순으로 잠근다.
         // 없으면 실행계획(bitmap scan 등)에 따라 잠금 순서가 요청마다 달라질 수 있고, {a,b} 와 {b,a} 를
         // 동시에 등록하면 서로를 기다리는 교착 → Postgres 가 한쪽을 40P01 로 죽여 409 가 아니라 500 이 된다.
+        // 소유 조건은 같은 문장의 서브쿼리 — 남의 Unknown 은 잠기지도 않고 결과에서 빠진다(서비스가 404).
         return jdbc.sql("""
                         select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
                                best_score, best_profile_id, profile_id
                         from unknowns
-                        where event_id in (:ids)
+                        where event_id in (:ids) and camera_id in %s
                         order by event_id
                         for update
-                        """)
+                        """.formatted(OWNED_CAMERAS))
                 .param("ids", eventIds)
+                .param("owner", ownerId)
                 .query((rs, n) -> candidate(rs, readReal(rs.getArray("embedding"))))
                 .list();
     }
 
     @Override
-    public Optional<String> lockProfileCamera(String profileId) {
-        return jdbc.sql("select camera_id from profiles where profile_id = :id and not deleted for update")
+    public Optional<String> lockProfileCamera(long ownerId, String profileId) {
+        return jdbc.sql("""
+                        select camera_id from profiles
+                        where profile_id = :id and not deleted and camera_id in %s
+                        for update
+                        """.formatted(OWNED_CAMERAS))
                 .param("id", profileId)
+                .param("owner", ownerId)
                 .query(String.class)
                 .optional();
     }
@@ -177,20 +188,24 @@ public class JdbcProfileStore implements ProfileStore {
     }
 
     @Override
-    public List<Profile> listProfiles() {
-        return jdbc.sql(PROFILE_SELECT + " group by p.profile_id order by p.created_at")
+    public List<Profile> listProfiles(long ownerId) {
+        return jdbc.sql(PROFILE_SELECT + " and p.camera_id in " + OWNED_CAMERAS
+                        + " group by p.profile_id order by p.created_at")
+                .param("owner", ownerId)
                 .query((rs, n) -> profile(rs))
                 .list();
     }
 
     @Override
-    public Map<String, String> namesOf(Collection<String> profileIds) {
+    public Map<String, String> namesOf(long ownerId, Collection<String> profileIds) {
         Map<String, String> names = new HashMap<>();
         if (profileIds.isEmpty()) {
             return names;
         }
-        jdbc.sql("select profile_id, name from profiles where profile_id in (:ids) and not deleted")
+        jdbc.sql("select profile_id, name from profiles where profile_id in (:ids) and not deleted and camera_id in "
+                        + OWNED_CAMERAS)
                 .param("ids", profileIds)
+                .param("owner", ownerId)
                 .query(rs -> {
                     names.put(rs.getString("profile_id"), rs.getString("name"));
                 });
