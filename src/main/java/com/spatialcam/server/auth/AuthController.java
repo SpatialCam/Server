@@ -16,6 +16,8 @@ import java.util.List;
 
 /**
  * POST /api/auth/signup — 가입 (공개). 201, 토큰·쿠키 없음 → 이어서 로그인.
+ * POST /api/auth/recovery — 비밀번호 찾기 (공개). 카메라 아이디 + 기기 비밀번호 → 재설정 토큰(10분).
+ * POST /api/auth/password-reset — 재설정 토큰 + 새 비밀번호 (공개). 204, 기존 로그인 토큰은 모두 무효.
  * POST /api/auth/login  — 토큰 발급 (공개). body 에 토큰 + 대시보드용 HttpOnly 인증 쿠키.
  * POST /api/auth/logout — 인증 쿠키 삭제 (공개, 쿠키로 호출하면 CSRF 토큰 필요).
  * GET  /api/auth/me     — 자격 증명 주인 확인 (인증 필수) + CSRF 토큰 쿠키 발급.
@@ -53,6 +55,37 @@ public class AuthController {
         }
         auth.signup(req.username(), req.password(), Boolean.TRUE.equals(req.privacyConsent()));
         return ResponseEntity.status(HttpStatus.CREATED).body(new SignupResponse(req.username()));
+    }
+
+    public record RecoveryRequest(String cameraId, String deviceSecret) {
+    }
+
+    public record RecoveryResponse(String username, String resetToken, long expiresIn) {
+    }
+
+    public record PasswordResetRequest(String resetToken, String newPassword) {
+    }
+
+    /** 실패 이유(없는 카메라 / 주인 없음 / 틀린 비밀번호)는 응답으로 구분되지 않는다. */
+    @PostMapping("/recovery")
+    public ResponseEntity<?> recovery(@RequestBody RecoveryRequest req) {
+        if (req == null) {
+            return problem(HttpStatus.BAD_REQUEST, "request body is required");
+        }
+        return auth.recover(req.cameraId(), req.deviceSecret())
+                .<ResponseEntity<?>>map(r -> ResponseEntity.ok(
+                        new RecoveryResponse(r.username(), r.resetToken(), r.resetTtl().toSeconds())))
+                .orElseGet(() -> problem(HttpStatus.BAD_REQUEST, "invalid camera id or device secret"));
+    }
+
+    /** 성공해도 쿠키를 주지 않는다 — 새 비밀번호로 로그인해서 받는다 (쿠키 발급 경로는 로그인 하나). */
+    @PostMapping("/password-reset")
+    public ResponseEntity<?> passwordReset(@RequestBody PasswordResetRequest req) {
+        if (req == null) {
+            return problem(HttpStatus.BAD_REQUEST, "request body is required");
+        }
+        auth.resetPassword(req.resetToken(), req.newPassword());
+        return ResponseEntity.noContent().build();
     }
 
     /**

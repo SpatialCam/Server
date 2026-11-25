@@ -1,49 +1,67 @@
 package com.spatialcam.server.auth;
 
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+import javax.crypto.SecretKey;
+
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
-import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.JwtClaimsSet;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
+import org.springframework.security.oauth2.jwt.JwtException;
+import org.springframework.security.oauth2.jwt.JwtValidators;
+import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.stereotype.Service;
 
-import java.time.Clock;
-import java.time.Instant;
-import java.util.List;
-
 /**
- * 액세스 토큰 발급.
+ * 토큰 발급: 로그인 토큰(API 호출용)과 비밀번호 재설정 토큰(재설정 한 번용). 둘 다 같은 키로 서명한 JWT 이고
+ * <b>aud 로 용도를 가른다</b> — 로그인 검증기(JwtConfig)는 {@link #ACCESS_AUDIENCE} 만, 재설정 검증은
+ * {@link #RESET_AUDIENCE} 만 받는다. 그래서 재설정 토큰으로 API 를 부를 수 없고, 로그인 토큰으로 비밀번호를 바꿀 수 없다.
  *
- * <p>refresh token 을 두지 않는다: 1인 대시보드라 만료(기본 8 h) 후 다시 로그인하는 비용이 작고,
- * refresh token 은 저장·회전·폐기 목록이 필요해 "무상태" 의 이점을 깎는다. 대가: 토큰을 서버에서
- * 즉시 폐기할 수 없다(로그아웃 = 클라이언트가 토큰을 버림 / 대시보드는 서버가 쿠키를 지움). 수명을 짧게 두는 것으로 완화.
+ * <p>refresh token 을 두지 않는다: 만료(기본 8 h) 후 다시 로그인하는 비용이 작고, refresh token 은 저장·회전·폐기 목록이
+ * 필요하다. 대신 비밀번호가 바뀌면 그 전에 발급된 로그인 토큰을 거부한다 ({@link CredentialsNotChangedValidator}).
  */
-
 @Service
 public class TokenService {
-    /**
-     * 로그인 토큰의 aud. 검증기(JwtConfig)는 이 값이 있는 토큰만 API 에 받아 준다 — 같은 키로 서명하는 다른 용도의
-     * 토큰(4d-1b-2 의 비밀번호 재설정 토큰)이 로그인 토큰으로 쓰이는 것을 막는다.
-     */
+    /** 로그인 토큰의 aud. */
     public static final String ACCESS_AUDIENCE = "spatialcam-api";
+    /** 비밀번호 재설정 토큰의 aud. */
+    public static final String RESET_AUDIENCE = "spatialcam-password-reset";
+    /** 재설정 토큰 유효 시간 — 기기 인증 직후 바로 재설정 화면으로 가므로 짧게. */
+    public static final Duration RESET_TTL = Duration.ofMinutes(10);
+    /** 재설정 토큰이 발급될 때의 비밀번호 해시 지문. 비밀번호가 바뀌면 달라져 토큰이 1회용이 된다. */
+    static final String PASSWORD_FINGERPRINT_CLAIM = "pwf";
 
     private final JwtEncoder encoder;
     private final AuthProperties props;
     private final Clock clock;
+    private final NimbusJwtDecoder resetDecoder;
 
     @Autowired
-    public TokenService(JwtEncoder encoder, AuthProperties props) {
-        this(encoder, props, Clock.systemUTC());
+    public TokenService(JwtEncoder encoder, SecretKey jwtSigningKey, AuthProperties props) {
+        this(encoder, jwtSigningKey, props, Clock.systemUTC());
     }
 
-    TokenService(JwtEncoder encoder, AuthProperties props, Clock clock) {
+    TokenService(JwtEncoder encoder, SecretKey jwtSigningKey, AuthProperties props, Clock clock) {
         this.encoder = encoder;
         this.props = props;
         this.clock = clock;
+        // 재설정 토큰 검증기는 빈으로 만들지 않는다 — JwtDecoder 빈이 둘이 되면 resource server 가 어느 것을 쓸지 모호해진다
+        this.resetDecoder = NimbusJwtDecoder.withSecretKey(jwtSigningKey).macAlgorithm(MacAlgorithm.HS256).build();
+        this.resetDecoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+                JwtValidators.createDefaultWithIssuer(props.issuer()),
+                new JwtClaimValidator<List<String>>(JwtClaimNames.AUD,
+                        aud -> aud != null && aud.contains(RESET_AUDIENCE))));
     }
 
     public IssuedToken issue(UserAccount user) {
@@ -57,11 +75,47 @@ public class TokenService {
                 .expiresAt(expiredAt)
                 .claim(SecurityConfig.ROLES_CLAIM, List.of(user.role()))
                 .build();
-        String token = encoder.encode(JwtEncoderParameters.from(
+        return new IssuedToken(sign(claims), expiredAt);
+    }
+
+    /** roles 클레임이 없다 — 재설정 토큰은 어떤 권한도 주지 않는다. */
+    IssuedToken issueReset(String username, String passwordFingerprint) {
+        Instant now = clock.instant();
+        Instant expiresAt = now.plus(RESET_TTL);
+        JwtClaimsSet claims = JwtClaimsSet.builder()
+                .issuer(props.issuer())
+                .subject(username)
+                .audience(List.of(RESET_AUDIENCE))
+                .issuedAt(now)
+                .expiresAt(expiresAt)
+                .claim(PASSWORD_FINGERPRINT_CLAIM, passwordFingerprint)
+                .build();
+        return new IssuedToken(sign(claims), expiresAt);
+    }
+
+    /** 서명·만료·iss·aud(재설정) 가 맞으면 내용, 아니면 empty. 이유는 구분하지 않는다. */
+    Optional<ResetClaims> verifyReset(String token) {
+        if (token == null || token.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            Jwt jwt = resetDecoder.decode(token);
+            String fingerprint = jwt.getClaimAsString(PASSWORD_FINGERPRINT_CLAIM);
+            return fingerprint == null ? Optional.empty()
+                    : Optional.of(new ResetClaims(jwt.getSubject(), fingerprint));
+        } catch (JwtException e) {
+            return Optional.empty();
+        }
+    }
+
+    private String sign(JwtClaimsSet claims) {
+        return encoder.encode(JwtEncoderParameters.from(
                 JwsHeader.with(MacAlgorithm.HS256).build(), claims)).getTokenValue();
-        return new IssuedToken(token, expiredAt);
     }
 
     public record IssuedToken(String value, Instant expiresAt) {
+    }
+
+    record ResetClaims(String username, String passwordFingerprint) {
     }
 }

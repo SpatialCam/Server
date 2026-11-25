@@ -54,6 +54,19 @@ public class JdbcUserStore implements UserStore {
                 .optional();
     }
 
+    @Override
+    public boolean updatePasswordIfUnchanged(String username, String expectedHash, String newHash, Instant changedAt) {
+        return jdbc.sql("""
+                        update users set password_hash = :newHash, credentials_changed_at = :changedAt
+                        where username = :username and password_hash = :expectedHash
+                        """)
+                .param("newHash", newHash)
+                .param("changedAt", utc(changedAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("username", username)
+                .param("expectedHash", expectedHash)
+                .update() == 1;
+    }
+
     private static OffsetDateTime utc(Instant instant) {
         return instant == null ? null : OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }

@@ -1,0 +1,86 @@
+package com.spatialcam.server.camera;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+
+import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+import com.spatialcam.server.auth.CameraCredentials;
+
+/**
+ * cameras 테이블. 두 포트를 구현한다: 카메라 업무용 {@link CameraStore}, 그리고 auth 가 정의한
+ * {@link CameraCredentials}(비밀번호 찾기용 — "주인 있는 카메라의 비밀번호 해시와 주인 아이디").
+ */
+@Repository
+@RequiredArgsConstructor
+public class JdbcCameraStore implements CameraStore, CameraCredentials {
+
+    private final JdbcClient jdbc;
+
+    @Override
+    public boolean insertIfAbsent(String cameraId, String secretHash) {
+        return jdbc.sql("""
+                        insert into cameras (camera_id, secret_hash) values (:cameraId, :secretHash)
+                        on conflict (camera_id) do nothing
+                        """)
+                .param("cameraId", cameraId)
+                .param("secretHash", secretHash)
+                .update() == 1;
+    }
+
+    @Override
+    public Optional<CameraRow> lockForClaim(String cameraId) {
+        return jdbc.sql("""
+                        select camera_id, secret_hash, owner_id, claimed_at from cameras
+                        where camera_id = :cameraId
+                        for update
+                        """)
+                .param("cameraId", cameraId)
+                .query((rs, n) -> new CameraRow(rs.getString("camera_id"), rs.getString("secret_hash"),
+                        rs.getObject("owner_id", Long.class), instant(rs, "claimed_at")))
+                .optional();
+    }
+
+    @Override
+    public void assignOwner(String cameraId, long ownerId, Instant claimedAt) {
+        jdbc.sql("update cameras set owner_id = :ownerId, claimed_at = :claimedAt where camera_id = :cameraId")
+                .param("ownerId", ownerId)
+                .param("claimedAt", OffsetDateTime.ofInstant(claimedAt, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("cameraId", cameraId)
+                .update();
+    }
+
+    @Override
+    public List<Camera> listByOwner(long ownerId) {
+        return jdbc.sql("select camera_id, claimed_at from cameras where owner_id = :ownerId order by claimed_at, camera_id")
+                .param("ownerId", ownerId)
+                .query((rs, n) -> new Camera(rs.getString("camera_id"), instant(rs, "claimed_at")))
+                .list();
+    }
+
+    @Override
+    public Optional<ClaimedCamera> findClaimed(String cameraId) {
+        return jdbc.sql("""
+                        select c.camera_id, c.secret_hash, u.username
+                        from cameras c join users u on u.id = c.owner_id
+                        where c.camera_id = :cameraId
+                        """)
+                .param("cameraId", cameraId)
+                .query((rs, n) -> new ClaimedCamera(rs.getString("camera_id"), rs.getString("secret_hash"),
+                        rs.getString("username")))
+                .optional();
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime t = rs.getObject(column, OffsetDateTime.class);
+        return t == null ? null : t.toInstant();
+    }
+}

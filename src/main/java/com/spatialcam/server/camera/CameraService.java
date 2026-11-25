@@ -1,0 +1,138 @@
+package com.spatialcam.server.camera;
+
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
+import java.util.regex.Pattern;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import com.spatialcam.server.auth.UserAccount;
+import com.spatialcam.server.auth.UserStore;
+import com.spatialcam.server.common.ConflictException;
+import com.spatialcam.server.common.InvalidRequestException;
+
+/**
+ * 카메라 업무: 출고(운영자), 등록 claim·목록(사용자).
+ *
+ * <p>기기 비밀번호는 출고 때 서버가 무작위로 만들고 응답으로 <b>한 번만</b> 보여 준다(기기에 인쇄). 서버에는 bcrypt 해시만
+ * 남는다 — 초기 관리자 비밀번호를 만드는 방식(AdminBootstrap)과 같다. 이 값은 claim, 비밀번호 찾기, 이후 엣지 gRPC 인증
+ * (엣지 보안 단계)의 증거가 된다.
+ *
+ * <p>claim 실패는 이유(없는 카메라 / 틀린 기기 비밀번호 / 이미 다른 사람 것)를 구분하지 않는다 — 응답도 같고, 없는
+ * 카메라에도 더미 해시로 BCrypt 를 돌려 시간도 같다. 다른 사람이 어떤 camera_id 가 존재하는지, 주인이 있는지를 알아낼 수 없게.
+ */
+@Slf4j
+@Service
+public class CameraService {
+
+    /** 엣지 CAMERA_ID 도 이 형식이어야 출고할 수 있다. 수신(gRPC)은 공백만 검사하므로 여기가 첫 형식 검사. */
+    static final Pattern CAMERA_ID = Pattern.compile("[A-Za-z0-9._:-]{1,64}");
+    /** 18바이트 = base64url 24자 (≈144 bit). 사람이 스티커를 보고 입력하는 값이라 길이와 강도의 타협. */
+    static final int SECRET_BYTES = 18;
+    static final String CLAIM_FAILED = "invalid camera id or device secret";
+
+    private final CameraStore store;
+    private final UserStore users;
+    private final PasswordEncoder passwordEncoder;
+    private final Clock clock;
+    private final SecureRandom random = new SecureRandom();
+    private final String dummyHash;
+
+    @Autowired
+    public CameraService(CameraStore store, UserStore users, PasswordEncoder passwordEncoder) {
+        this(store, users, passwordEncoder, Clock.systemUTC());
+    }
+
+    CameraService(CameraStore store, UserStore users, PasswordEncoder passwordEncoder, Clock clock) {
+        this.store = store;
+        this.users = users;
+        this.passwordEncoder = passwordEncoder;
+        this.clock = clock;
+        this.dummyHash = passwordEncoder.encode("timing-equalizer-not-a-device-secret");
+    }
+
+    /**
+     * 출고: camera 행 생성 + 기기 비밀번호 발급. 운영자 전용(SecurityConfig).
+     *
+     * @throws InvalidRequestException camera_id 형식 (→ 400)
+     * @throws ConflictException       이미 출고된 camera_id (→ 409 — 운영자에게는 존재를 숨길 이유가 없다)
+     */
+    public Provisioned provision(String cameraId) {
+        if (cameraId == null || !CAMERA_ID.matcher(cameraId).matches()) {
+            throw new InvalidRequestException("cameraId must be 1-64 characters of letters, digits, '.', '_', ':' or '-'");
+        }
+        byte[] bytes = new byte[SECRET_BYTES];
+        random.nextBytes(bytes);
+        String secret = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        if (!store.insertIfAbsent(cameraId, passwordEncoder.encode(secret))) {
+            throw new ConflictException("camera already provisioned: " + cameraId);
+        }
+        log.info("camera provisioned camera='{}'", cameraId);   // 기기 비밀번호는 로그에 남기지 않는다
+        return new Provisioned(cameraId, secret);
+    }
+
+    /**
+     * 사용자가 기기에 인쇄된 camera_id + 기기 비밀번호로 카메라를 자기 계정에 붙인다.
+     *
+     * <p>행을 잠그고 확인한 뒤 주인을 지정한다 — 두 사람이 동시에 같은 카메라를 붙이려 해도 한 명만 성공한다.
+     * 이미 내 카메라면 성공으로 본다(재시도 안전, 멱등). 해제 기능은 없다: 주인이 바뀌면 새 주인이 이전 주인 가족의
+     * 얼굴을 보게 되므로, 해제를 만들 때는 그 카메라의 프로필·후보 삭제와 엣지 갤러리 삭제 전파가 함께 있어야 한다.
+     *
+     * @throws InvalidRequestException 실패 (이유 구분 없음, → 400)
+     */
+    @Transactional
+    public Claimed claim(String username, String cameraId, String deviceSecret) {
+        UserAccount user = users.findByUserName(username)
+                .orElseThrow(() -> new InvalidRequestException(CLAIM_FAILED));   // 인증된 사용자라 사실상 없음
+        Optional<CameraStore.CameraRow> row =
+                cameraId == null || cameraId.isBlank() ? Optional.empty() : store.lockForClaim(cameraId);
+        String hash = row.map(CameraStore.CameraRow::secretHash).orElse(dummyHash);
+        boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
+        if (row.isEmpty() || !matches) {
+            log.info("camera claim failed camera='{}' by '{}'", cameraId, username);
+            throw new InvalidRequestException(CLAIM_FAILED);
+        }
+
+        Long owner = row.get().ownerId();
+        if (owner == null) {
+            Instant now = clock.instant();
+            store.assignOwner(cameraId, user.id(), now);
+            log.info("camera claimed camera='{}' by '{}'", cameraId, username);
+            return new Claimed(new CameraResult(cameraId, now), true);
+        }
+        if (owner == user.id()) {
+            return new Claimed(new CameraResult(cameraId, row.get().claimedAt()), false);
+        }
+        // 기기 비밀번호는 맞지만 다른 사람 것 — 비밀번호를 아는 사람에게도 "주인이 있다" 는 사실 외엔 알려 줄 게 없다
+        log.info("camera claim refused (owned by another user) camera='{}' by '{}'", cameraId, username);
+        throw new InvalidRequestException(CLAIM_FAILED);
+    }
+
+    @Transactional(readOnly = true)
+    public List<CameraResult> list(String username) {
+        return users.findByUserName(username)
+                .map(u -> store.listByOwner(u.id()).stream()
+                        .map(c -> new CameraResult(c.cameraId(), c.claimedAt())).toList())
+                .orElse(List.of());
+    }
+
+    /** @param deviceSecret 평문 — 이 응답에서 한 번만 존재한다 */
+    public record Provisioned(String cameraId, String deviceSecret) {
+    }
+
+    /** 서비스 결과 (저장 모델 CameraStore.Camera 와 분리 — 컨트롤러는 저장 계층 타입을 모른다). */
+    public record CameraResult(String cameraId, Instant claimedAt) {
+    }
+
+    /** @param newlyClaimed false = 이미 내 카메라였음 */
+    public record Claimed(CameraResult camera, boolean newlyClaimed) {
+    }
+}

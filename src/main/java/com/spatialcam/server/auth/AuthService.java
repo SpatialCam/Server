@@ -1,6 +1,12 @@
 package com.spatialcam.server.auth;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -13,12 +19,15 @@ import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.InvalidRequestException;
 
 /**
- * 계정 업무: 로그인(아이디·비밀번호 확인 → 토큰 발급), 가입.
+ * 계정 업무: 로그인, 가입, 비밀번호 찾기(기기 인증 → 재설정 토큰), 비밀번호 재설정.
  *
- * <p>로그인에서는 없는 아이디와 틀린 비밀번호를 <b>구분할 수 없게</b> 한다: 응답이 같고, 걸리는 시간도 같다.
- * 없는 아이디일 때도 미리 만든 더미 해시로 BCrypt 비교를 수행한다 — 안 하면 "없는 아이디는 즉시,
- * 있는 아이디는 ~100 ms" 차이로 계정 존재 여부가 새어 나간다(user enumeration).
+ * <p>로그인·비밀번호 찾기에서는 실패 이유를 <b>구분할 수 없게</b> 한다: 응답이 같고, 걸리는 시간도 같다.
+ * 대상이 없을 때도 미리 만든 더미 해시로 BCrypt 비교를 수행한다 — 안 하면 "없으면 즉시, 있으면 ~100 ms" 차이로
+ * 계정·카메라 존재 여부가 새어 나간다(enumeration).
  * 가입은 "이미 있는 아이디" 를 알려 줄 수밖에 없다(이메일 인증 없이 숨길 방법이 없음) — 허용하고 문서화.
+ *
+ * <p>비밀번호 찾기의 신뢰 경계(사용자 결정): 기기 비밀번호를 아는 사람 = 그 기기에 물리적으로 접근한 사람 = 신뢰.
+ * 기기 스티커가 계정 복구 수단이므로, 기기 비밀번호는 외부에서 보이지 않는 곳에 인쇄한다는 운영 가정을 둔다.
  */
 @Slf4j
 @Service
@@ -27,20 +36,25 @@ public class AuthService {
     /** 3~32자, 영문·숫자·_·- . 대소문자 구분 (Alice ≠ alice — 사칭 방지는 범위 밖, 사용자 결정). */
     static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_-]{3,32}");
     static final String ROLE_USER = "USER";
+    static final String INVALID_RESET = "reset token is invalid or expired";
 
     private final UserStore users;
+    private final CameraCredentials cameras;
     private final PasswordEncoder passwordEncoder;
     private final TokenService tokens;
     private final Clock clock;
     private final String dummyHash;
 
     @Autowired
-    public AuthService(UserStore users, PasswordEncoder passwordEncoder, TokenService tokens) {
-        this(users, passwordEncoder, tokens, Clock.systemUTC());
+    public AuthService(UserStore users, CameraCredentials cameras, PasswordEncoder passwordEncoder,
+                       TokenService tokens) {
+        this(users, cameras, passwordEncoder, tokens, Clock.systemUTC());
     }
 
-    AuthService(UserStore users, PasswordEncoder passwordEncoder, TokenService tokens, Clock clock) {
+    AuthService(UserStore users, CameraCredentials cameras, PasswordEncoder passwordEncoder, TokenService tokens,
+                Clock clock) {
         this.users = users;
+        this.cameras = cameras;
         this.passwordEncoder = passwordEncoder;
         this.tokens = tokens;
         this.clock = clock;
@@ -85,5 +99,78 @@ public class AuthService {
             throw new ConflictException("username is already taken");
         }
         log.info("signup ok username='{}'", username);
+    }
+
+    /**
+     * 비밀번호 찾기: 내 계정에 붙은 카메라의 아이디 + 기기 비밀번호로 본인임을 증명하면 재설정 토큰(10분)을 준다.
+     * 아이디도 잊었을 수 있어 username 을 함께 돌려준다 — 기기 비밀번호를 가진 사람은 어차피 재설정할 수 있으므로
+     * 추가로 새는 정보가 아니다.
+     *
+     * @return 없는 카메라 / 주인 없는 카메라 / 틀린 기기 비밀번호 → 모두 같은 empty (시간도 같음)
+     */
+    public Optional<Recovery> recover(String cameraId, String deviceSecret) {
+        Optional<CameraCredentials.ClaimedCamera> camera =
+                cameraId == null || cameraId.isBlank() ? Optional.empty() : cameras.findClaimed(cameraId);
+        String hash = camera.map(CameraCredentials.ClaimedCamera::secretHash).orElse(dummyHash);
+        boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
+        if (camera.isEmpty() || !matches) {
+            log.info("recovery failed for camera='{}'", cameraId);
+            return Optional.empty();
+        }
+        String username = camera.get().ownerUsername();
+        UserAccount user = users.findByUserName(username).orElseThrow();   // FK 라 주인 행은 반드시 있다
+        TokenService.IssuedToken reset = tokens.issueReset(username, fingerprint(user.passwordHash()));
+        log.info("recovery ok camera='{}' username='{}'", cameraId, username);
+        return Optional.of(new Recovery(username, reset.value(), TokenService.RESET_TTL));
+    }
+
+    /**
+     * 재설정 토큰으로 새 비밀번호를 정한다. 성공하면 credentials_changed_at 이 갱신돼 <b>그 전에 발급된 로그인 토큰이
+     * 모두 무효</b>가 된다 (계정을 빼앗겼다가 되찾는 경우 공격자의 로그인이 끊긴다).
+     *
+     * <p>1회용: 토큰에는 발급 당시 비밀번호 해시의 지문이 들어 있다. 한 번 바꾸면 해시가 달라져 같은 토큰은 지문 불일치로
+     * 거부된다 — 서버에 사용한 토큰 목록을 두지 않고도 1회용이 된다. 동시에 두 번 요청하는 경우는 "현재 해시가 그대로일
+     * 때만 교체" 하는 조건부 UPDATE 가 막는다.
+     *
+     * @throws InvalidRequestException 토큰 무효·만료·이미 사용 (모두 같은 메시지), 또는 새 비밀번호 정책 위반 (→ 400)
+     */
+    public void resetPassword(String resetToken, String newPassword) {
+        TokenService.ResetClaims claims = tokens.verifyReset(resetToken)
+                .orElseThrow(() -> new InvalidRequestException(INVALID_RESET));
+        UserAccount user = users.findByUserName(claims.username())
+                .orElseThrow(() -> new InvalidRequestException(INVALID_RESET));
+        if (!MessageDigest.isEqual(bytes(fingerprint(user.passwordHash())), bytes(claims.passwordFingerprint()))) {
+            throw new InvalidRequestException(INVALID_RESET);   // 이미 한 번 쓴 토큰 (또는 그 사이 비밀번호가 바뀜)
+        }
+        // 정책 위반이면 여기서 끝 — 비밀번호가 안 바뀌었으니 같은 토큰으로 다시 시도할 수 있다
+        PasswordPolicy.check(user.username(), newPassword);
+
+        boolean updated = users.updatePasswordIfUnchanged(user.username(), user.passwordHash(),
+                passwordEncoder.encode(newPassword), clock.instant());
+        if (!updated) {
+            throw new InvalidRequestException(INVALID_RESET);   // 동시에 들어온 다른 요청이 먼저 바꿈
+        }
+        log.info("password reset ok username='{}'", user.username());
+    }
+
+    /**
+     * 비밀번호 해시의 지문 (SHA-256 앞 16바이트, base64url). 해시 자체를 토큰에 싣지 않는다 — 토큰은 서명됐을 뿐
+     * 암호화되지 않아 누구나 내용을 읽을 수 있다. 지문은 "바뀌었는가" 만 알려 준다.
+     */
+    static String fingerprint(String passwordHash) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes(passwordHash));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOf(digest, 16));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is required by the Java platform", e);
+        }
+    }
+
+    private static byte[] bytes(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** @param resetTtl 재설정 토큰 유효 시간 (응답의 expiresIn) */
+    public record Recovery(String username, String resetToken, Duration resetTtl) {
     }
 }
