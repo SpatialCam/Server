@@ -1,5 +1,6 @@
 package com.spatialcam.server.unknown;
 
+import org.springframework.context.ApplicationEventPublisher;
 import com.spatialcam.edge.event.v1.EventDTO;
 
 import lombok.RequiredArgsConstructor;
@@ -20,6 +21,7 @@ public class UnknownIngest {
     private final UnknownStore unknowns;
     private final UnknownNotifier notifier;
     private final SnapshotMaterializer snapshots;
+    private final ApplicationEventPublisher events;
 
     /** 이벤트 행이 커밋된 후, ack 전에 호출. DB 예외는 그대로 던짐( -> UNAVAILABLE, 엣지 재시도) */
     public void onEventStored(EventDTO event){
@@ -30,8 +32,21 @@ public class UnknownIngest {
             log.info("unknown candidate recorded camera={} local_id={} event_id={} (embedding {}-d)",
                     d.cameraId(), d.localId(),d.eventId(),d.embedding().length);
             notifySafely(d);
+            publishSafely(new UnknownEvents.Recorded(d.eventId(), d.cameraId()));
             snapshots.trigger(d.eventId());
         });
+    }
+
+    /**
+     * 화면 갱신 신호. 이 경로는 트랜잭션이 없고(행은 이미 auto-commit) 구독자는 즉시 받는다 — 구독자는 전송을 별도
+     * 스레드로 넘기고 바로 돌아오지만, 혹시 실패해도 ack 를 막지 않게 알림과 같은 규칙으로 감싼다.
+     */
+    private void publishSafely(Object event){
+        try{
+            events.publishEvent(event);
+        }catch(RuntimeException e){
+            log.warn("unknown change signal failed ({}): {}", event, e.toString());
+        }
     }
 
     private void notifySafely(UnknownDetection d){

@@ -59,6 +59,14 @@ public class JdbcCameraStore implements CameraStore, CameraCredentials {
     }
 
     @Override
+    public Optional<Long> ownerOf(String cameraId) {
+        return jdbc.sql("select owner_id from cameras where camera_id = :cameraId and owner_id is not null")
+                .param("cameraId", cameraId)
+                .query(Long.class)
+                .optional();
+    }
+
+    @Override
     public List<Camera> listByOwner(long ownerId) {
         return jdbc.sql("select camera_id, claimed_at from cameras where owner_id = :ownerId order by claimed_at, camera_id")
                 .param("ownerId", ownerId)

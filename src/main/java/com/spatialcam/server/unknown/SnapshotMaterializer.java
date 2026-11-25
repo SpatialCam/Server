@@ -1,5 +1,6 @@
 package com.spatialcam.server.unknown;
 
+import org.springframework.context.ApplicationEventPublisher;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.spatialcam.edge.event.v1.EventDTO;
@@ -34,6 +35,7 @@ public class SnapshotMaterializer {
 
     private final UnknownStore unknowns;
     private final ObjectStorage storage;
+    private final ApplicationEventPublisher events;
 
     // 업로드 전용 스레드 1개 — Unknown 은 드문 사건이라 직렬 처리로 충분하고, 스토리지 장애 시
     // 동시에 수십 개 요청이 타임아웃을 기다리며 스레드를 붙잡는 일이 없다. 자동 설정 executor 에 의존하지 않음.
@@ -43,9 +45,10 @@ public class SnapshotMaterializer {
         return t;
     });
 
-    public SnapshotMaterializer(UnknownStore unknowns, ObjectStorage storage) {
+    public SnapshotMaterializer(UnknownStore unknowns, ObjectStorage storage, ApplicationEventPublisher events) {
         this.unknowns = unknowns;
         this.storage = storage;
+        this.events = events;
     }
 
     /** 수신 직후 호출 - 요청 스레드를 막지 않음. 실패하면 다음 sweep이 다시 함 */
@@ -96,9 +99,11 @@ public class SnapshotMaterializer {
             unknowns.markSnapshotAbsent(eventId);
             return;
         }
+        EventDTO event;
         ByteString jpeg;
         try{
-            jpeg = EventDTO.parseFrom(raw).getUnknown().getSnapshotJpeg();
+            event = EventDTO.parseFrom(raw);
+            jpeg = event.getUnknown().getSnapshotJpeg();
         }catch (InvalidProtocolBufferException e){
             log.warn("snapshot source unreadable (event_id={}): {}", eventId, e.getMessage());
             unknowns.markSnapshotAbsent(eventId);
@@ -113,6 +118,8 @@ public class SnapshotMaterializer {
         storage.put(key, jpeg.toByteArray(), "image/jpeg");
         unknowns.markSnapshotStored(eventId, key);
         log.info("snapshot stored event_id={} ({} bytes)", eventId, jpeg.size());
+        // 화면이 썸네일을 채우게 신호. 업로더 스레드라 수신 경로와 무관 — 실패는 위 catch(RuntimeException)가 로그만 남긴다
+        events.publishEvent(new UnknownEvents.SnapshotStored(eventId, event.getCameraId()));
     }
 
 }

@@ -1,0 +1,238 @@
+package com.spatialcam.server.stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.RestClient;
+
+import com.spatialcam.edge.event.v1.EventDTO;
+import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.edge.event.v1.UnknownData;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.profile.ProfileService;
+import com.spatialcam.server.unknown.UnknownEvents;
+import com.spatialcam.server.unknown.UnknownIngest;
+
+/**
+ * SSE 통합 테스트: 실제 Tomcat + Postgres, 실제 HTTP 스트림.
+ *
+ * <p>준비: alice 는 카메라 A, bob 은 카메라 B 를 소유하고 각자 스트림을 연다. 신호가 (1) 주인에게만 (2) 커밋된 뒤에만
+ * 가는지, 그리고 세 발행 지점(프로필 변경 / Unknown 수신 / 스냅샷 저장)이 모두 연결돼 있는지 본다.
+ * "안 온다" 는 짧은 대기(700 ms)로 확인한다 — 같은 대기 안에 주인에게는 온 것을 함께 보여 주어 대기가 충분했음을 뒷받침한다.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spring.grpc.server.port=0",
+        "spatialcam.auth.admin-password=" + StreamTests.ADMIN_PASSWORD,
+        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY=",
+        "spatialcam.stream.heartbeat-ms=300"
+})
+@Import(TestcontainersConfiguration.class)
+class StreamTests {
+
+    static final String ADMIN_PASSWORD = "stream-test-admin";
+    static final String PASSWORD = "quiet-stream-river";
+    static final Duration ARRIVES = Duration.ofSeconds(5);
+    static final Duration SILENCE = Duration.ofMillis(700);
+
+    @Value("${local.server.port}")
+    int port;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    UnknownIngest ingest;
+
+    @Autowired
+    ApplicationEventPublisher publisher;
+
+    @Autowired
+    ProfileService profiles;
+
+    @Autowired
+    TransactionTemplate tx;
+
+    private RestClient http;
+    private String aliceName;
+    private String alice;
+    private String bob;
+    private String cameraA;
+    private String cameraB;
+
+    @BeforeEach
+    void setUp() {
+        http = RestClient.builder().baseUrl("http://localhost:" + port)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
+        aliceName = newUser();
+        String bobName = newUser();
+        alice = login(aliceName, PASSWORD);
+        bob = login(bobName, PASSWORD);
+        cameraA = "cam-a-" + UUID.randomUUID();
+        cameraB = "cam-b-" + UUID.randomUUID();
+        own(aliceName, cameraA);
+        own(bobName, cameraB);
+    }
+
+    @Test
+    void streamIsForCameraOwnersOnly() throws Exception {
+        try (SseTestClient anonymous = SseTestClient.open(port, null);
+             SseTestClient admin = SseTestClient.open(port, login("admin", ADMIN_PASSWORD))) {
+            assertThat(anonymous.status).isEqualTo(401);
+            assertThat(admin.status).isEqualTo(403);   // 운영자는 얼굴 데이터 신호도 받지 않는다
+        }
+    }
+
+    @Test
+    void streamResponseIsUnbufferedEventStream() throws Exception {
+        try (SseTestClient s = SseTestClient.open(port, alice)) {
+            assertThat(s.status).isEqualTo(200);
+            assertThat(s.response.headers().firstValue("Content-Type")).hasValueSatisfying(
+                    v -> assertThat(v).startsWith(MediaType.TEXT_EVENT_STREAM_VALUE));
+            assertThat(s.response.headers().firstValue("X-Accel-Buffering")).hasValue("no");
+            assertThat(s.awaitComment("connected", ARRIVES)).isTrue();
+        }
+    }
+
+    @Test
+    void profileChangeReachesOnlyTheOwner() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String unknown = seedViaIngest(cameraA);
+            a.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, ARRIVES);   // 앞선 신호는 비워 둔다
+
+            ResponseEntity<Map> created = post(alice, "/api/profiles",
+                    Map.of("name", "엄마", "unknownEventIds", List.of(unknown)));
+            assertThat(created.getStatusCode().value()).isEqualTo(201);
+
+            String data = a.awaitEvent(StreamBroadcaster.PROFILE_CHANGED, ARRIVES);
+            assertThat(data).contains("\"profileId\":\"" + created.getBody().get("profileId") + "\"")
+                    .contains("\"kind\":\"registered\"").contains("\"cameraId\":\"" + cameraA + "\"")
+                    .doesNotContain("엄마");   // 내용(이름)은 싣지 않는다 — 식별자만
+            assertThat(b.awaitEvent(StreamBroadcaster.PROFILE_CHANGED, SILENCE)).isNull();
+        }
+    }
+
+    @Test
+    void rolledBackChangeSendsNothing() throws Exception {
+        long aliceId = jdbc.sql("select id from users where username = ?").param(aliceName).query(Long.class).single();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String unknown = seedViaIngest(cameraA);
+            a.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, ARRIVES);
+
+            // 서비스는 트랜잭션 안에서 이벤트를 발행했지만, 바깥 트랜잭션이 롤백된다
+            tx.executeWithoutResult(status -> {
+                profiles.register(aliceId, "롤백", List.of(unknown));
+                status.setRollbackOnly();
+            });
+
+            assertThat(a.awaitEvent(StreamBroadcaster.PROFILE_CHANGED, SILENCE)).isNull();
+            assertThat(jdbc.sql("select count(*) from profiles where camera_id = ?").param(cameraA)
+                    .query(Integer.class).single()).isZero();
+        }
+    }
+
+    @Test
+    void newUnknownReachesOnlyTheOwner() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String unknown = seedViaIngest(cameraA);
+
+            assertThat(a.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + unknown + "\"");
+            assertThat(b.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, SILENCE)).isNull();
+        }
+    }
+
+    @Test
+    void signalsFromUnclaimedCamerasGoNowhere() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            seedViaIngest("cam-unclaimed-" + UUID.randomUUID());
+
+            assertThat(a.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, SILENCE)).isNull();
+            assertThat(b.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, SILENCE)).isNull();
+        }
+    }
+
+    @Test
+    void snapshotStoredSignalReachesTheOwner() throws Exception {
+        // 실제 업로드 경로(SnapshotMaterializer → 스토리지)는 UnknownIngestTests 가 검증한다. 여기서는 그 경로가 발행하는
+        // 이벤트가 주인의 스트림까지 가는지만 본다 (스토리지 컨테이너 없이).
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String eventId = "test-" + UUID.randomUUID();
+            publisher.publishEvent(new UnknownEvents.SnapshotStored(eventId, cameraA));
+
+            assertThat(a.awaitEvent(StreamBroadcaster.UNKNOWN_UPDATED, ARRIVES))
+                    .contains("\"eventId\":\"" + eventId + "\"");
+        }
+    }
+
+    @Test
+    void heartbeatKeepsTheConnectionAlive() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            assertThat(a.awaitComment("ping", ARRIVES)).isTrue();
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /** 엣지가 보낸 Unknown 감지를 수신 경로 그대로 처리시킨다 (gRPC 전송 단계만 건너뜀). */
+    private String seedViaIngest(String cameraId) {
+        String eventId = "test-" + UUID.randomUUID();
+        UnknownData.Builder u = UnknownData.newBuilder().setProfileId("unknown-1").setBestScore(-1f);
+        for (int i = 0; i < 512; i++) {
+            u.addEmbedding(i == 0 ? 1f : 0f);
+        }
+        ingest.onEventStored(EventDTO.newBuilder()
+                .setEventId(eventId)
+                .setCameraId(cameraId)
+                .setType(EventType.EVENT_TYPE_UNKNOWN_DETECTED)
+                .setProfileId("unknown-1")
+                .setWallTimeUnixMs(System.currentTimeMillis())
+                .setUnknown(u)
+                .build());
+        return eventId;
+    }
+
+    private String newUser() {
+        String name = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        assertThat(http.post().uri("/api/auth/signup").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", name, "password", PASSWORD, "privacyConsent", true))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
+        return name;
+    }
+
+    private String login(String username, String password) {
+        ResponseEntity<Map> res = http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", username, "password", password)).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).as("login " + username).isEqualTo(200);
+        return (String) res.getBody().get("access_token");
+    }
+
+    private void own(String username, String cameraId) {
+        jdbc.sql("""
+                        insert into cameras (camera_id, secret_hash, owner_id, claimed_at)
+                        values (:camera, '{noop}unused', (select id from users where username = :user), now())
+                        """)
+                .param("camera", cameraId).param("user", username).update();
+    }
+
+    private ResponseEntity<Map> post(String token, String uri, Map<String, Object> body) {
+        return http.post().uri(uri).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toEntity(Map.class);
+    }
+}

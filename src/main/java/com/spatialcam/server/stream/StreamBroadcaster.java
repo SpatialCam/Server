@@ -1,0 +1,72 @@
+package com.spatialcam.server.stream;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
+
+import com.spatialcam.server.camera.CameraService;
+import com.spatialcam.server.profile.ProfileChanged;
+import com.spatialcam.server.unknown.UnknownEvents;
+
+/**
+ * 도메인 이벤트 → SSE 신호. 신호는 그 카메라 <b>주인의 연결에만</b> 간다 (다중 사용자 격리, 4d-1c 와 같은 규칙).
+ * 주인 없는 카메라(출고 전)의 신호는 아무에게도 가지 않는다.
+ *
+ * <p><b>커밋 후에만</b>: {@code @TransactionalEventListener(AFTER_COMMIT)} — 프로필 변경은 트랜잭션 안에서 발행되므로
+ * 롤백되면 신호도 사라진다(유령 알림 방지). Unknown 수신·스냅샷 경로는 트랜잭션이 없고 행이 이미 auto-commit 됐으므로
+ * {@code fallbackExecution = true} 로 즉시 받는다 — 이걸 빼면 트랜잭션 밖에서 발행된 이벤트는 조용히 버려진다.
+ *
+ * <p>계층: 업무 패키지는 Spring 이벤트만 발행하고 이 클래스를 모른다. 이 클래스(web 쪽)가 업무 이벤트를 구독하고,
+ * 주인 조회는 서비스({@link CameraService})를 통한다 — 방향은 web → 업무 한 방향.
+ *
+ * <p>리스너 본문은 전송 풀에 일을 넣고 바로 돌아온다 — 커밋 스레드·gRPC 수신 스레드가 DB 조회나 소켓 쓰기를 기다리지 않는다.
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class StreamBroadcaster {
+
+    static final String UNKNOWN_CREATED = "unknown.created";
+    static final String UNKNOWN_UPDATED = "unknown.updated";
+    static final String PROFILE_CHANGED = "profile.changed";
+
+    private final StreamRegistry registry;
+    private final CameraService cameras;
+
+    /** 클라이언트에게 보내는 내용 — 식별자만 (내용은 REST 로 다시 받는다). */
+    public record UnknownSignal(String eventId, String cameraId) {
+    }
+
+    /** @param kind registered | renamed | attached | deleted */
+    public record ProfileSignal(String profileId, String cameraId, long version, String kind) {
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(UnknownEvents.Recorded e) {
+        toOwnerOf(e.cameraId(), UNKNOWN_CREATED, new UnknownSignal(e.eventId(), e.cameraId()));
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(UnknownEvents.SnapshotStored e) {
+        toOwnerOf(e.cameraId(), UNKNOWN_UPDATED, new UnknownSignal(e.eventId(), e.cameraId()));
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(ProfileChanged e) {
+        toOwnerOf(e.cameraId(), PROFILE_CHANGED,
+                new ProfileSignal(e.profileId(), e.cameraId(), e.version(), e.kind().name().toLowerCase()));
+    }
+
+    private void toOwnerOf(String cameraId, String name, Object signal) {
+        registry.execute(() -> {
+            try {
+                cameras.ownerOf(cameraId).ifPresent(owner -> registry.sendTo(owner, name, signal));
+            } catch (RuntimeException ex) {
+                // DB 일시 장애 등 — 신호 하나를 잃을 뿐, 클라이언트는 재연결·재조회로 수렴한다
+                log.warn("sse signal {} for camera={} dropped: {}", name, cameraId, ex.toString());
+            }
+        });
+    }
+}

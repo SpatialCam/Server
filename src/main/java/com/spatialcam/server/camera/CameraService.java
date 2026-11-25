@@ -124,6 +124,14 @@ public class CameraService {
                 .orElse(List.of());
     }
 
+    /**
+     * 카메라 주인. 실시간 신호(SSE)를 누구에게 보낼지 정할 때 쓴다 — 주인 없는 카메라의 신호는 아무에게도 가지 않는다.
+     */
+    @Transactional(readOnly = true)
+    public Optional<Long> ownerOf(String cameraId) {
+        return cameraId == null ? Optional.empty() : store.ownerOf(cameraId);
+    }
+
     /** @param deviceSecret 평문 — 이 응답에서 한 번만 존재한다 */
     public record Provisioned(String cameraId, String deviceSecret) {
     }

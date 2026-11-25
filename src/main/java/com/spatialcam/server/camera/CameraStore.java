@@ -17,6 +17,9 @@ public interface CameraStore {
 
     void assignOwner(String cameraId, long ownerId, Instant claimedAt);
 
+    /** 카메라 주인의 users.id. 없는 카메라·주인 없는 카메라는 empty. */
+    Optional<Long> ownerOf(String cameraId);
+
     /** 그 사용자의 카메라, 등록 순. */
     List<Camera> listByOwner(long ownerId);
 

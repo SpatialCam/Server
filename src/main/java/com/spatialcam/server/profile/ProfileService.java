@@ -8,6 +8,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -52,6 +53,8 @@ public class ProfileService {
 
     private final ProfileStore store;
     private final ObjectStorage storage;
+    /** 변경 알림. 트랜잭션 안에서 발행하고 구독자는 커밋 후에 받는다 — 서비스는 SSE(web)를 모른다. */
+    private final ApplicationEventPublisher events;
 
     // ------------------------------------------------------------------ 조회
 
@@ -97,6 +100,7 @@ public class ProfileService {
 
         log.info("profile registered id={} camera={} from {} unknown(s) v{}",
                 profileId, cameraId, ids.size(), version);
+        events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.REGISTERED));
         return reload(profileId);
     }
 
@@ -121,6 +125,7 @@ public class ProfileService {
         store.updateRepresentation(profileId, Embeddings.meanDirection(all), latestSnapshot(all), version);
 
         log.info("profile {} attached {} unknown(s) v{}", profileId, ids.size(), version);
+        events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.ATTACHED));
         return reload(profileId);
     }
 
@@ -132,6 +137,7 @@ public class ProfileService {
         long version = store.nextVersion(cameraId);
         store.updateName(profileId, cleanName, version);
         log.info("profile {} renamed v{}", profileId, version);
+        events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.RENAMED));
         return reload(profileId);
     }
 
@@ -146,6 +152,7 @@ public class ProfileService {
         long version = store.nextVersion(cameraId);
         store.markDeleted(profileId, version);
         log.info("profile {} deleted (tombstone) v{}", profileId, version);
+        events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.DELETED));
     }
 
     // ------------------------------------------------------------------ 규칙

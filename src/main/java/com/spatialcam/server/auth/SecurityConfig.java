@@ -21,6 +21,7 @@ import org.springframework.security.web.util.matcher.RequestMatcher;
 import com.spatialcam.server.storage.S3Properties;
 import com.spatialcam.server.web.ContentSecurityPolicy;
 
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 
 /**
@@ -74,6 +75,9 @@ public class SecurityConfig {
                 // 순서가 핵심: CsrfFilter 가 원래 요청(쿠키)을 검사한 뒤에만 쿠키 → Bearer 헤더 (CookieTokenFilter javadoc)
                 .addFilterAfter(new CookieTokenFilter(), CsrfFilter.class)
                 .authorizeHttpRequests(a -> a
+                        // 비동기 디스패치(SSE 완료·타임아웃 때 서블릿이 다시 부르는 것)는 원래 요청이 이미 인가를 통과했다.
+                        // 여기서 다시 인가하면 그 시점엔 인증 정보가 없어 이미 커밋된 응답에 403 을 쓰려다 오류 로그가 난다.
+                        .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                         .requestMatchers(HttpMethod.POST, AuthPaths.publicPaths()).permitAll()
                         // 운영자: 기기 출고만. 사용자: 카메라 등록·조회. 서로의 영역에 들어가지 못한다
                         // (운영자는 카메라를 소유하지 않는다 → 얼굴 데이터 접근 경로가 생기지 않는다, 4d-1c 에서 마저 막음)
@@ -81,7 +85,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/cameras", "/api/cameras/**").hasRole("USER")
                         // 얼굴 데이터(후보·프로필)는 카메라 소유자만 — 운영자 계정으로는 볼 수 없다 (최소 권한)
                         .requestMatchers("/api/unknowns", "/api/unknowns/**",
-                                "/api/profiles", "/api/profiles/**").hasRole("USER")
+                                "/api/profiles", "/api/profiles/**", "/api/stream").hasRole("USER")
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
                 // 토큰 없음, 위조, 만료 -> 401 + "WWW-Authenticate: Bearer ..." (RFC 6750) — 헤더든 쿠키든 같은 검증

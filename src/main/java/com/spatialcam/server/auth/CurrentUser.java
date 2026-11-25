@@ -1,5 +1,7 @@
 package com.spatialcam.server.auth;
 
+import java.time.Instant;
+
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.jwt.Jwt;
 
@@ -22,5 +24,13 @@ public final class CurrentUser {
             return uid.longValue();
         }
         throw new IllegalStateException("authenticated principal has no " + TokenService.UID_CLAIM + " claim");
+    }
+
+    /** 로그인 토큰의 만료 시각 — 오래 열려 있는 연결(SSE)이 토큰보다 오래 살지 않게 할 때 쓴다. */
+    public static Instant tokenExpiresAt(Authentication authentication) {
+        if (authentication != null && authentication.getPrincipal() instanceof Jwt jwt && jwt.getExpiresAt() != null) {
+            return jwt.getExpiresAt();
+        }
+        throw new IllegalStateException("authenticated principal has no expiry");
     }
 }
