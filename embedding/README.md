@@ -63,3 +63,7 @@ docker compose up -d embedding
 - compose 에서 `ports` 없이 `internal: true` 네트워크(`embedding-net`)에만 붙는다 → 호스트에서도, 컨테이너 안에서 밖으로도 접근 불가.
   호출하는 쪽(서버 컨테이너)은 `embedding-net` 에 붙어 `http://embedding:8000` 을 쓴다.
 - 이미지에는 `HF_HUB_OFFLINE=1` — 구운 모델과 다른 `EMBED_*_MODEL` 을 런타임에 주면 내려받지 않고 `/health` 503 으로 실패한다.
+
+## 지연 측정
+
+[`bench/README.md`](bench/README.md) — 후보 모델별 CPU 지연(질의 1건, 배치 32), 마크다운 표 출력.
