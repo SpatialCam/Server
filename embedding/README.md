@@ -54,14 +54,19 @@ uvicorn --factory app.main:create_app --port 8000   # 처음 실행 시 HF 에�
 
 ## Docker / compose
 
+임베딩 서비스는 compose profile `rag` 라서 `--profile rag` 를 줘야 뜬다(`docker compose up -d` 는 postgres/s3 만).
+
 ```bash
-docker compose build embedding                                   # 가중치를 이미지에 포함 (런타임 다운로드 없음)
-EMBED_TEXT_MODEL=BAAI/bge-m3 docker compose build embedding      # 모델 교체 = 다시 빌드
-docker compose up -d embedding
+docker compose --profile rag build embedding                                  # 가중치를 이미지에 포함 (런타임 다운로드 없음)
+EMBED_TEXT_MODEL=BAAI/bge-m3 docker compose --profile rag build embedding     # 모델 교체 = 다시 빌드
+docker compose --profile rag up -d embedding
+curl http://127.0.0.1:8000/health                                             # 개발 override 가 연 루프백 주소
 ```
 
-- compose 에서 `ports` 없이 `internal: true` 네트워크(`embedding-net`)에만 붙는다 → 호스트에서도, 컨테이너 안에서 밖으로도 접근 불가.
-  호출하는 쪽(서버 컨테이너)은 `embedding-net` 에 붙어 `http://embedding:8000` 을 쓴다.
+- `compose.yaml` 은 `ports` 없이 `internal: true` 네트워크(`embedding-net`)에만 붙인다 → 호스트에서도, 컨테이너 안에서 밖으로도 접근 불가.
+  운영에서 호출하는 쪽(서버 컨테이너)은 `embedding-net` 에 붙어 `http://embedding:8000` 을 쓴다.
+- 개발: `compose.override.yaml`(자동 로드)이 `127.0.0.1:8000` 에만 publish 한다(서버 `EMBEDDING_URL` 기본값). internal 네트워크만으로는
+  publish 가 안 돼서 개발에서는 일반 네트워크도 붙는다. override 없이 보려면 `docker compose -f compose.yaml --profile rag up -d`.
 - 이미지에는 `HF_HUB_OFFLINE=1` — 구운 모델과 다른 `EMBED_*_MODEL` 을 런타임에 주면 내려받지 않고 `/health` 503 으로 실패한다.
 
 ## 지연 측정

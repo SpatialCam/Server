@@ -1,15 +1,19 @@
 # Server
 
-SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데이터를 받고, 영상은 S3 호환 오브젝트 스토리지(로컬 MinIO), 메타는 PostgreSQL, 벡터는 Pinecone 에 저장. 모바일/웹 클라이언트에 REST 로 제공.
+SpatialCam 의 클라우드 백엔드. Edge 에서 들어온 이벤트/메타데이터를 받고, 영상은 S3 호환 오브젝트 스토리지(로컬 MinIO), 메타와 Re-ID 벡터는 PostgreSQL 에 저장한다.
+자연어 검색 벡터는 self-hosted Qdrant 에 두는 파생 인덱스다(Postgres + S3 로 언제든 재구축). 웹 대시보드에 REST 로 제공.
 
 ## 기술 스택
 
 - Java 17, Spring Boot
 - gRPC (Edge 수신)
 - REST (클라이언트 제공)
-- PostgreSQL (메타데이터)
+- PostgreSQL (메타데이터, **Re-ID 벡터** — 서버는 키로 꺼내기만 하고 근접 검색하지 않는다. 프로필 version 과 한 트랜잭션)
 - S3 호환 오브젝트 스토리지 (영상 클립·대표 프레임) — 서버는 S3 API(AWS SDK v2)만 사용, 로컬은 MinIO
-- Pinecone (벡터 검색 / RAG)
+- Qdrant, self-hosted (자연어 검색 벡터 / RAG — 원본은 Postgres, Qdrant 는 재구축 가능한 파생 인덱스) — RAG 6-1 에서 추가
+- Python 임베딩 서비스 (`embedding/`, FastAPI — 텍스트·CLIP 벡터)
+
+벡터 저장소 결정 근거: Docs `design/server/rag_design.md` 2절 (Pinecone 원안 대신 Qdrant, Re-ID 벡터는 Postgres 유지).
 
 ## 사전 요구사항
 
@@ -27,6 +31,18 @@ docker compose up -d     # Postgres :5432 + MinIO(S3) :9000 (객체 브라우저
 ./gradlew test           # Testcontainers 가 Postgres/MinIO 를 따로 띄움 (Docker 필요)
 ```
 
+### RAG 임베딩 서비스 (profile `rag`)
+
+```bash
+docker compose --profile rag up -d     # + embedding (첫 실행 시 이미지 빌드: 가중치 포함, 수 분 · 약 4 GB)
+docker compose --profile rag down      # embedding 까지 정지
+```
+
+- 기본 `compose.yaml` 은 임베딩 서비스를 **내부망(`embedding-net`, internal)에만** 둔다 — 호스트 포트 없음.
+- 개발용 `compose.override.yaml`(자동 로드)이 `127.0.0.1:8000` 에만 publish 한다 → 호스트에서 실행한 서버가 `EMBEDDING_URL` 기본값으로 호출.
+- 운영은 서버도 compose 내부망에 붙여 `EMBEDDING_URL=http://embedding:8000` 으로 부르고 override 는 쓰지 않는다.
+- 모델·API·테스트: [`embedding/README.md`](embedding/README.md). 평가 세트: [`eval/rag/README.md`](eval/rag/README.md).
+
 환경변수 (기본값은 `application.properties`):
 
 | 변수 | 기본값 |
@@ -34,6 +50,7 @@ docker compose up -d     # Postgres :5432 + MinIO(S3) :9000 (객체 브라우저
 | `DB_URL` / `DB_USER` / `DB_PASSWORD` | `jdbc:postgresql://localhost:5432/spatialcam` / `spatialcam` / `spatialcam` |
 | `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` | `http://localhost:9000` / `spatialcam` / `spatialcam-secret` / `spatialcam` |
 | `GRPC_PORT` | `50051` |
+| `EMBEDDING_URL` | `http://127.0.0.1:8000` (개발 override 주소. 운영은 `http://embedding:8000`) |
 
 ### S3 이미지 고정
 
