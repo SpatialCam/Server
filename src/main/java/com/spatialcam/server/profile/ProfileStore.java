@@ -1,5 +1,6 @@
 package com.spatialcam.server.profile;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -56,18 +57,18 @@ public interface ProfileStore {
 
     /**
      * 후보 제안이 가리키는 프로필을 푼다 (엣지가 보낸 비교 대상 id → 서버 프로필). 피드의 사람 이름과 같은 규칙
-     * ({@code JdbcEventFeedStore}):
-     * <ol>
-     *   <li>direct — 그 카메라의 서버 프로필 id (5단계 동기화 이후 엣지가 서버 id 로 보낼 때). 삭제된 프로필이면 이름 없이.</li>
-     *   <li>alias — 카메라 로컬 id(unknown-N)의 <b>가장 최근 감지</b>가 살아 있는 프로필에 묶인 경우. 최근 감지가
-     *       미할당이거나 삭제된 프로필이면 풀지 않는다(번호 재사용 시 예전 사람으로 되돌아가지 않게).</li>
-     * </ol>
+     * ({@link LocalIdResolution}): direct(그 카메라의 서버 프로필 id, 삭제됐으면 이름 없이) 또는 alias(후보 감지 시각
+     * 이전의 최신 감지가 살아 있는 프로필에 묶인 로컬 id — 미할당·삭제면 풀지 않음).
      * 내 카메라의 ref 만 결과에 있다. 어느 쪽도 아니면 맵에 없다. 빈 컬렉션이면 조회 없이 빈 맵.
      */
     Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs);
 
-    /** 엣지가 후보와 함께 보낸 비교 대상 — 프로필·로컬 id 는 카메라별이라 카메라와 짝으로 다룬다. */
-    record SuggestionRef(String cameraId, String id) {
+    /**
+     * 엣지가 후보와 함께 보낸 비교 대상 — 프로필·로컬 id 는 카메라별이라 카메라와 짝으로 다룬다.
+     *
+     * @param asOf 기준 시각 = 그 후보의 감지 시각 (엣지가 그때의 갤러리와 비교했다)
+     */
+    record SuggestionRef(String cameraId, String id, Instant asOf) {
     }
 
     /**

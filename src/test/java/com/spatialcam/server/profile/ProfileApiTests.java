@@ -202,6 +202,20 @@ class ProfileApiTests {
     }
 
     @Test
+    void candidateDetectedBeforeTheReuseIsSuggestedTheEarlierPerson() {
+        // as-of: 엣지는 후보를 감지한 그때의 갤러리와 비교했다 — 그 뒤에 번호가 재사용돼도 그 후보의 제안은 엄마
+        Instant now = Instant.now();
+        String mom = register("엄마", seedCandidate(camera, "unknown-26", now.minusSeconds(3600), null, -1f));
+        String early = seedCandidate(camera, "unknown-27", now.minusSeconds(1800), "unknown-26", 0.6f);
+        seedCandidate(camera, "unknown-26", now.minusSeconds(60), null, -1f);   // 재사용: 새 사람 X
+        String late = seedCandidate(camera, "unknown-28", now, "unknown-26", 0.6f);
+
+        assertThat(suggestionOf(early)).containsEntry("profileId", mom).containsEntry("name", "엄마")
+                .containsEntry("localId", "unknown-26");
+        assertThat(suggestionOf(late)).containsEntry("profileId", "unknown-26").containsEntry("name", null);
+    }
+
+    @Test
     void latestLinkToADeletedPersonDoesNotFallBackToAnOlderOne() {
         Instant now = Instant.now();
         register("민수", seedCandidate(camera, "unknown-22", now.minusSeconds(3600), null, -1f));

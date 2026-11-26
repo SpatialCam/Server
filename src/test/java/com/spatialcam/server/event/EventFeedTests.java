@@ -157,6 +157,38 @@ class EventFeedTests {
     }
 
     @Test
+    void eventsBeforeANumberIsReusedKeepTheEarlierPerson() {
+        // as-of: 이벤트는 자기 발생 시각 이전의 최신 감지로 푼다 — 크래시 전 엄마의 이벤트는 재사용 뒤에도 엄마
+        register(alice, "엄마", detection(cameraA, "unknown-32", base.minusSeconds(100)));
+        String before = event(cameraA, FALL, base.minusSeconds(50), "엄마가 넘어짐", "unknown-32");
+        detection(cameraA, "unknown-32", base.minusSeconds(10));   // 재사용: 새 사람 X
+        String after = event(cameraA, FALL, base, "X 가 넘어짐", "unknown-32");
+
+        assertThat(itemOf(alice, before)).containsEntry("personName", "엄마").containsEntry("localId", "unknown-32");
+        assertThat(itemOf(alice, after)).containsEntry("personName", null).containsEntry("localId", "unknown-32");
+    }
+
+    @Test
+    void detectionInTheSameFrameAsTheEventResolves() {
+        // 엣지는 새 unknown-N 을 판정 프레임에서 만들고 UnknownDetected 를 먼저 보낸다 → 같은 시각이어도 풀려야 한다
+        register(alice, "엄마", detection(cameraA, "unknown-33", base));
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-33");
+
+        assertThat(itemOf(alice, fall)).containsEntry("personName", "엄마");
+    }
+
+    @Test
+    void nonPersonSubjectIsNeverNamed() {
+        // 구 엣지: 주체 클래스가 흔들려 개(16) 이벤트에 사람 id 가 실린 경우 — 저장은 그대로, 읽을 때 무시
+        register(alice, "엄마", detection(cameraA, "unknown-34", base.minusSeconds(100)));
+        String dog = eventOfClass(cameraA, 16, base, "unknown-34");
+
+        assertThat(itemOf(alice, dog)).containsEntry("personName", null).containsEntry("localId", null);
+        assertThat(jdbc.sql("select profile_id from events where event_id = ?").param(dog)
+                .query(String.class).single()).isEqualTo("unknown-34");
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void clipLinksAppearOnceTheClipArrives() {
         String withClip = event(cameraA, FALL, base, "넘어짐", null);
@@ -393,10 +425,22 @@ class EventFeedTests {
     }
 
     private String event(String cameraId, int type, Instant at, String description, String localId) {
+        return save(cameraId, type, 0, at, description, localId);
+    }
+
+    private String eventOfClass(String cameraId, int classId, Instant at, String localId) {
+        return save(cameraId, FALL, classId, at, null, localId);
+    }
+
+    private String save(String cameraId, int type, int classId, Instant at, String description, String localId) {
         String id = "test-" + UUID.randomUUID();
-        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, 0, null, null, null, description, localId,
-                false, null, at, new byte[] {1}, List.of()))).isTrue();
+        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, classId, null, null, null, description,
+                localId, false, null, at, new byte[] {1}, List.of()))).isTrue();
         return id;
+    }
+
+    private Map<String, Object> itemOf(String token, String eventId) {
+        return feed(token, "").stream().filter(e -> eventId.equals(e.get("eventId"))).findFirst().orElseThrow();
     }
 
     @SuppressWarnings("unchecked")

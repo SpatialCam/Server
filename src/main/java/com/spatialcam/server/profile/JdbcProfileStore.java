@@ -7,6 +7,8 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -197,13 +199,10 @@ public class JdbcProfileStore implements ProfileStore {
     }
 
     /**
-     * 한 문장으로 전부 푼다 (후보마다 조회하는 N+1 회피). (camera_id, ref) 쌍은 VALUES 목록으로 넘긴다 — Object[] 원소의
-     * 컬렉션은 Spring 이 "(?, ?), (?, ?)" 로 펼친다.
-     * alias 는 피드와 같은 규칙: (camera_id, local_id) 의 <b>최신 감지 행 자체</b>(unknowns_camera_local_idx, 동시각은
-     * event_id 로 결정)를 고른 뒤 그 행의 프로필을 본다. 최신 행이 미할당이거나 삭제된 프로필이면 못 푼다 — 예전 링크로
-     * 되돌아가지 않는다(엣지가 재시작 후 번호를 재사용하면 최신 행이 지금 그 번호의 사람이다, V3 주석).
-     * direct 는 삭제된 프로필도 잡아서 "서버 id 였다" 는 사실은 남기고 이름만 비운다(tombstone 은 name 이 이미 null).
-     * 두 조인 모두 프로필의 카메라를 후보의 카메라로 한정한다(프로필은 카메라별).
+     * 한 문장으로 전부 푼다 (후보마다 조회하는 N+1 회피). (camera_id, ref, as_of) 묶음은 VALUES 목록으로 넘긴다 —
+     * Object[] 원소의 컬렉션은 Spring 이 "(?, ?, ?), (?, ?, ?)" 로 펼친다. 규칙은 {@link LocalIdResolution} (피드와 공통):
+     * 기준 시각 = 후보의 감지 시각, 대상 = 사람(후보는 사람 Re-ID 에서만 생긴다). 결과에 행 번호(i)를 실어 입력 순서로
+     * 되짚는다 — VALUES 의 시각을 다시 읽어 키를 만들면 정밀도·시간대 표현 차이로 어긋날 수 있다.
      */
     @Override
     public Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs) {
@@ -211,31 +210,28 @@ public class JdbcProfileStore implements ProfileStore {
         if (refs.isEmpty()) {
             return targets;
         }
-        List<Object[]> pairs = refs.stream().distinct().map(r -> new Object[] {r.cameraId(), r.id()}).toList();
+        List<SuggestionRef> distinct = refs.stream().distinct().toList();
+        List<Object[]> keys = new ArrayList<>(distinct.size());
+        for (int i = 0; i < distinct.size(); i++) {
+            SuggestionRef r = distinct.get(i);
+            keys.add(new Object[] {i, r.cameraId(), r.id(), OffsetDateTime.ofInstant(r.asOf(), ZoneOffset.UTC)});
+        }
         jdbc.sql("""
-                        select k.camera_id, k.ref,
-                               d.profile_id as direct_id, d.name as direct_name,
-                               a.profile_id as alias_id, a.name as alias_name
-                        from (values :pairs) as k(camera_id, ref)
-                        left join profiles d on d.profile_id = k.ref and d.camera_id = k.camera_id
-                        left join lateral (
-                               select u.profile_id from unknowns u
-                               where u.camera_id = k.camera_id and u.local_id = k.ref
-                               order by u.detected_at desc, u.event_id desc
-                               limit 1) lu on true
-                        left join profiles a
-                               on a.profile_id = lu.profile_id and a.camera_id = k.camera_id and not a.deleted
+                        select k.i, who.profile_id, who.name, who.direct
+                        from (values :keys) as k(i, camera_id, ref, as_of)
+                        %s
                         where k.camera_id in %s
-                          and (d.profile_id is not null or a.profile_id is not null)
-                        """.formatted(OWNED_CAMERAS))
-                .param("pairs", pairs)
+                          and who.profile_id is not null
+                        """.formatted(
+                                LocalIdResolution.join("who", "k.camera_id", "k.ref",
+                                        String.valueOf(LocalIdResolution.PERSON_CLASS_ID),
+                                        "cast(k.as_of as timestamptz)"),
+                                OWNED_CAMERAS))
+                .param("keys", keys)
                 .param("owner", ownerId)
                 .query(rs -> {
-                    SuggestionRef ref = new SuggestionRef(rs.getString("camera_id"), rs.getString("ref"));
-                    String directId = rs.getString("direct_id");
-                    targets.put(ref, directId != null
-                            ? new SuggestionTarget(directId, rs.getString("direct_name"), true)
-                            : new SuggestionTarget(rs.getString("alias_id"), rs.getString("alias_name"), false));
+                    targets.put(distinct.get(rs.getInt("i")), new SuggestionTarget(
+                            rs.getString("profile_id"), rs.getString("name"), rs.getBoolean("direct")));
                 });
         return targets;
     }

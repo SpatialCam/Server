@@ -246,7 +246,7 @@ public class ProfileService {
     }
 
     private static ProfileStore.SuggestionRef suggestionRef(UnknownCandidate u) {
-        return new ProfileStore.SuggestionRef(u.cameraId(), u.bestProfileId());
+        return new ProfileStore.SuggestionRef(u.cameraId(), u.bestProfileId(), u.detectedAt());
     }
 
     /**

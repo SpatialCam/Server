@@ -31,8 +31,8 @@ public interface EventFeedStore {
     /**
      * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
      *
-     * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N)
-     * @param personName 등록된 사람 이름 — 직접 서버 프로필 id 이거나, 로컬 id 가 나중에 등록된 프로필에 묶였으면 그 이름.
+     * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N). 주체가 사람 클래스가 아니면 null
+     * @param personName 등록된 사람 이름 ({@link com.spatialcam.server.profile.LocalIdResolution} 규칙 — 발생 시각 기준).
      *                   모르면 null
      * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
      * @param unread     읽음 지점 이후에 서버가 받은 이벤트
