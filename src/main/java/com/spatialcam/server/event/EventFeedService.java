@@ -27,6 +27,8 @@ public class EventFeedService {
     static final int MAX_LIMIT = 200;
     /** seen 요청 1건의 id 상한 = 피드 한 번에 받을 수 있는 최대 개수. */
     static final int MAX_SEEN_IDS = 200;
+    /** seen 의 id 1개 길이 상한 — 엣지 event_id("&lt;camera_id&gt;-&lt;start_ms&gt;-&lt;seq&gt;", proto 주석)보다 넉넉하게, 요청 크기는 묶어 둔다. */
+    static final int MAX_EVENT_ID_LENGTH = 128;
     private static final String TYPE_PREFIX = "EVENT_TYPE_";
 
     private final EventFeedStore store;
@@ -52,8 +54,10 @@ public class EventFeedService {
      * 문제만 정확히 고쳐진다. 한계(지점 방식이라 남음): 보여 준 것보다 먼저 도착했지만 아직 펼치지 않은 옛 이벤트도 같이
      * 읽음이 된다 — 낙상은 수신 즉시 SSE 토스트가 따로 뜬다.
      *
+     * @param eventIds    보여 준 항목 id 들. 중복은 합쳐서 한 번으로 친다(개수 상한은 보낸 목록 길이 기준)
      * @param lastEventId 이전 계약(항목 1개). eventIds 와 함께 오면 합친다
-     * @throws InvalidRequestException 둘 다 없음 / 빈 id / eventIds 가 {@value #MAX_SEEN_IDS}개 초과 (→ 400)
+     * @throws InvalidRequestException 둘 다 없음(또는 빈 목록만) / null·빈 id / id 가 {@value #MAX_EVENT_ID_LENGTH}자 초과 /
+     *                                 eventIds 가 {@value #MAX_SEEN_IDS}개 초과 (→ 400)
      * @throws NotFoundException       내 이벤트가 하나도 없음 — 없는 id·남의 id 만 옴 (→ 404, 구분 없음).
      *                                 일부만 내 것이면 그것들로 옮기고 나머지는 무시한다(그사이 사라진 항목이 섞여도 동작)
      */
@@ -65,17 +69,11 @@ public class EventFeedService {
                 throw new InvalidRequestException("at most " + MAX_SEEN_IDS + " eventIds");
             }
             for (String id : eventIds) {
-                if (id == null || id.isBlank()) {
-                    throw new InvalidRequestException("eventIds must not contain blank ids");
-                }
-                ids.add(id);
+                ids.add(checkedId(id, "eventIds"));
             }
         }
         if (lastEventId != null) {
-            if (lastEventId.isBlank()) {
-                throw new InvalidRequestException("lastEventId must not be blank");
-            }
-            ids.add(lastEventId);
+            ids.add(checkedId(lastEventId, "lastEventId"));
         }
         if (ids.isEmpty()) {
             throw new InvalidRequestException("eventIds or lastEventId is required");
@@ -83,6 +81,16 @@ public class EventFeedService {
         if (!store.markSeen(ownerId, ids)) {
             throw new NotFoundException("none of the " + ids.size() + " events found");
         }
+    }
+
+    private static String checkedId(String id, String field) {
+        if (id == null || id.isBlank()) {
+            throw new InvalidRequestException(field + " must not contain blank ids");
+        }
+        if (id.length() > MAX_EVENT_ID_LENGTH) {
+            throw new InvalidRequestException(field + " ids must be at most " + MAX_EVENT_ID_LENGTH + " characters");
+        }
+        return id;
     }
 
     private EventResult toResult(EventFeedStore.FeedRow r) {

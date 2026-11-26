@@ -198,9 +198,12 @@ public class JdbcProfileStore implements ProfileStore {
 
     /**
      * 한 문장으로 전부 푼다 (후보마다 조회하는 N+1 회피). (camera_id, ref) 쌍은 VALUES 목록으로 넘긴다 — Object[] 원소의
-     * 컬렉션은 Spring 이 "(?, ?), (?, ?)" 로 펼친다. alias 는 피드의 lateral 조인과 같은 모양
-     * (unknowns_camera_local_idx, 삭제된 프로필 제외, 최근 감지 1건). direct 는 삭제된 프로필도 잡아서 "서버 id 였다" 는
-     * 사실은 남기고 이름만 비운다(tombstone 은 name 이 이미 null).
+     * 컬렉션은 Spring 이 "(?, ?), (?, ?)" 로 펼친다.
+     * alias 는 피드와 같은 규칙: (camera_id, local_id) 의 <b>최신 감지 행 자체</b>(unknowns_camera_local_idx, 동시각은
+     * event_id 로 결정)를 고른 뒤 그 행의 프로필을 본다. 최신 행이 미할당이거나 삭제된 프로필이면 못 푼다 — 예전 링크로
+     * 되돌아가지 않는다(엣지가 재시작 후 번호를 재사용하면 최신 행이 지금 그 번호의 사람이다, V3 주석).
+     * direct 는 삭제된 프로필도 잡아서 "서버 id 였다" 는 사실은 남기고 이름만 비운다(tombstone 은 name 이 이미 null).
+     * 두 조인 모두 프로필의 카메라를 후보의 카메라로 한정한다(프로필은 카메라별).
      */
     @Override
     public Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs) {
@@ -216,11 +219,12 @@ public class JdbcProfileStore implements ProfileStore {
                         from (values :pairs) as k(camera_id, ref)
                         left join profiles d on d.profile_id = k.ref and d.camera_id = k.camera_id
                         left join lateral (
-                               select p.profile_id, p.name from unknowns u
-                               join profiles p on p.profile_id = u.profile_id and not p.deleted
+                               select u.profile_id from unknowns u
                                where u.camera_id = k.camera_id and u.local_id = k.ref
-                               order by u.detected_at desc
-                               limit 1) a on true
+                               order by u.detected_at desc, u.event_id desc
+                               limit 1) lu on true
+                        left join profiles a
+                               on a.profile_id = lu.profile_id and a.camera_id = k.camera_id and not a.deleted
                         where k.camera_id in %s
                           and (d.profile_id is not null or a.profile_id is not null)
                         """.formatted(OWNED_CAMERAS))

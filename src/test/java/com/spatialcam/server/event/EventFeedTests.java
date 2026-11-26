@@ -134,6 +134,29 @@ class EventFeedTests {
     }
 
     @Test
+    void reusedLocalIdFollowsItsLatestDetectionEvenWhenUnassigned() {
+        // 엣지가 재시작해 unknown-30 번호를 새 사람에게 다시 쓴 경우: 최신 감지 행이 지금 그 번호의 사람이다
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-30");
+        register(alice, "엄마", detection(cameraA, "unknown-30", base.minusSeconds(100)));
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", "엄마");
+
+        detection(cameraA, "unknown-30", base.minusSeconds(10));   // 새 사람 X — 아직 이름 없음
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", null);
+    }
+
+    @Test
+    void latestLinkToADeletedPersonDoesNotFallBackToAnOlderOne() {
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-31");
+        register(alice, "민수", detection(cameraA, "unknown-31", base.minusSeconds(100)));
+        String jisu = register(alice, "지수", detection(cameraA, "unknown-31", base.minusSeconds(10)));
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", "지수");
+
+        http.delete().uri("/api/profiles/" + jisu)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", null);
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void clipLinksAppearOnceTheClipArrives() {
         String withClip = event(cameraA, FALL, base, "넘어짐", null);
@@ -297,7 +320,49 @@ class EventFeedTests {
         assertThat(unreadCount(alice)).isEqualTo(1);                                    // 아무것도 안 바뀜
     }
 
+    @Test
+    void seenLimitsAreInclusiveAndDuplicatesCountOnce() {
+        String older = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String newer = event(cameraA, FALL, base, null, null);
+        String id128 = "x".repeat(128);
+        String id129 = "x".repeat(129);
+
+        // id 길이: 128자는 통과(없는 id 라 404), 129자는 400 — eventIds·lastEventId 둘 다
+        assertThat(seenIds(alice, List.of(id128))).isEqualTo(404);
+        assertThat(seenIds(alice, List.of(older, id129))).isEqualTo(400);
+        assertThat(postSeen(alice, Map.of("lastEventId", id129))).isEqualTo(400);
+        assertThat(unreadCount(alice)).isEqualTo(2);
+
+        // 중복 id 는 한 번으로 친다
+        assertThat(seenIds(alice, List.of(older, older))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+
+        // 정확히 200개는 받는다
+        List<String> exactly200 = new java.util.ArrayList<>(
+                java.util.stream.IntStream.range(0, 199).mapToObj(i -> "id-" + i).toList());
+        exactly200.add(newer);
+        assertThat(seenIds(alice, exactly200)).isEqualTo(204);
+        assertThat(unreadCount(alice)).isZero();
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /** 수신 경로가 남기는 후보 감지 행 (unknowns). */
+    private String detection(String cameraId, String localId, Instant at) {
+        String id = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknowns.insertIfAbsent(new UnknownDetection(id, cameraId, localId, at, embedding, -1f, null));
+        return id;
+    }
+
+    private String register(String token, String name, String unknownEventId) {
+        ResponseEntity<Map> res = http.post().uri("/api/profiles")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", name, "unknownEventIds", List.of(unknownEventId))).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).as("register %s", res.getBody()).isEqualTo(201);
+        return (String) res.getBody().get("profileId");
+    }
 
     private int seenIds(String token, List<String> eventIds) {
         return postSeen(token, Map.of("eventIds", eventIds));

@@ -189,6 +189,42 @@ class ProfileApiTests {
         assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-16").containsEntry("name", null);
     }
 
+    @Test
+    void reusedLocalIdWhoseLatestDetectionIsUnassignedIsNotResolved() {
+        // 엣지가 재시작해 unknown-20 을 새 사람 X 에게 다시 씀 — 예전 "엄마" 로 풀면 잘못된 attach → 임베딩 오염
+        Instant now = Instant.now();
+        register("엄마", seedCandidate(camera, "unknown-20", now.minusSeconds(3600), null, -1f));
+        seedCandidate(camera, "unknown-20", now.minusSeconds(60), null, -1f);   // X, 아직 이름 없음
+        String candidate = seedCandidate(camera, "unknown-21", now, "unknown-20", 0.6f);
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-20").containsEntry("name", null)
+                .containsEntry("localId", "unknown-20");
+    }
+
+    @Test
+    void latestLinkToADeletedPersonDoesNotFallBackToAnOlderOne() {
+        Instant now = Instant.now();
+        register("민수", seedCandidate(camera, "unknown-22", now.minusSeconds(3600), null, -1f));
+        String jisu = register("지수", seedCandidate(camera, "unknown-22", now.minusSeconds(60), null, -1f));
+        String candidate = seedCandidate(camera, "unknown-23", now, "unknown-22", 0.6f);
+        http.delete().uri("/api/profiles/" + jisu).retrieve().toBodilessEntity();
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-22").containsEntry("name", null)
+                .containsEntry("localId", "unknown-22");
+    }
+
+    @Test
+    void serverIdOfAnotherCameraIsReturnedAsSentWithItAsLocalId() {
+        // 프로필은 카메라별 — 다른 카메라(내 것이어도)의 서버 id 는 풀지 않고, 못 푼 로컬 id 와 같은 모양으로 돌려준다
+        String otherCameraId = "cam-other-" + UUID.randomUUID();
+        own(otherCameraId);
+        String mom = register("엄마", seedUnknownOn(otherCameraId, "unknown-24", randomBytes(100)));
+        String candidate = seedCandidate(camera, "unknown-25", Instant.now(), mom, 0.6f);
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", mom).containsEntry("name", null)
+                .containsEntry("localId", mom);
+    }
+
     // ---------------------------------------------------------------- 등록 (파편 병합)
 
     @Test

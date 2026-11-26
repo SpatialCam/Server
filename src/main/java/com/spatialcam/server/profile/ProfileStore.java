@@ -59,9 +59,10 @@ public interface ProfileStore {
      * ({@code JdbcEventFeedStore}):
      * <ol>
      *   <li>direct — 그 카메라의 서버 프로필 id (5단계 동기화 이후 엣지가 서버 id 로 보낼 때). 삭제된 프로필이면 이름 없이.</li>
-     *   <li>alias — 카메라 로컬 id(unknown-N)가 등록된 프로필에 묶인 경우. 같은 로컬 id 가 여러 번 묶였으면 최근 감지를 따른다.</li>
+     *   <li>alias — 카메라 로컬 id(unknown-N)의 <b>가장 최근 감지</b>가 살아 있는 프로필에 묶인 경우. 최근 감지가
+     *       미할당이거나 삭제된 프로필이면 풀지 않는다(번호 재사용 시 예전 사람으로 되돌아가지 않게).</li>
      * </ol>
-     * 내 카메라의 ref 만 결과에 있다. 어느 쪽도 아니면(아직 이름 없는 로컬 id) 맵에 없다.
+     * 내 카메라의 ref 만 결과에 있다. 어느 쪽도 아니면 맵에 없다. 빈 컬렉션이면 조회 없이 빈 맵.
      */
     Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs);
 
