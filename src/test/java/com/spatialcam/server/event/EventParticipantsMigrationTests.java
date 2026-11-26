@@ -33,36 +33,47 @@ class EventParticipantsMigrationTests {
     @Test
     void existingEventsGetTheirSubjectBackfilled() {
         String schema = "backfill_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        flyway(schema, "8").migrate();
+        try {
+            flyway(schema, "8").migrate();
 
-        jdbc.sql("""
-                        insert into %s.events (event_id, camera_id, type, track_id, class_id, box_x, box_y, box_w, box_h,
-                                               profile_id, profile_known, wall_time, raw)
-                        values ('e-with', 'cam-1', 2, 7, 0, 10, 20, 30, 40, 'unknown-3', false,
-                                '2026-11-01T10:00:00Z', '\\x01'),
-                               ('e-bare', 'cam-2', 4, 9, 16, null, null, null, null, null, false,
-                                '2026-11-02T10:00:00Z', '\\x01')
-                        """.formatted(schema)).update();
+            jdbc.sql("""
+                            insert into %s.events (event_id, camera_id, type, track_id, class_id, box_x, box_y, box_w, box_h,
+                                                   profile_id, profile_known, wall_time, raw)
+                            values ('e-with', 'cam-1', 2, 7, 0, 10, 20, 30, 40, 'unknown-3', false,
+                                    '2026-11-01T10:00:00Z', '\\x01'),
+                                   ('e-bare', 'cam-2', 4, 9, 16, null, null, null, null, null, false,
+                                    '2026-11-02T10:00:00Z', '\\x01')
+                            """.formatted(schema)).update();
 
-        flyway(schema, "9").migrate();
+            flyway(schema, "9").migrate();
 
-        List<Map<String, Object>> rows = jdbc.sql("""
-                        select p.event_id, p.ordinal, p.role, p.camera_id, p.track_id, p.class_id,
-                               p.box_x, p.box_h, p.profile_id, p.profile_known, p.wall_time = e.wall_time as same_time
-                        from %1$s.event_participants p join %1$s.events e using (event_id)
-                        order by p.event_id
-                        """.formatted(schema)).query().listOfRows();
-        assertThat(rows).hasSize(2);
-        assertThat(rows.get(0)).containsEntry("event_id", "e-bare").containsEntry("ordinal", 0)
-                .containsEntry("role", "SUBJECT").containsEntry("camera_id", "cam-2").containsEntry("class_id", 16)
-                .containsEntry("box_x", null).containsEntry("profile_id", null).containsEntry("same_time", true);
-        assertThat(rows.get(1)).containsEntry("event_id", "e-with").containsEntry("role", "SUBJECT")
-                .containsEntry("camera_id", "cam-1").containsEntry("track_id", 7).containsEntry("class_id", 0)
-                .containsEntry("box_x", 10).containsEntry("box_h", 40)
-                .containsEntry("profile_id", "unknown-3").containsEntry("profile_known", false)
-                .containsEntry("same_time", true);
+            List<Map<String, Object>> rows = jdbc.sql("""
+                            select p.event_id, p.ordinal, p.role, p.camera_id, p.track_id, p.class_id,
+                                   p.box_x, p.box_h, p.profile_id, p.profile_known, p.wall_time = e.wall_time as same_time
+                            from %1$s.event_participants p join %1$s.events e using (event_id)
+                            order by p.event_id
+                            """.formatted(schema)).query().listOfRows();
+            assertThat(rows).hasSize(2);
+            assertThat(rows.get(0)).containsEntry("event_id", "e-bare").containsEntry("ordinal", 0)
+                    .containsEntry("role", "SUBJECT").containsEntry("camera_id", "cam-2").containsEntry("class_id", 16)
+                    .containsEntry("box_x", null).containsEntry("profile_id", null).containsEntry("same_time", true);
+            assertThat(rows.get(1)).containsEntry("event_id", "e-with").containsEntry("role", "SUBJECT")
+                    .containsEntry("camera_id", "cam-1").containsEntry("track_id", 7).containsEntry("class_id", 0)
+                    .containsEntry("box_x", 10).containsEntry("box_h", 40)
+                    .containsEntry("profile_id", "unknown-3").containsEntry("profile_known", false)
+                    .containsEntry("same_time", true);
 
-        jdbc.sql("drop schema " + schema + " cascade").update();
+            // FK·인덱스는 backfill 뒤에 만들어진다 — 둘 다 있어야 한다
+            jdbc.sql("delete from %s.events where event_id = 'e-with'".formatted(schema)).update();
+            assertThat(jdbc.sql("select count(*) from %s.event_participants".formatted(schema))
+                    .query(Integer.class).single()).isEqualTo(1);   // on delete cascade
+            assertThat(jdbc.sql("""
+                            select count(*) from pg_indexes
+                            where schemaname = ? and indexname = 'event_participants_person_idx'
+                            """).param(schema).query(Integer.class).single()).isEqualTo(1);
+        } finally {
+            jdbc.sql("drop schema if exists " + schema + " cascade").update();
+        }
     }
 
     private Flyway flyway(String schema, String target) {

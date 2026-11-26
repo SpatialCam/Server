@@ -67,7 +67,7 @@ public class EventController {
      *
      * @param classId    COCO id (엣지 판정 대상: 0 사람, 15 고양이, 16 개). 이름표는 화면이 고른다
      * @param localId    엣지가 보낸 id (unknown-N 등). 사람이 아니거나 미해석이면 null
-     * @param profileId  등록된 사람으로 풀렸으면 그 서버 프로필 id, 아니면 null
+     * @param profileId  등록된 사람으로 풀렸으면 그 서버 프로필 id, 아니면 null (삭제된 프로필도 null)
      * @param personName 등록 이름, 모르면 null
      */
     public record CompanionView(int classId, String localId, String profileId, String personName) {

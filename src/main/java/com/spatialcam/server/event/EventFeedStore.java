@@ -37,7 +37,7 @@ public interface EventFeedStore {
 
     /**
      * @param localId    엣지가 보낸 id. 사람 클래스가 아니면 null
-     * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id, 아니면 null
+     * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id, 아니면 null (삭제된 프로필도 null)
      * @param personName 등록 이름, 모르면 null
      */
     record CompanionRow(int classId, String localId, String profileId, String personName) {

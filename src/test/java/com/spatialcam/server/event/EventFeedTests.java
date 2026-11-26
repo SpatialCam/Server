@@ -219,6 +219,72 @@ class EventFeedTests {
     }
 
     @Test
+    void asOfToleratesADetectionStampedJustAfterTheEvent() {
+        // 엣지는 이벤트마다 발생 시각을 따로 찍는다 — 같은 프레임의 감지가 1ms 늦게 찍혀도 풀려야 한다
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-50");
+        register(alice, "엄마", detection(cameraA, "unknown-50", base.plusMillis(1)));
+        // 여유(5초) 밖의 감지는 이 이벤트 이후의 사람이다
+        String other = event(cameraA, FALL, base.minusSeconds(30), "넘어짐", "unknown-51");
+        register(alice, "아빠", detection(cameraA, "unknown-51", base.minusSeconds(30).plusSeconds(6)));
+
+        assertThat(itemOf(alice, fall)).containsEntry("personName", "엄마");
+        assertThat(itemOf(alice, other)).containsEntry("personName", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void companionByServerIdResolvesAndHidesADeletedProfile() {
+        // 5단계 동기화 이후 엣지는 등록된 사람을 서버 프로필 id 로 보낸다 (direct)
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-53", base.minusSeconds(100)));
+        String fall = eventWithCompanions(cameraA, base, List.of(new EventRecord.Participant(11, 0, null, mom, true)));
+
+        assertThat(((List<Map<String, Object>>) itemOf(alice, fall).get("companions")).get(0))
+                .containsEntry("localId", mom).containsEntry("profileId", mom).containsEntry("personName", "엄마");
+
+        http.delete().uri("/api/profiles/" + mom)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        // 삭제된 프로필(tombstone) id 는 내보내지 않는다 — 없는 사람으로 가는 링크가 생기지 않게
+        assertThat(((List<Map<String, Object>>) itemOf(alice, fall).get("companions")).get(0))
+                .containsEntry("profileId", null).containsEntry("personName", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void companionNamesFollowTheAsOfRuleAcrossAReuse() {
+        register(alice, "엄마", detection(cameraA, "unknown-52", base.minusSeconds(100)));
+        String before = eventWithCompanions(cameraA, base.minusSeconds(50),
+                List.of(new EventRecord.Participant(11, 0, null, "unknown-52", false)));
+        detection(cameraA, "unknown-52", base.minusSeconds(10));   // 재사용: 새 사람 X
+        String after = eventWithCompanions(cameraA, base,
+                List.of(new EventRecord.Participant(11, 0, null, "unknown-52", false)));
+
+        assertThat(((List<Map<String, Object>>) itemOf(alice, before).get("companions")).get(0))
+                .containsEntry("personName", "엄마");
+        assertThat(((List<Map<String, Object>>) itemOf(alice, after).get("companions")).get(0))
+                .containsEntry("personName", null).containsEntry("profileId", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void eachItemOfEveryPageGetsItsOwnCompanions() {
+        String e1 = eventWithCompanions(cameraA, base.minusSeconds(3), List.of(new EventRecord.Participant(31, 0, null, null, false)));
+        String e2 = eventWithCompanions(cameraA, base.minusSeconds(2), List.of(new EventRecord.Participant(32, 0, null, null, false),
+                new EventRecord.Participant(42, 15, null, null, false)));
+        String e3 = eventWithCompanions(cameraA, base.minusSeconds(1), List.of(new EventRecord.Participant(33, 16, null, null, false)));
+
+        List<Map<String, Object>> first = feed(alice, "?limit=2");
+        assertThat(ids(first)).containsExactly(e3, e2);
+        assertThat((List<Map<String, Object>>) first.get(0).get("companions")).extracting(c -> c.get("classId"))
+                .containsExactly(16);
+        assertThat((List<Map<String, Object>>) first.get(1).get("companions")).extracting(c -> c.get("classId"))
+                .containsExactly(0, 15);
+
+        List<Map<String, Object>> next = feed(alice, "?limit=2&before=" + first.get(1).get("occurredAt"));
+        assertThat(ids(next)).containsExactly(e1);
+        assertThat((List<Map<String, Object>>) next.get(0).get("companions")).hasSize(1);
+    }
+
+    @Test
     void eventWithoutCompanionsHasAnEmptyList() {
         String fall = event(cameraA, FALL, base, null, "unknown-1");   // 구 엣지 또는 혼자 있던 장면
 

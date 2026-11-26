@@ -84,7 +84,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
     private static final String COMPANIONS = """
             select pp.event_id, pp.class_id,
                    %1$s as local_id,
-                   who.profile_id, who.name
+                   case when who.deleted then null else who.profile_id end as profile_id,
+                   who.name
             from event_participants pp
             %2$s
             where pp.event_id in (:ids)

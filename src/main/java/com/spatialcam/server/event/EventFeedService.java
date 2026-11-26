@@ -142,7 +142,7 @@ public class EventFeedService {
 
         /**
          * @param localId    엣지가 보낸 id. 사람이 아니면 null
-         * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id
+         * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id (삭제된 프로필이면 null)
          * @param personName 등록 이름, 모르면 null
          */
         public record Companion(int classId, String localId, String profileId, String personName) {
