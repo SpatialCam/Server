@@ -54,6 +54,25 @@ public interface ProfileStore {
     /** 내 카메라들의 프로필. */
     List<Profile> listProfiles(long ownerId);
 
-    /** 내 카메라의 삭제되지 않은 프로필 이름. 없는 id·남의 id 는 맵에 없다. */
-    Map<String, String> namesOf(long ownerId, Collection<String> profileIds);
+    /**
+     * 후보 제안이 가리키는 프로필을 푼다 (엣지가 보낸 비교 대상 id → 서버 프로필). 피드의 사람 이름과 같은 규칙
+     * ({@code JdbcEventFeedStore}):
+     * <ol>
+     *   <li>direct — 그 카메라의 서버 프로필 id (5단계 동기화 이후 엣지가 서버 id 로 보낼 때). 삭제된 프로필이면 이름 없이.</li>
+     *   <li>alias — 카메라 로컬 id(unknown-N)가 등록된 프로필에 묶인 경우. 같은 로컬 id 가 여러 번 묶였으면 최근 감지를 따른다.</li>
+     * </ol>
+     * 내 카메라의 ref 만 결과에 있다. 어느 쪽도 아니면(아직 이름 없는 로컬 id) 맵에 없다.
+     */
+    Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs);
+
+    /** 엣지가 후보와 함께 보낸 비교 대상 — 프로필·로컬 id 는 카메라별이라 카메라와 짝으로 다룬다. */
+    record SuggestionRef(String cameraId, String id) {
+    }
+
+    /**
+     * @param name   등록 이름. 삭제된 프로필이면 null
+     * @param direct true = 엣지가 서버 프로필 id 로 보냄, false = 로컬 id 를 묶인 프로필로 풀었음
+     */
+    record SuggestionTarget(String profileId, String name, boolean direct) {
+    }
 }

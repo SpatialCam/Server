@@ -113,6 +113,82 @@ class ProfileApiTests {
         assertThat(res.body()).isEqualTo(jpeg);
     }
 
+    // ---------------------------------------------------------------- 제안 ("혹시 이 사람?") 풀기
+
+    @Test
+    void suggestedLocalIdResolvesToTheRegisteredPerson() {
+        String mom = register("엄마", seedUnknown("unknown-3", randomBytes(100)));
+        String candidate = seedCandidate(camera, "unknown-8", Instant.now(), "unknown-3", 0.71f);
+
+        Map<String, Object> s = suggestionOf(candidate);
+        assertThat(s).containsEntry("profileId", mom).containsEntry("name", "엄마")
+                .containsEntry("localId", "unknown-3");
+        assertThat(((Number) s.get("score")).doubleValue()).isCloseTo(0.71, within(1e-6));
+
+        // 이름을 바꾸면 다음 조회에 바로 반영된다 (이름은 저장해 두지 않고 매번 원본에서 푼다)
+        http.patch().uri("/api/profiles/" + mom).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", "어머니")).retrieve().toBodilessEntity();
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", mom).containsEntry("name", "어머니");
+    }
+
+    @Test
+    void unresolvedLocalIdIsReturnedAsTheEdgeSentIt() {
+        seedUnknown("unknown-4", randomBytes(100));                       // 아직 이름 없는 다른 후보
+        String candidate = seedCandidate(camera, "unknown-9", Instant.now(), "unknown-4", 0.6f);
+        String noSuggestion = seedUnknown("unknown-10", randomBytes(100));   // 엣지 갤러리가 비어 있었음
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-4").containsEntry("name", null)
+                .containsEntry("localId", "unknown-4");
+        assertThat(unknowns().stream().filter(u -> noSuggestion.equals(u.get("eventId"))).findFirst().orElseThrow())
+                .containsEntry("suggestion", null);
+    }
+
+    @Test
+    void deletedPersonIsNotSuggestedByName() {
+        String dad = register("아빠", seedUnknown("unknown-5", randomBytes(100)));
+        String viaLocal = seedCandidate(camera, "unknown-11", Instant.now(), "unknown-5", 0.6f);
+        String viaServerId = seedCandidate(camera, "unknown-12", Instant.now(), dad, 0.6f);
+        http.delete().uri("/api/profiles/" + dad).retrieve().toBodilessEntity();
+
+        // 로컬 id 는 더 이상 풀리지 않는다 → 엣지가 보낸 그대로
+        assertThat(suggestionOf(viaLocal)).containsEntry("profileId", "unknown-5").containsEntry("name", null)
+                .containsEntry("localId", "unknown-5");
+        // 서버 id 로 직접 온 제안: id 는 남지만 이름은 없다 (tombstone)
+        assertThat(suggestionOf(viaServerId)).containsEntry("profileId", dad).containsEntry("name", null)
+                .containsEntry("localId", null);
+    }
+
+    @Test
+    void suggestionByServerProfileIdKeepsItAndHasNoLocalId() {
+        String mom = register("엄마", seedUnknown("unknown-13", randomBytes(100)));
+        String candidate = seedCandidate(camera, "unknown-14", Instant.now(), mom, 0.8f);   // 5단계 동기화 이후의 모양
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", mom).containsEntry("name", "엄마")
+                .containsEntry("localId", null);
+    }
+
+    @Test
+    void sameLocalIdLinkedTwiceFollowsTheMostRecentDetection() {
+        // 엣지가 재시작해 로컬 id 를 다시 쓰면 같은 unknown-6 이 다른 사람에게 묶일 수 있다 — 피드와 같은 규칙(최근 감지)
+        Instant now = Instant.now();
+        String older = register("민수", seedCandidate(camera, "unknown-6", now.minusSeconds(3600), null, -1f));
+        String newer = register("지수", seedCandidate(camera, "unknown-6", now.minusSeconds(60), null, -1f));
+        String candidate = seedCandidate(camera, "unknown-15", now, "unknown-6", 0.5f);
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", newer).containsEntry("name", "지수");
+        assertThat(older).isNotEqualTo(newer);
+    }
+
+    @Test
+    void localIdIsResolvedOnlyWithinTheSameCamera() {
+        String otherCameraId = "cam-other-" + UUID.randomUUID();
+        own(otherCameraId);   // 내 다른 카메라 — 로컬 id 는 카메라마다 따로 매겨진다
+        register("엄마", seedUnknownOn(otherCameraId, "unknown-16", randomBytes(100)));
+        String candidate = seedCandidate(camera, "unknown-17", Instant.now(), "unknown-16", 0.6f);
+
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-16").containsEntry("name", null);
+    }
+
     // ---------------------------------------------------------------- 등록 (파편 병합)
 
     @Test
@@ -245,6 +321,31 @@ class ProfileApiTests {
         storage.put(key, jpeg, "image/jpeg");
         unknownStore.markSnapshotStored(eventId, key);
         return eventId;
+    }
+
+    /** 엣지가 "가장 비슷했지만 임계 미달" 후보(bestProfileId, bestScore)를 함께 보낸 감지. bestScore -1 = 비교 대상 없음. */
+    private String seedCandidate(String cameraId, String localId, Instant detectedAt, String bestProfileId,
+                                 float bestScore) {
+        String eventId = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknownStore.insertIfAbsent(new UnknownDetection(eventId, cameraId, localId, detectedAt, embedding,
+                bestScore, bestProfileId));
+        return eventId;
+    }
+
+    private String register(String name, String unknownEventId) {
+        ResponseEntity<Map> res = post("/api/profiles", Map.of("name", name, "unknownEventIds", List.of(unknownEventId)));
+        assertThat(res.getStatusCode().value()).as("register: %s", res.getBody()).isEqualTo(201);
+        return (String) res.getBody().get("profileId");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> suggestionOf(String eventId) {
+        Map<String, Object> item = unknowns().stream().filter(u -> eventId.equals(u.get("eventId")))
+                .findFirst().orElseThrow();
+        assertThat(item.get("suggestion")).as("suggestion of %s", eventId).isNotNull();
+        return (Map<String, Object>) item.get("suggestion");
     }
 
     private List<Map<String, Object>> unknowns() {

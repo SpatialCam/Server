@@ -196,20 +196,44 @@ public class JdbcProfileStore implements ProfileStore {
                 .list();
     }
 
+    /**
+     * 한 문장으로 전부 푼다 (후보마다 조회하는 N+1 회피). (camera_id, ref) 쌍은 VALUES 목록으로 넘긴다 — Object[] 원소의
+     * 컬렉션은 Spring 이 "(?, ?), (?, ?)" 로 펼친다. alias 는 피드의 lateral 조인과 같은 모양
+     * (unknowns_camera_local_idx, 삭제된 프로필 제외, 최근 감지 1건). direct 는 삭제된 프로필도 잡아서 "서버 id 였다" 는
+     * 사실은 남기고 이름만 비운다(tombstone 은 name 이 이미 null).
+     */
     @Override
-    public Map<String, String> namesOf(long ownerId, Collection<String> profileIds) {
-        Map<String, String> names = new HashMap<>();
-        if (profileIds.isEmpty()) {
-            return names;
+    public Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs) {
+        Map<SuggestionRef, SuggestionTarget> targets = new HashMap<>();
+        if (refs.isEmpty()) {
+            return targets;
         }
-        jdbc.sql("select profile_id, name from profiles where profile_id in (:ids) and not deleted and camera_id in "
-                        + OWNED_CAMERAS)
-                .param("ids", profileIds)
+        List<Object[]> pairs = refs.stream().distinct().map(r -> new Object[] {r.cameraId(), r.id()}).toList();
+        jdbc.sql("""
+                        select k.camera_id, k.ref,
+                               d.profile_id as direct_id, d.name as direct_name,
+                               a.profile_id as alias_id, a.name as alias_name
+                        from (values :pairs) as k(camera_id, ref)
+                        left join profiles d on d.profile_id = k.ref and d.camera_id = k.camera_id
+                        left join lateral (
+                               select p.profile_id, p.name from unknowns u
+                               join profiles p on p.profile_id = u.profile_id and not p.deleted
+                               where u.camera_id = k.camera_id and u.local_id = k.ref
+                               order by u.detected_at desc
+                               limit 1) a on true
+                        where k.camera_id in %s
+                          and (d.profile_id is not null or a.profile_id is not null)
+                        """.formatted(OWNED_CAMERAS))
+                .param("pairs", pairs)
                 .param("owner", ownerId)
                 .query(rs -> {
-                    names.put(rs.getString("profile_id"), rs.getString("name"));
+                    SuggestionRef ref = new SuggestionRef(rs.getString("camera_id"), rs.getString("ref"));
+                    String directId = rs.getString("direct_id");
+                    targets.put(ref, directId != null
+                            ? new SuggestionTarget(directId, rs.getString("direct_name"), true)
+                            : new SuggestionTarget(rs.getString("alias_id"), rs.getString("alias_name"), false));
                 });
-        return names;
+        return targets;
     }
 
     // ------------------------------------------------------------------ 매핑

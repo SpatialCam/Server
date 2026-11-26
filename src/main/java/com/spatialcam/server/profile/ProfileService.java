@@ -3,7 +3,6 @@ package com.spatialcam.server.profile;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -63,10 +62,11 @@ public class ProfileService {
     public List<CandidateResult> listCandidates(long ownerId, int limit) {
         int bounded = Math.max(1, Math.min(limit, MAX_CANDIDATE_LIMIT));   // Math.clamp 는 Java 21 — toolchain 17
         List<UnknownCandidate> unknowns = store.listUnassignedUnknowns(ownerId, bounded);
-        // 제안 이름을 한 번에 조회 (행마다 조회하는 N+1 회피). 이름도 내 카메라 범위에서만.
-        Map<String, String> names = store.namesOf(ownerId, unknowns.stream()
-                .map(UnknownCandidate::bestProfileId).filter(Objects::nonNull).distinct().toList());
-        return unknowns.stream().map(u -> toCandidateResult(u, names)).toList();
+        // 제안 대상을 한 번에 푼다 (행마다 조회하는 N+1 회피). 내 카메라 범위에서만.
+        Map<ProfileStore.SuggestionRef, ProfileStore.SuggestionTarget> targets = store.resolveSuggestions(ownerId,
+                unknowns.stream().filter(ProfileService::hasSuggestion).map(ProfileService::suggestionRef)
+                        .distinct().toList());
+        return unknowns.stream().map(u -> toCandidateResult(u, targets)).toList();
     }
 
     @Transactional(readOnly = true)
@@ -233,11 +233,33 @@ public class ProfileService {
                 p.localIds(), p.version(), p.createdAt(), p.updatedAt());
     }
 
-    private CandidateResult toCandidateResult(UnknownCandidate u, Map<String, String> names) {
-        CandidateResult.Suggestion suggestion = u.bestProfileId() == null || u.bestScore() < 0 ? null
-                : new CandidateResult.Suggestion(u.bestProfileId(), names.get(u.bestProfileId()), u.bestScore());
+    private CandidateResult toCandidateResult(UnknownCandidate u,
+                                              Map<ProfileStore.SuggestionRef, ProfileStore.SuggestionTarget> targets) {
+        CandidateResult.Suggestion suggestion = hasSuggestion(u) ? suggestionOf(u, targets.get(suggestionRef(u))) : null;
         return new CandidateResult(u.eventId(), u.cameraId(), u.localId(), u.detectedAt(),
                 linkOf(u.snapshotKey()), suggestion);
+    }
+
+    /** 엣지가 비교 후보를 보냈는가 (점수 없음 = -1 은 "비교할 갤러리가 비어 있었음"). */
+    private static boolean hasSuggestion(UnknownCandidate u) {
+        return u.bestProfileId() != null && u.bestScore() >= 0;
+    }
+
+    private static ProfileStore.SuggestionRef suggestionRef(UnknownCandidate u) {
+        return new ProfileStore.SuggestionRef(u.cameraId(), u.bestProfileId());
+    }
+
+    /**
+     * 풀렸으면 서버 프로필(id + 이름), 못 풀었으면 엣지가 보낸 id 그대로(profileId = 로컬 id, name null — 기존 응답과 같아
+     * 화면이 "다른 후보와 비슷함" 으로 쓴다). localId 는 엣지가 로컬 id 로 보냈을 때 그 id(풀렸든 아니든) —
+     * 서버 프로필 id 로 직접 보냈으면 null.
+     */
+    private static CandidateResult.Suggestion suggestionOf(UnknownCandidate u, ProfileStore.SuggestionTarget target) {
+        if (target == null) {
+            return new CandidateResult.Suggestion(u.bestProfileId(), null, u.bestProfileId(), u.bestScore());
+        }
+        return new CandidateResult.Suggestion(target.profileId(), target.name(),
+                target.direct() ? null : u.bestProfileId(), u.bestScore());
     }
 
     /** 저장소 key → 시간 제한 링크. 로컬 서명 계산이라 스토리지에 접속하지 않는다. */
