@@ -18,10 +18,12 @@ public class JdbcEventStore implements EventStore {
     private static final String INSERT = """
             insert into events (event_id, camera_id, type, track_id, class_id,
                                 box_x, box_y, box_w, box_h,
+                                frame_width, frame_height,
                                 semantic_tag, profile_id, profile_known,
                                 payload, wall_time, raw)
             values (:eventId, :cameraId, :type, :trackId, :classId,
                 :boxX, :boxY, :boxW, :boxH,
+                :frameWidth, :frameHeight,
                 :semanticTag, :profileId, :profileKnown,
                 cast(:payload as jsonb), :wallTime, :raw)
             on conflict (event_id) do nothing
@@ -47,6 +49,8 @@ public class JdbcEventStore implements EventStore {
                 .param("boxY", box == null ? null : box[1], Types.INTEGER)
                 .param("boxW", box == null ? null : box[2], Types.INTEGER)
                 .param("boxH", box == null ? null : box[3], Types.INTEGER)
+                .param("frameWidth", e.frameWidth(), Types.INTEGER)
+                .param("frameHeight", e.frameHeight(), Types.INTEGER)
                 .param("semanticTag", e.semanticTag(), Types.VARCHAR)
                 .param("profileId", e.profileId(), Types.VARCHAR)
                 .param("profileKnown", e.profileKnown())

@@ -100,6 +100,34 @@ class EdgeEventGrpcServiceTests {
                 .query(Boolean.class).single()).isTrue();
     }
 
+    // ---------------------------------------------------------------- 2-1. 판정 프레임 크기 (crop 좌표)
+
+    @Test
+    void frameSizeIsStored() {
+        String id = uniqueId();
+        EventDTO withSize = fallEvent(id).toBuilder()
+                .setFrameWidth(1280)
+                .setFrameHeight(720)
+                .build();
+
+        assertThat(send(withSize).getAccepted()).isTrue();
+
+        assertThat(jdbc.sql("select frame_width from events where event_id = ?").param(id)
+                .query(Integer.class).single()).isEqualTo(1280);
+        assertThat(jdbc.sql("select frame_height from events where event_id = ?").param(id)
+                .query(Integer.class).single()).isEqualTo(720);
+    }
+
+    @Test
+    void zeroFrameSizeIsStoredAsNull() {
+        String id = uniqueId();   // fallEvent 는 frame_width/height 를 안 채움 = 0 (구 엣지·관측 단절 Ended)
+
+        assertThat(send(fallEvent(id)).getAccepted()).isTrue();
+
+        assertThat(jdbc.sql("select frame_width is null and frame_height is null from events where event_id = ?")
+                .param(id).query(Boolean.class).single()).isTrue();
+    }
+
     // ---------------------------------------------------------------- 3. 영구 결함 → INVALID_ARGUMENT
 
     @Test

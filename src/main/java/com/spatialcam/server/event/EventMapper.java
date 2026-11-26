@@ -52,6 +52,8 @@ public final class EventMapper {
                 dto.getTrackId(),
                 dto.getClassId(),
                 dto.hasBox() ? toBox(dto.getBox()) : null,
+                zeroToNull(dto.getFrameWidth()),  // 0 = 모름 (구 엣지·관측 단절 Ended)
+                zeroToNull(dto.getFrameHeight()),
                 emptyToNull(dto.getSemanticTag()),
                 emptyToNull(dto.getProfileId()),
                 dto.getProfileKnown(),
@@ -89,5 +91,9 @@ public final class EventMapper {
 
     private static String emptyToNull(String s) {
         return s.isEmpty() ? null : s;
+    }
+
+    private static Integer zeroToNull(int v) {
+        return v == 0 ? null : v;
     }
 }
