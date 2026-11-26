@@ -232,7 +232,87 @@ class EventFeedTests {
         assertThat(unreadCount(alice)).isEqualTo(1);           // bob 이 본 것은 alice 와 무관
     }
 
+    // ---------------------------------------------------------------- 읽음: 보여 준 항목 목록 (backlog 버그)
+
+    @Test
+    void lateArrivalBelowTheTopIsClearedOnceShown() {
+        // 맨 위 항목(지금)을 받은 뒤에, 엣지 재연결로 어제 일이 도착한다 → 피드에서는 아래쪽이지만 수신은 더 늦다
+        String top = event(cameraA, FALL, base, null, null);
+        String backlog = event(cameraA, FALL, base.minus(1, ChronoUnit.DAYS), "어제 넘어짐", null);
+
+        // 이전 방식(맨 위 1개)으로는 지점이 backlog 를 못 넘는다 — 화면에서 봐도 계속 안 읽음 (버그의 원인)
+        assertThat(seenIds(alice, List.of(top))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+        assertThat(unreadOf(alice, backlog)).isTrue();
+
+        // 보여 준 항목들을 보내면 그중 가장 늦게 받은 것까지 간다
+        assertThat(seenIds(alice, List.of(top, backlog))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isZero();
+        assertThat(feed(alice, "")).allSatisfy(e -> assertThat(e).containsEntry("unread", false));
+    }
+
+    @Test
+    void seenIdsNeverMoveTheMarkerBackwards() {
+        String older = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String newer = event(cameraA, FALL, base, null, null);
+        seenIds(alice, List.of(older, newer));                     // 노트북에서 끝까지 봄
+
+        assertThat(seenIds(alice, List.of(older))).isEqualTo(204);  // 폰이 옛 화면 기준으로 늦게 보고
+        assertThat(unreadCount(alice)).isZero();
+    }
+
+    @Test
+    void foreignAndUnknownIdsAreIgnoredButNotAlone() {
+        String bobs = event(cameraB, FALL, base, null, null);
+        String mine1 = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String mine2 = event(cameraA, FALL, base, null, null);
+
+        // 내 것이 하나도 없으면 404 — lastEventId 와 같은 규칙, 지점은 그대로
+        assertThat(seenIds(alice, List.of(bobs, "no-such-event"))).isEqualTo(404);
+        assertThat(unreadCount(alice)).isEqualTo(2);
+
+        // 섞여 있으면 내 것만 반영 (남의 이벤트 수신 시각이 내 지점을 밀지 않는다)
+        assertThat(seenIds(alice, List.of(bobs, "no-such-event", mine1))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+        assertThat(unreadOf(alice, mine2)).isTrue();
+        assertThat(unreadCount(bob)).isEqualTo(1);                  // bob 의 읽음과 무관
+
+        // 이전 필드와 함께 오면 합친다
+        assertThat(postSeen(alice, Map.of("lastEventId", mine2, "eventIds", List.of(mine1)))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isZero();
+    }
+
+    @Test
+    void invalidSeenRequestsAreRejected() {
+        event(cameraA, FALL, base, null, null);
+        List<String> tooMany = java.util.stream.IntStream.range(0, 201).mapToObj(i -> "id-" + i).toList();
+        java.util.ArrayList<String> withNull = new java.util.ArrayList<>();
+        withNull.add(null);
+
+        assertThat(postSeen(alice, Map.of())).isEqualTo(400);                          // 둘 다 없음
+        assertThat(postSeen(alice, Map.of("eventIds", List.of()))).isEqualTo(400);     // 빈 목록
+        assertThat(postSeen(alice, Map.of("eventIds", List.of(" ")))).isEqualTo(400);  // 빈 id
+        assertThat(postSeen(alice, Map.of("eventIds", withNull))).isEqualTo(400);      // null id
+        assertThat(postSeen(alice, Map.of("eventIds", tooMany))).isEqualTo(400);       // 200개 초과
+        assertThat(unreadCount(alice)).isEqualTo(1);                                    // 아무것도 안 바뀜
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private int seenIds(String token, List<String> eventIds) {
+        return postSeen(token, Map.of("eventIds", eventIds));
+    }
+
+    private int postSeen(String token, Map<String, Object> body) {
+        return http.post().uri("/api/events/seen").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(body)
+                .retrieve().toBodilessEntity().getStatusCode().value();
+    }
+
+    private boolean unreadOf(String token, String eventId) {
+        return (Boolean) feed(token, "").stream().filter(e -> eventId.equals(e.get("eventId")))
+                .findFirst().orElseThrow().get("unread");
+    }
 
     private int seen(String token, String lastEventId) {
         return http.post().uri("/api/events/seen").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)

@@ -20,7 +20,8 @@ import com.spatialcam.server.auth.CurrentUser;
  * <pre>
  *   GET  /api/events?limit=50&before=…   최근 이벤트 (항목마다 unread)
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
- *   POST /api/events/seen {lastEventId}  읽음 지점을 그 이벤트까지 (앞으로만) → 204
+ *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
+ *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
  * </pre>
  * 읽음 지점은 사용자당 하나라 기기 간에 공유된다 (폰에서 본 알림은 노트북에서도 읽음).
  *
@@ -40,7 +41,8 @@ public class EventController {
     /**
      * 응답 JSON. 서비스 결과와 필드가 같아도 따로 둔다 — 대시보드와의 API 계약을 서비스 내부 변경과 분리.
      *
-     * @param type     "FALL_DETECTED" 등. 서버가 모르는 종류는 "UNRECOGNIZED" (typeCode 로 숫자)
+     * @param type     "FALL", "LOITERING", "TRANSIT", "UNKNOWN_DETECTED" (proto EventType 에서 EVENT_TYPE_ 을 뗀 이름).
+     *                 서버가 모르는 종류는 "UNRECOGNIZED" (typeCode 로 숫자)
      * @param clip     클립이 아직 안 왔으면 null
      * @param unread   아직 확인하지 않은 이벤트
      */
@@ -59,7 +61,13 @@ public class EventController {
     public record UnreadCount(long count) {
     }
 
-    public record SeenRequest(String lastEventId) {
+    /**
+     * 둘 중 하나 이상 (둘 다 오면 합친다).
+     *
+     * @param eventIds    화면에 실제로 보여 준 항목들의 id (1~200개). 읽음 지점은 이 중 서버가 가장 늦게 받은 것까지 간다
+     * @param lastEventId 이전 계약 — 항목 1개
+     */
+    public record SeenRequest(String lastEventId, List<String> eventIds) {
     }
 
     @GetMapping
@@ -76,7 +84,7 @@ public class EventController {
 
     @PostMapping("/seen")
     public ResponseEntity<Void> seen(Authentication auth, @RequestBody SeenRequest req) {
-        feed.markSeen(CurrentUser.id(auth), req == null ? null : req.lastEventId());
+        feed.markSeen(CurrentUser.id(auth), req == null ? null : req.lastEventId(), req == null ? null : req.eventIds());
         return ResponseEntity.noContent().build();
     }
 }

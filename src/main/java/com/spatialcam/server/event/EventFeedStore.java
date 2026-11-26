@@ -1,6 +1,7 @@
 package com.spatialcam.server.event;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -20,11 +21,12 @@ public interface EventFeedStore {
     long unreadCount(long ownerId);
 
     /**
-     * 읽음 지점을 그 이벤트의 received_at 으로 옮긴다 — 앞으로만 (이미 더 뒤까지 봤으면 그대로).
+     * 읽음 지점을 그 이벤트들 중 내 카메라 것의 최대 received_at 으로 옮긴다 — 앞으로만 (이미 더 뒤까지 봤으면 그대로).
+     * 없는 id·남의 id 는 무시한다.
      *
-     * @return false = 없는 이벤트이거나 남의 카메라 이벤트
+     * @return false = 내 카메라 이벤트가 하나도 없음
      */
-    boolean markSeen(long ownerId, String lastEventId);
+    boolean markSeen(long ownerId, Collection<String> eventIds);
 
     /**
      * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
