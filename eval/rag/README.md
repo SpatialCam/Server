@@ -13,6 +13,7 @@ queries:
     category: situation  # 아래 표
     query: 누가 넘어진 영상   # 사용자가 칠 문장 그대로, 1~200자(검색 API 제한)
     relevant: []         # 정답 episode_key 목록 (Loitering = episodeId, 그 외 = event_id)
+    reference_time: 2026-12-08T21:30:00+09:00   # 이 질의의 "지금". 오프셋 필수. 정하기 전엔 null
     note: Fall 전체       # 선택. 왜 이 질의인지, 무엇을 시험하는지
 ```
 
@@ -36,17 +37,24 @@ queries:
 - `relevant: []` 는 두 뜻이 겹친다: no_match 의 정답, 그리고 "아직 라벨 안 함". 검사 스크립트는 no_match 가 아닌데 비어 있으면
   라벨 누락으로 본다.
 
-## 주의: 상대 시간 질의
+## 상대 시간 질의: `reference_time`
 
-"어제", "지난주", "화요일" 같은 상대 날짜는 **평가를 돌리는 날**에 따라 정답이 바뀐다("새벽에"처럼 날짜 없는 시간대는 해당 없음).
-6-4 전에 둘 중 하나로 정한다:
-1. 평가 도구가 기준 시각을 서버에 넘긴다(비운영 프로필에서만 켜지는 설정 — `debug-signals` 와 같은 방식), 또는
-2. 시간 범주 세트는 평가 직전에 재생해(13.3절 4) 상대 날짜가 성립하게 한다.
+"어제", "지난주", "화요일" 같은 상대 날짜는 **언제 묻느냐**에 따라 정답이 바뀐다. 평가를 언제 돌려도 같은 결과가 나오도록
+질의마다 `reference_time`(그 질의를 던진 "지금")을 기록하고, 평가 때 서버가 그 시각을 "지금"으로 써서 시간 표현을 푼다.
+
+- **값 정하기**: 코퍼스 재생 일정(13.3절 4)을 기준으로 정한다. 예: 세트 B 를 2026-12-08(화) 19:00 에 재생했다면
+  "어제 저녁" 질의의 `reference_time` 은 2026-12-09 의 아무 시각. 상대 날짜가 없는 질의도 값을 넣는다(평가 도구가 항상 같은 방식으로 호출하게).
+- **서버 쪽 (6-1 에서 구현, 지금은 형식만)**: 검색 요청에 기준 시각을 실어 보내면, **비운영 프로필에서만 켜지는 설정**
+  (`spatialcam.search.debug-reference-time=true`, 절제용 `spatialcam.search.debug-signals` 와 같은 방식)이 켜져 있을 때만
+  QueryParser 가 그 시각을 "지금"으로 쓴다. 설정이 꺼진 서버(운영)는 이 값을 받지 않는다(조용히 무시하지 않고 400) —
+  사용자가 시간을 조작해 다른 기간을 보는 경로가 운영에 생기지 않게. 요청 필드 이름·응답 `interpreted` 표시는 6-1 에서 확정.
+- 평가 도구(`tools/rag-eval/`)는 `reference_time` 을 그대로 실어 보내고, 응답 `interpreted` 의 from/to 가 기대 범위인지도 같이 기록한다
+  (파서 오류와 검색 오류를 분리해서 보려고).
 
 ## 검사
 
 ```bash
 pip install pyyaml
 python3 eval/rag/check_queries.py            # 형식 검사 + split×category 집계, 라벨 누락은 경고
-python3 eval/rag/check_queries.py --strict   # 평가 직전: 라벨 누락·50문 미만·split 별 no_match 없음도 실패
+python3 eval/rag/check_queries.py --strict   # 평가 직전: 라벨·reference_time 누락, 50문 미만, split 별 no_match 없음도 실패
 ```
