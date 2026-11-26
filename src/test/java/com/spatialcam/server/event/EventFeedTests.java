@@ -395,7 +395,7 @@ class EventFeedTests {
     private String event(String cameraId, int type, Instant at, String description, String localId) {
         String id = "test-" + UUID.randomUUID();
         assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, 0, null, null, null, description, localId,
-                false, null, at, new byte[] {1}))).isTrue();
+                false, null, at, new byte[] {1}, List.of()))).isTrue();
         return id;
     }
 
