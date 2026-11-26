@@ -1,0 +1,10 @@
+# torch 는 여기 넣지 않는다 — CPU 전용 휠을 별도 인덱스에서 설치 (Dockerfile / README 참고).
+# 버전은 2026-11-26 설치·테스트한 조합으로 고정.
+fastapi==0.162.5
+uvicorn[standard]==0.54.0
+python-multipart==0.0.32
+sentence-transformers==6.3.0
+transformers==5.20.2
+huggingface_hub==2.4.0
+pillow==12.3.0
+numpy==2.2.6

@@ -1,7 +1,7 @@
 # 로컬 개발용 의존 서비스: Postgres + S3 호환 오브젝트 스토리지(MinIO).
 # 서버는 호스트에서 실행 (./gradlew bootRun 또는 IntelliJ) — 코드 수정 후 재시작이 이미지 빌드보다 빠르다.
 #
-#   docker compose up -d        # 기동
+#   docker compose up -d        # 기동 (embedding 은 첫 실행 시 이미지 빌드 — 가중치 포함이라 수 분)
 #   docker compose down         # 정지 (데이터 유지)
 #   docker compose down -v      # 정지 + 데이터 초기화
 name: spatialcam
@@ -39,6 +39,26 @@ services:
       - "9001:9001"   # 웹 객체 브라우저 (http://localhost:9001)
     volumes:
       - s3data:/data
+
+  embedding:
+    # RAG 임베딩 서비스(Python, embedding/). 내부망 전용 — ports 없음, 호스트에서 접근 불가.
+    # internal 네트워크라 컨테이너에서 밖으로도 못 나간다(가중치는 이미지에 포함, 집 안 장면이 외부로 안 나감).
+    # 이 서비스를 부르는 쪽(서버 컨테이너)은 embedding-net 에 붙어 http://embedding:8000 으로 호출한다.
+    # 모델 교체: EMBED_TEXT_MODEL=BAAI/bge-m3 docker compose build embedding  (후보는 embedding/app/models.py)
+    build:
+      context: ./embedding
+      args:
+        TEXT_MODEL: ${EMBED_TEXT_MODEL:-intfloat/multilingual-e5-small}
+        CLIP_MODEL: ${EMBED_CLIP_MODEL:-Bingsu/clip-vit-base-patch32-ko}
+    image: spatialcam-embedding:local
+    expose:
+      - "8000"
+    networks:
+      - embedding-net
+
+networks:
+  embedding-net:
+    internal: true
 
 volumes:
   pgdata:
