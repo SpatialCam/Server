@@ -22,10 +22,15 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
+import io.grpc.stub.StreamObserver;
+
+import com.spatialcam.edge.event.v1.Ack;
 import com.spatialcam.edge.event.v1.EventDTO;
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.UnknownData;
 import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.clip.ClipStored;
+import com.spatialcam.server.event.EdgeEventGrpcService;
 import com.spatialcam.server.profile.ProfileService;
 import com.spatialcam.server.unknown.UnknownEvents;
 import com.spatialcam.server.unknown.UnknownIngest;
@@ -68,6 +73,9 @@ class StreamTests {
 
     @Autowired
     TransactionTemplate tx;
+
+    @Autowired
+    EdgeEventGrpcService grpc;
 
     private RestClient http;
     private String aliceName;
@@ -182,6 +190,33 @@ class StreamTests {
     }
 
     @Test
+    void newEventReachesOnlyTheOwner() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String eventId = "test-" + UUID.randomUUID();
+            // 엣지가 SendMetadata 로 보낸 것과 같은 경로 (gRPC 서버의 전송 단계만 건너뜀)
+            grpc.sendMetadata(EventDTO.newBuilder().setEventId(eventId).setCameraId(cameraA)
+                    .setType(EventType.EVENT_TYPE_FALL).setWallTimeUnixMs(System.currentTimeMillis()).build(),
+                    new NoopObserver());
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + eventId + "\"").contains("\"type\":\"FALL\"");
+            assertThat(b.awaitEvent(StreamBroadcaster.EVENT_CREATED, SILENCE)).isNull();
+        }
+    }
+
+    @Test
+    void clipArrivalSignalsEventUpdated() throws Exception {
+        // 실제 클립 저장 경로(ClipIngest → 스토리지 → clips)는 ClipUploadTests 가 검증한다 — 여기서는 신호 전달만
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String eventId = "test-" + UUID.randomUUID();
+            publisher.publishEvent(new ClipStored(eventId, cameraA));
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES))
+                    .contains("\"eventId\":\"" + eventId + "\"");
+        }
+    }
+
+    @Test
     void heartbeatKeepsTheConnectionAlive() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice)) {
             assertThat(a.awaitComment("ping", ARRIVES)).isTrue();
@@ -189,6 +224,13 @@ class StreamTests {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /** ack 를 버리는 응답 관찰자 — 이 테스트는 SSE 신호만 본다. */
+    private static final class NoopObserver implements StreamObserver<Ack> {
+        @Override public void onNext(Ack value) { }
+        @Override public void onError(Throwable t) { throw new AssertionError(t); }
+        @Override public void onCompleted() { }
+    }
 
     /** 엣지가 보낸 Unknown 감지를 수신 경로 그대로 처리시킨다 (gRPC 전송 단계만 건너뜀). */
     private String seedViaIngest(String cameraId) {

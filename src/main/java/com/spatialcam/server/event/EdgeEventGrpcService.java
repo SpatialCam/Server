@@ -1,5 +1,6 @@
 package com.spatialcam.server.event;
 
+import org.springframework.context.ApplicationEventPublisher;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -42,6 +43,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
     private final EventStore store;
     private final ClipReceiver clipReceiver;
     private final UnknownIngest unknownIngest;
+    private final ApplicationEventPublisher events;
 
     @Override
     public void sendMetadata(EventDTO request, StreamObserver<Ack> responseObserver) {
@@ -65,6 +67,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
             log.info("stored event id={} camera={} type={} wall_ms={}",
                     request.getEventId(), request.getCameraId(),
                     request.getTypeValue(), request.getWallTimeUnixMs());
+            publishSafely(new EventRecorded(request.getEventId(), request.getCameraId(), request.getTypeValue()));
         } else {
             log.info("duplicate event id={} (already stored) -> ack", request.getEventId());
         }
@@ -74,6 +77,15 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
 
         responseObserver.onNext(ACCEPTED);
         responseObserver.onCompleted();
+    }
+
+    /** 피드 갱신 신호 — 부가 기능이라 실패가 ack 를 막으면 안 된다 (구독자는 전송을 별도 스레드로 넘긴다). */
+    private void publishSafely(Object event) {
+        try {
+            events.publishEvent(event);
+        } catch (RuntimeException e) {
+            log.warn("event change signal failed ({}): {}", event, e.toString());
+        }
     }
 
     @Override

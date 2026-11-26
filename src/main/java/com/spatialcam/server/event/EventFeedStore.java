@@ -1,0 +1,32 @@
+package com.spatialcam.server.event;
+
+import java.time.Instant;
+import java.util.List;
+
+/**
+ * 이벤트 피드 조회 포트 (읽기 전용). 저장 포트({@link EventStore}, gRPC 수신용)와 나눈 이유: 수신은 쓰기 한 문장,
+ * 피드는 여러 테이블을 엮는 조회라 관심사가 다르다 — 한쪽을 바꿀 때 다른 쪽이 흔들리지 않게.
+ */
+public interface EventFeedStore {
+
+    /**
+     * 그 사용자가 소유한 카메라의 이벤트, 최근 발생부터.
+     *
+     * @param before null 이면 가장 최근부터, 아니면 그 시각보다 이전 것만 (더 보기)
+     */
+    List<FeedRow> recent(long ownerId, Instant before, int limit);
+
+    /**
+     * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
+     *
+     * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N)
+     * @param personName 등록된 사람 이름 — 직접 서버 프로필 id 이거나, 로컬 id 가 나중에 등록된 프로필에 묶였으면 그 이름.
+     *                   모르면 null
+     * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
+     */
+    record FeedRow(String eventId, String cameraId, int type, Instant occurredAt, String semanticTag,
+                   String localId, String personName,
+                   String clipKey, String clipContentType, Instant clipStartTime, Instant clipEventTime,
+                   String keyframeKey) {
+    }
+}

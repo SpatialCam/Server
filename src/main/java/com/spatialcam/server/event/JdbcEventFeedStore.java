@@ -1,0 +1,79 @@
+package com.spatialcam.server.event;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+
+import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+@RequiredArgsConstructor
+public class JdbcEventFeedStore implements EventFeedStore {
+
+    /**
+     * 사람 이름 두 경로:
+     * (1) direct — 이벤트의 profile_id 가 서버 프로필 id 인 경우 (5단계 동기화 이후 엣지가 서버 id 로 보낼 때).
+     * (2) alias  — 카메라 로컬 id(unknown-N)가 나중에 등록된 프로필에 묶인 경우: unknowns(camera_id, local_id) → profile.
+     *     그래서 <b>등록 전에 찍힌 이벤트도 이름으로 보인다</b>. 같은 로컬 id 가 여러 번 감지됐으면 최근 것을 따른다
+     *     (unknowns_camera_local_idx 가 이 순서 그대로).
+     * 삭제된 프로필의 이름은 쓰지 않는다 (tombstone 은 이름이 이미 null).
+     * 소유 범위는 4d-1c 와 같은 서브쿼리 — 남의 카메라 이벤트는 결과에 없다.
+     */
+    private static final String FEED = """
+            select e.event_id, e.camera_id, e.type, e.wall_time, e.semantic_tag, e.profile_id,
+                   coalesce(direct.name, alias.name) as person_name,
+                   c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key
+            from events e
+            left join profiles direct
+                   on direct.profile_id = e.profile_id and direct.camera_id = e.camera_id and not direct.deleted
+            left join lateral (
+                   select p.name from unknowns u
+                   join profiles p on p.profile_id = u.profile_id and not p.deleted
+                   where u.camera_id = e.camera_id and u.local_id = e.profile_id
+                   order by u.detected_at desc
+                   limit 1) alias on true
+            left join clips c on c.event_id = e.event_id
+            where e.camera_id in (select camera_id from cameras where owner_id = :owner)
+            %s
+            order by e.wall_time desc, e.event_id desc
+            limit :limit
+            """;
+
+    private final JdbcClient jdbc;
+
+    @Override
+    public List<FeedRow> recent(long ownerId, Instant before, int limit) {
+        // before 유무로 문장을 나눈다 — ":before is null or ..." 은 타입 없는 null 파라미터라 Postgres 가 타입을 못 정한다
+        JdbcClient.StatementSpec sql = before == null
+                ? jdbc.sql(FEED.formatted(""))
+                : jdbc.sql(FEED.formatted("and e.wall_time < :before"))
+                        .param("before", OffsetDateTime.ofInstant(before, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
+        return sql.param("owner", ownerId)
+                .param("limit", limit)
+                .query((rs, n) -> new FeedRow(
+                        rs.getString("event_id"),
+                        rs.getString("camera_id"),
+                        rs.getInt("type"),
+                        instant(rs, "wall_time"),
+                        rs.getString("semantic_tag"),
+                        rs.getString("profile_id"),
+                        rs.getString("person_name"),
+                        rs.getString("object_key"),
+                        rs.getString("content_type"),
+                        instant(rs, "start_time"),
+                        instant(rs, "event_time"),
+                        rs.getString("keyframe_key")))
+                .list();
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime t = rs.getObject(column, OffsetDateTime.class);
+        return t == null ? null : t.toInstant();
+    }
+}

@@ -20,7 +20,8 @@ import com.spatialcam.server.auth.CurrentUser;
  * GET /api/stream — 실시간 변경 신호 (text/event-stream). USER 만 (SecurityConfig). 브라우저 EventSource 는 인증 쿠키를
  * 자동으로 싣고, API 클라이언트·테스트는 Bearer 헤더로도 열 수 있다.
  *
- * <p>이벤트(data 는 JSON, 식별자만): {@code unknown.created}, {@code unknown.updated}, {@code profile.changed}.
+ * <p>이벤트(data 는 JSON, 식별자만): {@code unknown.created}, {@code unknown.updated}, {@code profile.changed},
+ * {@code event.created}, {@code event.updated}.
  * 하트비트는 주석 줄(": ping") — EventSource 가 알아서 무시한다. 재연결 시 클라이언트는 목록 전체를 다시 받는다
  * (서버는 놓친 신호를 다시 보내지 않는다).
  *

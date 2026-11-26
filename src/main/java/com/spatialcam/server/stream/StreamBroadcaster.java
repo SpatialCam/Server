@@ -7,11 +7,14 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import com.spatialcam.server.camera.CameraService;
+import com.spatialcam.server.clip.ClipStored;
+import com.spatialcam.server.event.EventFeedService;
+import com.spatialcam.server.event.EventRecorded;
 import com.spatialcam.server.profile.ProfileChanged;
 import com.spatialcam.server.unknown.UnknownEvents;
 
 /**
- * 도메인 이벤트 → SSE 신호. 신호는 그 카메라 <b>주인의 연결에만</b> 간다 (다중 사용자 격리, 4d-1c 와 같은 규칙).
+ * 도메인 이벤트 → SSE 신호 (unknown.created / unknown.updated / profile.changed / event.created / event.updated). 신호는 그 카메라 <b>주인의 연결에만</b> 간다 (다중 사용자 격리, 4d-1c 와 같은 규칙).
  * 주인 없는 카메라(출고 전)의 신호는 아무에게도 가지 않는다.
  *
  * <p><b>커밋 후에만</b>: {@code @TransactionalEventListener(AFTER_COMMIT)} — 프로필 변경은 트랜잭션 안에서 발행되므로
@@ -31,6 +34,8 @@ public class StreamBroadcaster {
     static final String UNKNOWN_CREATED = "unknown.created";
     static final String UNKNOWN_UPDATED = "unknown.updated";
     static final String PROFILE_CHANGED = "profile.changed";
+    static final String EVENT_CREATED = "event.created";
+    static final String EVENT_UPDATED = "event.updated";
 
     private final StreamRegistry registry;
     private final CameraService cameras;
@@ -41,6 +46,13 @@ public class StreamBroadcaster {
 
     /** @param kind registered | renamed | attached | deleted */
     public record ProfileSignal(String profileId, String cameraId, long version, String kind) {
+    }
+
+    /** @param type 피드와 같은 종류 이름 ("FALL_DETECTED" 등) — 화면이 알림 문구를 고를 때 쓴다 */
+    public record EventSignal(String eventId, String cameraId, String type) {
+    }
+
+    public record EventUpdatedSignal(String eventId, String cameraId) {
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
@@ -57,6 +69,18 @@ public class StreamBroadcaster {
     public void on(ProfileChanged e) {
         toOwnerOf(e.cameraId(), PROFILE_CHANGED,
                 new ProfileSignal(e.profileId(), e.cameraId(), e.version(), e.kind().name().toLowerCase()));
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(EventRecorded e) {
+        toOwnerOf(e.cameraId(), EVENT_CREATED,
+                new EventSignal(e.eventId(), e.cameraId(), EventFeedService.typeName(e.type())));
+    }
+
+    /** 클립 도착 → 피드 항목에 재생 링크가 생긴다. */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(ClipStored e) {
+        toOwnerOf(e.cameraId(), EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId()));
     }
 
     private void toOwnerOf(String cameraId, String name, Object signal) {
