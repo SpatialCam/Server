@@ -43,19 +43,34 @@ public class EventController {
      *
      * @param type     "FALL", "LOITERING", "TRANSIT", "UNKNOWN_DETECTED" (proto EventType 에서 EVENT_TYPE_ 을 뗀 이름).
      *                 서버가 모르는 종류는 "UNRECOGNIZED" (typeCode 로 숫자)
-     * @param clip     클립이 아직 안 왔으면 null
-     * @param unread   아직 확인하지 않은 이벤트
+     * @param clip       클립이 아직 안 왔으면 null
+     * @param unread     아직 확인하지 않은 이벤트
+     * @param companions 장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없거나 구 엣지면 빈 배열 — null 은 아니다
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                            String description, String localId, String personName, ClipView clip, boolean unread) {
+                            String description, String localId, String personName, ClipView clip, boolean unread,
+                            List<CompanionView> companions) {
 
         static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
             return new EventView(e.eventId(), e.cameraId(), e.type(), e.typeCode(), e.occurredAt(), e.description(),
                     e.localId(), e.personName(),
                     c == null ? null : new ClipView(c.url(), c.contentType(), c.startTime(), c.eventTime(), c.keyframeUrl()),
-                    e.unread());
+                    e.unread(),
+                    e.companions().stream().map(m -> new CompanionView(m.classId(), m.localId(), m.profileId(),
+                            m.personName())).toList());
         }
+    }
+
+    /**
+     * 함께 있던 대상 1개. 사람 이름 규칙은 주체와 같다(발생 시각 기준, 사람 클래스만).
+     *
+     * @param classId    COCO id (엣지 판정 대상: 0 사람, 15 고양이, 16 개). 이름표는 화면이 고른다
+     * @param localId    엣지가 보낸 id (unknown-N 등). 사람이 아니거나 미해석이면 null
+     * @param profileId  등록된 사람으로 풀렸으면 그 서버 프로필 id, 아니면 null
+     * @param personName 등록 이름, 모르면 null
+     */
+    public record CompanionView(int classId, String localId, String profileId, String personName) {
     }
 
     public record UnreadCount(long count) {

@@ -6,8 +6,11 @@ import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -71,6 +74,42 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("keyframe_key"),
                         rs.getBoolean("unread")))
                 .list();
+    }
+
+    /**
+     * 페이지의 이벤트 id 로 한 번에. 이름은 피드 주체와 같은 조각({@link LocalIdResolution}) — 기준 시각은 그 이벤트의
+     * 발생 시각(event_participants.wall_time = events.wall_time), 대상 클래스는 동반 대상 자신의 class_id.
+     * 소유 범위는 event_participants.camera_id 로 직접 건다(V9 가 복사해 둔 이유).
+     */
+    private static final String COMPANIONS = """
+            select pp.event_id, pp.class_id,
+                   %1$s as local_id,
+                   who.profile_id, who.name
+            from event_participants pp
+            %2$s
+            where pp.event_id in (:ids)
+              and pp.role = 'COMPANION'
+              and pp.camera_id in (select camera_id from cameras where owner_id = :owner)
+            order by pp.event_id, pp.ordinal
+            """.formatted(
+                    LocalIdResolution.localId("pp.profile_id", "pp.class_id"),
+                    LocalIdResolution.join("who", "pp.camera_id", "pp.profile_id", "pp.class_id", "pp.wall_time"));
+
+    @Override
+    public Map<String, List<CompanionRow>> companions(long ownerId, Collection<String> eventIds) {
+        Map<String, List<CompanionRow>> byEvent = new HashMap<>();
+        if (eventIds.isEmpty()) {
+            return byEvent;
+        }
+        jdbc.sql(COMPANIONS)
+                .param("ids", eventIds)
+                .param("owner", ownerId)
+                .query(rs -> {
+                    byEvent.computeIfAbsent(rs.getString("event_id"), k -> new ArrayList<>()).add(new CompanionRow(
+                            rs.getInt("class_id"), rs.getString("local_id"),
+                            rs.getString("profile_id"), rs.getString("name")));
+                });
+        return byEvent;
     }
 
     @Override

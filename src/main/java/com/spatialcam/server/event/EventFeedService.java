@@ -3,6 +3,7 @@ package com.spatialcam.server.event;
 import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import lombok.RequiredArgsConstructor;
@@ -34,10 +35,18 @@ public class EventFeedService {
     private final EventFeedStore store;
     private final ObjectStorage storage;
 
+    /**
+     * 이벤트 목록 + 항목별 함께 있던 대상. 대상은 페이지의 이벤트 id 로 한 번 더 조회해 붙인다(항목마다 조회하는 N+1 없음,
+     * 같은 읽기 전용 트랜잭션이라 두 조회가 같은 시점을 본다).
+     */
     @Transactional(readOnly = true)
     public List<EventResult> recent(long ownerId, Instant before, int limit) {
         int bounded = Math.max(1, Math.min(limit, MAX_LIMIT));
-        return store.recent(ownerId, before, bounded).stream().map(this::toResult).toList();
+        List<EventFeedStore.FeedRow> rows = store.recent(ownerId, before, bounded);
+        Map<String, List<EventFeedStore.CompanionRow>> companions = rows.isEmpty()
+                ? Map.of()
+                : store.companions(ownerId, rows.stream().map(EventFeedStore.FeedRow::eventId).toList());
+        return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()))).toList();
     }
 
     @Transactional(readOnly = true)
@@ -93,12 +102,14 @@ public class EventFeedService {
         return id;
     }
 
-    private EventResult toResult(EventFeedStore.FeedRow r) {
+    private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
                 storage.downloadUrl(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(),
                 r.keyframeKey() == null ? null : storage.downloadUrl(r.keyframeKey()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.occurredAt(),
-                r.semanticTag(), r.localId(), r.personName(), clip, r.unread());
+                r.semanticTag(), r.localId(), r.personName(), clip, r.unread(),
+                companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
+                        c.personName())).toList());
     }
 
     /**
@@ -119,12 +130,22 @@ public class EventFeedService {
      * @param personName  등록된 이름, 모르면 null
      * @param clip        클립이 아직 안 왔으면 null (도착하면 event.updated 신호)
      * @param unread      읽음 지점 이후에 서버가 받은 이벤트
+     * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                              String description, String localId, String personName, Clip clip, boolean unread) {
+                              String description, String localId, String personName, Clip clip, boolean unread,
+                              List<Companion> companions) {
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
         public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {
+        }
+
+        /**
+         * @param localId    엣지가 보낸 id. 사람이 아니면 null
+         * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id
+         * @param personName 등록 이름, 모르면 null
+         */
+        public record Companion(int classId, String localId, String profileId, String personName) {
         }
     }
 }

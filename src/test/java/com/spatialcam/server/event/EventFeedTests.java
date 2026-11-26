@@ -61,8 +61,13 @@ class EventFeedTests {
     UnknownStore unknowns;
 
     private RestClient http;
+    @Autowired
+    EventFeedStore feedStore;
+
     private String alice;
     private String bob;
+    private String aliceName;
+    private String bobName;
     private String cameraA;
     private String cameraB;
     /** 이벤트 시각의 기준 (밀리초로 자름 — 응답의 ISO 시각과 정확히 비교하려고). 카메라가 테스트마다 새것이라 섞이지 않는다. */
@@ -72,8 +77,8 @@ class EventFeedTests {
     void setUp() {
         http = RestClient.builder().baseUrl("http://localhost:" + port)
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
-        String aliceName = newUser();
-        String bobName = newUser();
+        aliceName = newUser();
+        bobName = newUser();
         alice = login(aliceName, PASSWORD);
         bob = login(bobName, PASSWORD);
         cameraA = "cam-a-" + UUID.randomUUID();
@@ -186,6 +191,46 @@ class EventFeedTests {
         assertThat(itemOf(alice, dog)).containsEntry("personName", null).containsEntry("localId", null);
         assertThat(jdbc.sql("select profile_id from events where event_id = ?").param(dog)
                 .query(String.class).single()).isEqualTo("unknown-34");
+    }
+
+    // ---------------------------------------------------------------- 함께 있던 대상 (V9 event_participants)
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void companionsAreListedInEdgeOrderWithTheSameNameRule() {
+        register(alice, "엄마", detection(cameraA, "unknown-40", base.minusSeconds(100)));
+        String fall = eventWithCompanions(cameraA, base, List.of(
+                new EventRecord.Participant(11, 0, null, "unknown-40", false),   // 등록된 엄마
+                new EventRecord.Participant(12, 16, null, "unknown-40", false),  // 개 — 사람 id 가 실려 와도 무시
+                new EventRecord.Participant(13, 0, null, "unknown-41", false),   // 아직 이름 없는 사람
+                new EventRecord.Participant(14, 0, null, null, false)));         // Re-ID 해석 전
+
+        List<Map<String, Object>> companions = (List<Map<String, Object>>) itemOf(alice, fall).get("companions");
+        assertThat(companions).hasSize(4);
+        assertThat(companions.get(0)).containsEntry("classId", 0).containsEntry("localId", "unknown-40")
+                .containsEntry("personName", "엄마").containsKey("profileId");
+        assertThat(companions.get(0).get("profileId")).asString().startsWith("p-");
+        assertThat(companions.get(1)).containsEntry("classId", 16).containsEntry("localId", null)
+                .containsEntry("profileId", null).containsEntry("personName", null);
+        assertThat(companions.get(2)).containsEntry("classId", 0).containsEntry("localId", "unknown-41")
+                .containsEntry("profileId", null).containsEntry("personName", null);
+        assertThat(companions.get(3)).containsEntry("classId", 0).containsEntry("localId", null)
+                .containsEntry("personName", null);
+    }
+
+    @Test
+    void eventWithoutCompanionsHasAnEmptyList() {
+        String fall = event(cameraA, FALL, base, null, "unknown-1");   // 구 엣지 또는 혼자 있던 장면
+
+        assertThat(itemOf(alice, fall).get("companions")).isEqualTo(List.of());
+    }
+
+    @Test
+    void companionsOfSomeoneElsesEventAreNeverReturned() {
+        String bobsFall = eventWithCompanions(cameraB, base, List.of(new EventRecord.Participant(11, 0, null, "unknown-1", false)));
+
+        assertThat(feedStore.companions(userId(aliceName), List.of(bobsFall))).isEmpty();
+        assertThat(feedStore.companions(userId(bobName), List.of(bobsFall))).containsKey(bobsFall);
     }
 
     @Test
@@ -437,6 +482,17 @@ class EventFeedTests {
         assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, classId, null, null, null, description,
                 localId, false, null, at, new byte[] {1}, List.of()))).isTrue();
         return id;
+    }
+
+    private String eventWithCompanions(String cameraId, Instant at, List<EventRecord.Participant> companions) {
+        String id = "test-" + UUID.randomUUID();
+        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, FALL, 1, 0, null, null, null, null, null, false,
+                null, at, new byte[] {1}, companions))).isTrue();
+        return id;
+    }
+
+    private long userId(String username) {
+        return jdbc.sql("select id from users where username = ?").param(username).query(Long.class).single();
     }
 
     private Map<String, Object> itemOf(String token, String eventId) {
