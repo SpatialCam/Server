@@ -5,7 +5,10 @@ import java.util.List;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -13,8 +16,13 @@ import org.springframework.web.bind.annotation.RestController;
 import com.spatialcam.server.auth.CurrentUser;
 
 /**
- * GET /api/events?limit=50&before=2026-11-25T09:00:00Z — 내 카메라의 최근 이벤트 (대시보드 피드). USER 만.
- * 이 클래스는 {@link EventFeedService} 만 안다.
+ * 대시보드 이벤트 피드. USER 만, 내 카메라 것만. 이 클래스는 {@link EventFeedService} 만 안다.
+ * <pre>
+ *   GET  /api/events?limit=50&before=…   최근 이벤트 (항목마다 unread)
+ *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
+ *   POST /api/events/seen {lastEventId}  읽음 지점을 그 이벤트까지 (앞으로만) → 204
+ * </pre>
+ * 읽음 지점은 사용자당 하나라 기기 간에 공유된다 (폰에서 본 알림은 노트북에서도 읽음).
  *
  * <p>더 보기: 마지막 항목의 occurredAt 을 before 로 넘긴다. 한계(정직하게): 같은 밀리초에 여러 이벤트가 있고 그 경계에서
  * 페이지가 끊기면 경계의 나머지가 건너뛰어질 수 있다 — 피드 규모에서는 드물어 (시각, id) 복합 커서는 두지 않았다.
@@ -34,16 +42,24 @@ public class EventController {
      *
      * @param type     "FALL_DETECTED" 등. 서버가 모르는 종류는 "UNRECOGNIZED" (typeCode 로 숫자)
      * @param clip     클립이 아직 안 왔으면 null
+     * @param unread   아직 확인하지 않은 이벤트
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                            String description, String localId, String personName, ClipView clip) {
+                            String description, String localId, String personName, ClipView clip, boolean unread) {
 
         static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
             return new EventView(e.eventId(), e.cameraId(), e.type(), e.typeCode(), e.occurredAt(), e.description(),
                     e.localId(), e.personName(),
-                    c == null ? null : new ClipView(c.url(), c.contentType(), c.startTime(), c.eventTime(), c.keyframeUrl()));
+                    c == null ? null : new ClipView(c.url(), c.contentType(), c.startTime(), c.eventTime(), c.keyframeUrl()),
+                    e.unread());
         }
+    }
+
+    public record UnreadCount(long count) {
+    }
+
+    public record SeenRequest(String lastEventId) {
     }
 
     @GetMapping
@@ -51,5 +67,16 @@ public class EventController {
                                   @RequestParam(defaultValue = "50") int limit,
                                   @RequestParam(required = false) Instant before) {
         return feed.recent(CurrentUser.id(auth), before, limit).stream().map(EventView::from).toList();
+    }
+
+    @GetMapping("/unread-count")
+    public UnreadCount unreadCount(Authentication auth) {
+        return new UnreadCount(feed.unreadCount(CurrentUser.id(auth)));
+    }
+
+    @PostMapping("/seen")
+    public ResponseEntity<Void> seen(Authentication auth, @RequestBody SeenRequest req) {
+        feed.markSeen(CurrentUser.id(auth), req == null ? null : req.lastEventId());
+        return ResponseEntity.noContent().build();
     }
 }

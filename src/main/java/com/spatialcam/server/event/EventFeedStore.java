@@ -16,6 +16,16 @@ public interface EventFeedStore {
      */
     List<FeedRow> recent(long ownerId, Instant before, int limit);
 
+    /** 읽음 지점 이후에 서버가 받은 내 카메라 이벤트 수 (읽음 지점이 없으면 전부). */
+    long unreadCount(long ownerId);
+
+    /**
+     * 읽음 지점을 그 이벤트의 received_at 으로 옮긴다 — 앞으로만 (이미 더 뒤까지 봤으면 그대로).
+     *
+     * @return false = 없는 이벤트이거나 남의 카메라 이벤트
+     */
+    boolean markSeen(long ownerId, String lastEventId);
+
     /**
      * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
      *
@@ -23,10 +33,11 @@ public interface EventFeedStore {
      * @param personName 등록된 사람 이름 — 직접 서버 프로필 id 이거나, 로컬 id 가 나중에 등록된 프로필에 묶였으면 그 이름.
      *                   모르면 null
      * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
+     * @param unread     읽음 지점 이후에 서버가 받은 이벤트
      */
     record FeedRow(String eventId, String cameraId, int type, Instant occurredAt, String semanticTag,
                    String localId, String personName,
                    String clipKey, String clipContentType, Instant clipStartTime, Instant clipEventTime,
-                   String keyframeKey) {
+                   String keyframeKey, boolean unread) {
     }
 }

@@ -29,7 +29,7 @@ import com.spatialcam.server.unknown.UnknownDetection;
 import com.spatialcam.server.unknown.UnknownStore;
 
 /**
- * 이벤트 피드 통합 테스트: 실제 Tomcat + Postgres. 이벤트·클립·후보는 수신 경로의 저장 포트로 직접 넣는다
+ * 이벤트 피드 통합 테스트(+ 4d-2c 읽음 지점): 실제 Tomcat + Postgres. 이벤트·클립·후보는 수신 경로의 저장 포트로 직접 넣는다
  * (gRPC 전송 자체는 EdgeEventGrpcServiceTests·ClipUploadTests 가 검증). 링크는 presigned URL 문자열만 본다 —
  * 서명은 로컬 계산이라 스토리지 컨테이너가 없어도 만들어진다(실제 다운로드는 ProfileApiTests 가 검증한 같은 경로).
  */
@@ -173,7 +173,79 @@ class EventFeedTests {
                 .isEqualTo(401);
     }
 
+    // ---------------------------------------------------------------- 읽음 지점 (4d-2c)
+
+    @Test
+    void eventsAreUnreadUntilSeen() {
+        event(cameraA, FALL, base.minusSeconds(2), null, null);
+        String e2 = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        assertThat(unreadCount(alice)).isEqualTo(2);
+        assertThat(feed(alice, "")).allSatisfy(e -> assertThat(e).containsEntry("unread", true));
+
+        assertThat(seen(alice, e2)).isEqualTo(204);   // 화면에 보인 가장 최신 항목
+        assertThat(unreadCount(alice)).isZero();
+        assertThat(feed(alice, "")).allSatisfy(e -> assertThat(e).containsEntry("unread", false));
+
+        String e3 = event(cameraA, FALL, base, null, null);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", e3).containsEntry("unread", true);
+    }
+
+    @Test
+    void lateArrivingOldEventIsStillUnread() {
+        // 엣지가 끊긴 동안 쌓아 둔 "어제 일" 이 확인 뒤에 도착한다 — 발생 시각이 아니라 수신 시각으로 판단해야 안 놓친다
+        String now = event(cameraA, FALL, base, null, null);
+        seen(alice, now);
+
+        String yesterday = event(cameraA, FALL, base.minus(1, ChronoUnit.DAYS), "어제 넘어짐", null);
+
+        assertThat(unreadCount(alice)).isEqualTo(1);
+        Map<String, Object> late = feed(alice, "").stream()
+                .filter(e -> yesterday.equals(e.get("eventId"))).findFirst().orElseThrow();
+        assertThat(late).containsEntry("unread", true);
+    }
+
+    @Test
+    void seenMarkerNeverMovesBackwards() {
+        String older = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String newer = event(cameraA, FALL, base, null, null);
+        seen(alice, newer);                                   // 노트북에서 끝까지 봄
+
+        assertThat(seen(alice, older)).isEqualTo(204);        // 폰이 옛 화면 기준으로 늦게 보고
+        assertThat(unreadCount(alice)).isZero();              // 뒤로 갔다면 newer 가 다시 안 읽음이 된다
+    }
+
+    @Test
+    void seenMarkerIsPerUserAndScoped() {
+        String bobs = event(cameraB, FALL, base, null, null);
+        event(cameraA, FALL, base, null, null);
+
+        assertThat(seen(alice, bobs)).isEqualTo(404);          // 남의 이벤트 — 없는 것과 같다
+        assertThat(seen(alice, "no-such-event")).isEqualTo(404);
+        assertThat(http.post().uri("/api/events/seen").header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("lastEventId", ""))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(400);
+        assertThat(unreadCount(alice)).isEqualTo(1);           // 실패한 호출은 지점을 옮기지 않았다
+
+        seen(bob, bobs);
+        assertThat(unreadCount(bob)).isZero();
+        assertThat(unreadCount(alice)).isEqualTo(1);           // bob 이 본 것은 alice 와 무관
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private int seen(String token, String lastEventId) {
+        return http.post().uri("/api/events/seen").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("lastEventId", lastEventId))
+                .retrieve().toBodilessEntity().getStatusCode().value();
+    }
+
+    private long unreadCount(String token) {
+        ResponseEntity<Map> res = http.get().uri("/api/events/unread-count")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        return ((Number) res.getBody().get("count")).longValue();
+    }
 
     private String event(String cameraId, int type, Instant at, String description, String localId) {
         String id = "test-" + UUID.randomUUID();

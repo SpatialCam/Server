@@ -8,6 +8,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.common.NotFoundException;
 import com.spatialcam.server.storage.ObjectStorage;
 
 /**
@@ -32,12 +34,32 @@ public class EventFeedService {
         return store.recent(ownerId, before, bounded).stream().map(this::toResult).toList();
     }
 
+    @Transactional(readOnly = true)
+    public long unreadCount(long ownerId) {
+        return store.unreadCount(ownerId);
+    }
+
+    /**
+     * "여기까지 봤다" — 클라이언트가 화면에 보여 준 가장 최신 항목의 id. 서버 현재 시각을 쓰지 않는 이유는 V7 주석.
+     *
+     * @throws NotFoundException 없는 이벤트이거나 남의 이벤트 (→ 404, 구분 없음)
+     */
+    @Transactional
+    public void markSeen(long ownerId, String lastEventId) {
+        if (lastEventId == null || lastEventId.isBlank()) {
+            throw new InvalidRequestException("lastEventId is required");
+        }
+        if (!store.markSeen(ownerId, lastEventId)) {
+            throw new NotFoundException("event not found: " + lastEventId);
+        }
+    }
+
     private EventResult toResult(EventFeedStore.FeedRow r) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
                 storage.downloadUrl(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(),
                 r.keyframeKey() == null ? null : storage.downloadUrl(r.keyframeKey()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.occurredAt(),
-                r.semanticTag(), r.localId(), r.personName(), clip);
+                r.semanticTag(), r.localId(), r.personName(), clip, r.unread());
     }
 
     /**
@@ -56,9 +78,10 @@ public class EventFeedService {
      * @param localId     엣지가 보낸 사람 id (unknown-N 등) — 이름이 없을 때 표시용
      * @param personName  등록된 이름, 모르면 null
      * @param clip        클립이 아직 안 왔으면 null (도착하면 event.updated 신호)
+     * @param unread      읽음 지점 이후에 서버가 받은 이벤트
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                              String description, String localId, String personName, Clip clip) {
+                              String description, String localId, String personName, Clip clip, boolean unread) {
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
         public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {

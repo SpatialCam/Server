@@ -24,12 +24,15 @@ public class JdbcEventFeedStore implements EventFeedStore {
      *     (unknowns_camera_local_idx 가 이 순서 그대로).
      * 삭제된 프로필의 이름은 쓰지 않는다 (tombstone 은 이름이 이미 null).
      * 소유 범위는 4d-1c 와 같은 서브쿼리 — 남의 카메라 이벤트는 결과에 없다.
+     * unread: 읽음 지점(users.feed_seen_at)과 <b>서버 수신 시각</b>을 비교한다 (V7 주석 — 늦게 도착한 옛 이벤트도 안 읽음).
      */
     private static final String FEED = """
             select e.event_id, e.camera_id, e.type, e.wall_time, e.semantic_tag, e.profile_id,
                    coalesce(direct.name, alias.name) as person_name,
-                   c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key
+                   c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key,
+                   (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread
             from events e
+            join users me on me.id = :owner
             left join profiles direct
                    on direct.profile_id = e.profile_id and direct.camera_id = e.camera_id and not direct.deleted
             left join lateral (
@@ -68,8 +71,40 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("content_type"),
                         instant(rs, "start_time"),
                         instant(rs, "event_time"),
-                        rs.getString("keyframe_key")))
+                        rs.getString("keyframe_key"),
+                        rs.getBoolean("unread")))
                 .list();
+    }
+
+    @Override
+    public long unreadCount(long ownerId) {
+        return jdbc.sql("""
+                        select count(*) from events e
+                        join users me on me.id = :owner
+                        where e.camera_id in (select camera_id from cameras where owner_id = :owner)
+                          and (me.feed_seen_at is null or e.received_at > me.feed_seen_at)
+                        """)
+                .param("owner", ownerId)
+                .query(Long.class)
+                .single();
+    }
+
+    /**
+     * 한 문장: 이벤트가 내 카메라 것인지 확인 + 읽음 지점 이동. greatest 는 NULL 을 무시하므로 처음(null)에도 그대로 동작하고,
+     * 더 옛 이벤트로 호출해도 지점이 뒤로 가지 않는다 (다른 기기에서 이미 더 뒤까지 본 경우).
+     */
+    @Override
+    public boolean markSeen(long ownerId, String lastEventId) {
+        return jdbc.sql("""
+                        update users set feed_seen_at = greatest(users.feed_seen_at, e.received_at)
+                        from events e
+                        where users.id = :owner
+                          and e.event_id = :eventId
+                          and e.camera_id in (select camera_id from cameras where owner_id = :owner)
+                        """)
+                .param("owner", ownerId)
+                .param("eventId", lastEventId)
+                .update() == 1;
     }
 
     private static Instant instant(ResultSet rs, String column) throws SQLException {
