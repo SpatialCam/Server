@@ -38,9 +38,9 @@ public record ParsedQuery(Instant from, Instant to, SortedSet<Integer> hoursKst,
         return from != null || hoursKst != null;
     }
 
-    /** 의미 문장이 비었다 → 벡터 검색 없이 필터만(8.4). */
+    /** 의미 문장이 없다(글자·숫자가 하나도 없음 — "?", "!" 만 남은 경우 포함) → 벡터 검색 없이 필터만(8.4). */
     public boolean filterOnly() {
-        return text.isBlank();
+        return text.codePoints().noneMatch(Character::isLetterOrDigit);
     }
 
     public OffsetDateTime fromKst() {

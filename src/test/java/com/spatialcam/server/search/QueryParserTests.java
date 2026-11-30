@@ -53,7 +53,7 @@ class QueryParserTests {
             11/25 넘어진                | 2026-11-25 | 2026-11-26 | 넘어진
             12/30 넘어진                | 2025-12-30 | 2025-12-31 | 넘어진
             12월 1일 넘어진             | 2025-12-01 | 2025-12-02 | 넘어진
-            어제랑 오늘 넘어진          | 2026-11-24 | 2026-11-26 | 랑 넘어진
+            어제랑 오늘 넘어진          | 2026-11-24 | 2026-11-26 | 넘어진
             """)
     void dateExpressions(String query, String fromDay, String toDay, String rest) {
         ParsedQuery p = parser.parse(query, REF);
@@ -75,7 +75,7 @@ class QueryParserTests {
             저녁에 머문                 | 18,19,20,21                         | 머문
             밤에 머문                   | 20,21,22,23                         | 머문
             한밤중에 나간               | 0,1,2                               | 나간
-            아침이나 저녁               | 6,7,8,9,18,19,20,21                 | 이나
+            아침이나 저녁               | 6,7,8,9,18,19,20,21                 | ''
             오후 3시쯤 앉아 있던 사람   | 14,15                               | 앉아 있던 사람
             오전 9시 넘어진             | 8,9                                 | 넘어진
             오전 12시                   | 0,23                                | ''
@@ -219,6 +219,136 @@ class QueryParserTests {
                 parser.parse(s, REF);
             }
         });
+    }
+
+    // ---------------------------------------------------------------- 리뷰(dc02e86) 반영
+
+    /**
+     * must-fix: 하루짜리 날짜 × 시각 하나 → 시 목록이 아니라 [시각−1h, 시각+1h) 창. 자정을 넘는 창(밤 12시·밤 1시·0시)이 날짜와
+     * 하루 어긋나지 않아야 한다. hours 는 null(창이 기간에 들어감).
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            어제 밤 1시 넘어진          | 2026-11-25T00:00 | 2026-11-25T02:00 | 넘어진
+            어제 밤 12시쯤              | 2026-11-24T23:00 | 2026-11-25T01:00 | ''
+            토요일 밤 12시              | 2026-11-21T23:00 | 2026-11-22T01:00 | ''
+            어제 0시                    | 2026-11-23T23:00 | 2026-11-24T01:00 | ''
+            어제 24시                   | 2026-11-24T23:00 | 2026-11-25T01:00 | ''
+            어제 자정                   | 2026-11-24T23:00 | 2026-11-25T01:00 | ''
+            어제 한밤중에 나간          | 2026-11-25T00:00 | 2026-11-25T03:00 | 나간
+            어제 오후 3시쯤 앉아 있던   | 2026-11-24T14:00 | 2026-11-24T16:00 | 앉아 있던
+            어제 저녁 7시               | 2026-11-24T18:00 | 2026-11-24T20:00 | ''
+            11월 3일 새벽 2시           | 2026-11-03T01:00 | 2026-11-03T03:00 | ''
+            """)
+    void singleDayWithOneClockNarrowsTheWindow(String query, String from, String to, String rest) {
+        ParsedQuery p = parser.parse(query, REF);
+
+        assertThat(p.fromKst()).isEqualTo(OffsetDateTime.parse(from + ":00+09:00"));
+        assertThat(p.toKst()).isEqualTo(OffsetDateTime.parse(to + ":00+09:00"));
+        assertThat(p.hoursKst()).isNull();
+        assertThat(p.text()).isEqualTo(rest);
+        assertThat(p.hasTimeCondition()).isTrue();
+    }
+
+    /** 창으로 못 줄이는 경우는 날짜 ∧ 시 목록(곱): 여러 날, 시간대 단어, 오전·오후 미정 시각. */
+    @Test
+    void otherCombinationsStayADateRangeTimesAnHourList() {
+        ParsedQuery week = parser.parse("지난주 저녁 7시", REF);
+        assertThat(week.fromKst()).isEqualTo(kst("2026-11-16"));
+        assertThat(week.toKst()).isEqualTo(kst("2026-11-23"));
+        assertThat(week.hoursList()).containsExactly(18, 19);
+
+        ParsedQuery ambiguous = parser.parse("어제 7시", REF);
+        assertThat(ambiguous.fromKst()).isEqualTo(kst("2026-11-24"));
+        assertThat(ambiguous.hoursList()).containsExactly(6, 7, 18, 19);
+
+        ParsedQuery evening = parser.parse("어제 밤", REF);
+        assertThat(evening.fromKst()).isEqualTo(kst("2026-11-24"));
+        assertThat(evening.hoursList()).containsExactly(20, 21, 22, 23);
+
+        assertThat(parser.parse("자정", REF).hoursList()).containsExactly(0, 23);
+        assertThat(parser.parse("한밤중 2시", REF).hoursList()).containsExactly(1, 2);
+    }
+
+    /** should-fix: 조사·문장부호·접속어만 남으면 필터만 질의. */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            오늘은
+            어제 저녁엔
+            어제?
+            오늘도
+            오늘의
+            어제랑 오늘
+            어제 하고 오늘
+            """)
+    void particlesAndPunctuationAloneMeanFilterOnly(String query) {
+        ParsedQuery p = parser.parse(query, REF);
+        assertThat(p.filterOnly()).as(p.text()).isTrue();
+        assertThat(p.hasDateRange()).isTrue();
+    }
+
+    /** should-fix: NFKC + Unicode 공백 — NBSP, 전각 숫자·공백도 같은 규칙. */
+    @Test
+    void unicodeSpacesAndFullWidthDigitsAreNormalized() {
+        assertThat(parser.parse("오후 3시", REF).hoursList()).containsExactly(14, 15);
+        assertThat(parser.parse("오후 ３시", REF).hoursList()).containsExactly(14, 15);
+        assertThat(parser.parse("３시", REF).hoursList()).containsExactly(2, 3, 14, 15);
+        ParsedQuery wide = parser.parse("어제　넘어진", REF);
+        assertThat(wide.fromKst()).isEqualTo(kst("2026-11-24"));
+        assertThat(wide.text()).isEqualTo("넘어진");
+        assertThat(parser.parse("１１／３", REF).fromKst()).isEqualTo(kst("2026-11-03"));
+    }
+
+    @Test
+    void moreDayWordsAndNotDayWords() {
+        ParsedQuery eot = parser.parse("엊그저께 넘어진", REF);
+        assertThat(eot.fromKst()).isEqualTo(kst("2026-11-23"));
+        assertThat(eot.toKst()).isEqualTo(kst("2026-11-25"));
+        assertThat(parser.parse("그제야 나간 사람", REF).hasTimeCondition()).isFalse();
+        assertThat(parser.parse("저녁밥 먹다 넘어진", REF).hasTimeCondition()).isFalse();
+        assertThat(parser.parse("아침식사 중", REF).hasTimeCondition()).isFalse();
+    }
+
+    @Test
+    void weekends() {
+        ParsedQuery last = parser.parse("지난 주말에 넘어진", REF);       // 수요일 기준 지난 토·일
+        assertThat(last.fromKst()).isEqualTo(kst("2026-11-21"));
+        assertThat(last.toKst()).isEqualTo(kst("2026-11-23"));
+        assertThat(last.text()).isEqualTo("넘어진");
+        ParsedQuery thisOne = parser.parse("이번 주말", REF);
+        assertThat(thisOne.fromKst()).isEqualTo(kst("2026-11-28"));
+        assertThat(thisOne.toKst()).isEqualTo(kst("2026-11-30"));
+        assertThat(parser.parse("주말", REF).fromKst()).isEqualTo(kst("2026-11-21"));   // 가장 최근
+        Instant sunday = OffsetDateTime.parse("2026-11-29T10:00:00+09:00").toInstant();
+        assertThat(parser.parse("주말", sunday).fromKst()).isEqualTo(kst("2026-11-28"));  // 오늘 포함
+        assertThat(parser.parse("지난주 넘어진", REF).toKst()).isEqualTo(kst("2026-11-23"));   // 주(?!말) 회귀 없음
+    }
+
+    /** 시간대 단어와 맞지 않는 시각은 시간대 단어를 버리고 시각만으로. */
+    @Test
+    void mismatchedPeriodWordsFallBackToTheClock() {
+        assertThat(parser.parse("오전 13시", REF).hoursList()).containsExactly(12, 13);
+        assertThat(parser.parse("아침 12시", REF).hoursList()).containsExactly(0, 11, 12, 23);   // 오전·오후 미정
+        assertThat(parser.parse("저녁 12시", REF).hoursList()).containsExactly(0, 23);           // 밤 12시와 같게
+        assertThat(parser.parse("오후 15시", REF).hoursList()).containsExactly(14, 15);
+    }
+
+    /** 시 목록이 하루 전체면 시간 조건이 아니다(완화 임계 τ′ 오적용 방지). */
+    @Test
+    void wholeDayOfHoursIsNoCondition() {
+        ParsedQuery p = parser.parse("오전 오후 저녁 밤", REF);
+        assertThat(p.hoursKst()).isNull();
+        assertThat(p.hasTimeCondition()).isFalse();
+        assertThat(parser.parse("오전이나 오후", REF).hoursList()).hasSize(18);   // 오후 = 12–18시(8.1) → 0–17시, 조건 유지
+    }
+
+    /** 2월 29일 = 오늘 이전의 가장 최근 2월 29일(직전 윤년까지). */
+    @Test
+    void leapDaySearchesBackToThePreviousLeapYear() {
+        Instant in2031 = OffsetDateTime.parse("2031-03-01T12:00:00+09:00").toInstant();
+        assertThat(parser.parse("2월 29일", in2031).fromKst()).isEqualTo(kst("2028-02-29"));
+        Instant beforeLeapDay = OffsetDateTime.parse("2028-02-28T12:00:00+09:00").toInstant();
+        assertThat(parser.parse("2/29", beforeLeapDay).fromKst()).isEqualTo(kst("2024-02-29"));   // 올해 것은 아직 미래
     }
 
     private static OffsetDateTime kst(String day) {

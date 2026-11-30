@@ -1,5 +1,6 @@
 package com.spatialcam.server.search;
 
+import java.text.Normalizer;
 import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.DayOfWeek;
@@ -30,13 +31,20 @@ import org.springframework.stereotype.Component;
  *   <li><b>순수 함수</b>: 기준 시각을 인자로 받는다({@link #parse(String, Instant)}). 평가용 referenceTime 의 허용 여부
  *       (eval-mode)와 형식 오류(offset 없음 → 400)는 컨트롤러가 판단하고, 여기에는 이미 확정된 시각만 들어온다.
  *       {@link #parse(String)} 은 주입된 시계(운영: 현재 시각)를 쓴다.</li>
+ *   <li><b>정규화</b>: 먼저 NFKC + 모든 공백 문자(NBSP·전각 공백 등)를 보통 공백으로 — 전각 숫자 "３시", NBSP 가 낀 "오후 3시"도
+ *       같은 규칙으로 해석된다.</li>
  *   <li><b>해석 못 하는 표현은 오류로 만들지 않는다</b>: 날짜로 성립하지 않는 것(2월 30일, 13/1, 25시)은 시간 조건이 아니라
  *       문장의 일부로 남는다 — 의미 검색에는 잡음 수준이고, 400 으로 거절하면 사용자가 무엇이 틀렸는지 알기 어렵다.
  *       해석한 결과는 응답의 interpreted 로 보여 주므로 사용자가 바로 확인한다(8.1).</li>
- *   <li>날짜 표현이 여럿이면 모두 덮는 범위(최소 시작 ~ 최대 끝), 시간대가 여럿이면 합집합. 날짜 × 시간대는 곱
- *       ("어제 저녁" = 어제 ∧ 18–22시).</li>
+ *   <li><b>날짜 × 시각</b>: 날짜가 하루짜리이고 시간 표현이 시각 하나("어제 밤 1시")면 시 목록 대신 그 시각 ±1시간의 창으로
+ *       기간을 직접 좁힌다 — 자정을 넘는 창(어제 밤 12시 = 어제 23:00 ~ 오늘 01:00, 어제 밤 1시 = 오늘 00:00 ~ 02:00)은 날짜 ∧ 시
+ *       목록으로 표현할 수 없기 때문. "어제 한밤중" 도 밤의 연장으로 보고 다음날 0–3시 창. 그 밖(여러 날, 시간대 단어,
+ *       오전·오후를 정할 수 없는 시각)은 날짜 ∧ 시 목록(곱)이다.</li>
+ *   <li>날짜 표현이 여럿이면 모두 덮는 범위(최소 시작 ~ 최대 끝 — "월요일이나 수요일" 은 화요일도 포함하는 한계), 시간 표현이
+ *       여럿이면 합집합. 합집합이 하루 전체(0–23시)면 시간 조건이 없는 것으로 본다.</li>
  *   <li>정규식은 모두 길이가 정해진 반복만 쓴다(중첩 수량자 없음) — 긴 입력에서도 선형. 길이 상한(200자)은 컨트롤러가 건다.</li>
  *   <li>로그를 쓰지 않는다 — 검색어는 사생활 정보다(12절).</li>
+ *   <li>지원하지 않음(한계): 시각 범위("7시부터 9시까지"의 두 번째 시각은 따로 해석), "7시반"·"3시 30분", "다음 주".</li>
  * </ul>
  *
  * 규칙은 위에서부터 적용하고, 이미 다른 규칙이 차지한 글자는 다시 쓰지 않는다 → 긴 표현이 먼저("지난주 월요일" 이 "지난주"
@@ -47,11 +55,20 @@ public class QueryParser {
 
     static final ZoneId KST = ZoneId.of("Asia/Seoul");
 
-    /** 시간 표현 뒤에 붙는 말 — 함께 지운다("어제에", "3시쯤에", "저녁부터"). */
-    private static final String TAIL = "(?:쯤|경)?(?:에는|에|부터|까지|동안|께)?";
+    /** 시간 표현 뒤에 붙는 말 — 함께 지운다("어제에", "3시쯤에", "저녁부터", "오늘은", "저녁엔"). 긴 것부터. */
+    private static final String TAIL = "(?:쯤|경)?(?:에는|에도|에|엔|부터|까지|동안|께|은|는|도|의)?";
     private static final String DOW = "([월화수목금토일])요일";
-    private static final String THIS_WEEK = "이번\\s?주";
-    private static final String LAST_WEEK = "(?:지난|저번)\\s?주";
+    private static final String THIS_WEEK = "이번\\s?주(?!말)";
+    private static final String LAST_WEEK = "(?:지난|저번)\\s?주(?!말)";
+    /** 아침밥·점심식사 등은 식사 이야기 — 시간대로 잡지 않고 문장에 남긴다. */
+    private static final String NOT_A_MEAL = "(?!밥|식사)";
+
+    /** 시간 표현을 뺀 뒤 혼자 남으면 지우는 접속어("어제랑 오늘" 의 "랑") — 낱말 단위로만. */
+    private static final Set<String> CONNECTIVES = Set.of("랑", "이랑", "하고", "와", "과", "및", "그리고", "또는", "이나",
+            "나", "아니면");
+
+    /** 2월 29일을 찾으러 거슬러 올라갈 최대 해 — 직전 윤년은 최대 8년 전(1900·2100 같은 해 포함). */
+    private static final int LEAP_SEARCH_YEARS = 8;
 
     private final Clock clock;
     private final List<Rule> rules = new ArrayList<>();
@@ -71,6 +88,9 @@ public class QueryParser {
                 ? day(monday(today).plusDays(dow(m.group(2)).getValue() - 1))
                 // 지난 X요일 = 오늘을 빼고 가장 최근의 X요일 (수요일에 "지난 월요일" = 이틀 전)
                 : day(today.minusDays(1).with(TemporalAdjusters.previousOrSame(dow(m.group(2))))));
+        // 주말 = 토·일. 이번 주말 = 이번 주의 토·일, 지난 주말 = 지난주의 토·일, 그냥 주말 = 오늘 포함 가장 최근의 토·일
+        rule("(지난|저번|이번)\\s?주말", (m, today) -> weekend(monday(today).minusWeeks(m.group(1).equals("이번") ? 0 : 1)));
+        rule("주말", (m, today) -> weekend(monday(today.with(TemporalAdjusters.previousOrSame(DayOfWeek.SATURDAY)))));
         rule("(?<!\\d)(\\d{1,2})\\s?월\\s?(\\d{1,2})\\s?일", (m, today) -> monthDay(m.group(1), m.group(2), today));
         rule("(?<![\\d/])(\\d{1,2})/(\\d{1,2})(?![\\d/])", (m, today) -> monthDay(m.group(1), m.group(2), today));
         rule("(?<!\\d)(\\d{1,3})\\s?일\\s?전", (m, today) -> daysAgo(Integer.parseInt(m.group(1)), today));
@@ -80,29 +100,30 @@ public class QueryParser {
             case "사흘" -> 3;
             default -> 4;
         }, today));
-        // 엊그제 = "어제와 그제" — 이틀 범위(그제 00:00 ~ 오늘 00:00)
-        rule("엊그제", (m, today) -> days(today.minusDays(2), today));
-        rule("그저께|그제(?!서야)", (m, today) -> day(today.minusDays(2)));
+        // 엊그제·엊그저께 = "어제와 그제" — 이틀 범위(그제 00:00 ~ 오늘 00:00)
+        rule("엊그저께|엊그제", (m, today) -> days(today.minusDays(2), today));
+        rule("그저께|그제(?!서?야)", (m, today) -> day(today.minusDays(2)));
         rule("어제", (m, today) -> day(today.minusDays(1)));
         rule("오늘", (m, today) -> day(today));
         rule(THIS_WEEK, (m, today) -> days(monday(today), monday(today).plusWeeks(1)));
         rule(LAST_WEEK, (m, today) -> days(monday(today).minusWeeks(1), monday(today)));
         rule("이번\\s?달", (m, today) -> days(today.withDayOfMonth(1), today.withDayOfMonth(1).plusMonths(1)));
         rule("(?:지난|저번)\\s?달", (m, today) -> days(today.withDayOfMonth(1).minusMonths(1), today.withDayOfMonth(1)));
-        rule("최근|요즘", (m, today) -> Optional.of(new Hit.Recent(Duration.ofDays(7))));
+        rule("최근|요즘", (m, today) -> Optional.of(new Hit.Recent()));
         rule(DOW, (m, today) -> day(today.with(TemporalAdjusters.previousOrSame(dow(m.group(1))))));
-        // ---- 시(時) — 시간대 단어가 앞에 붙은 것부터. "3시간" 은 길이라 제외
+        // ---- 시각 — 시간대 단어가 앞에 붙은 것부터. "3시간" 은 길이라 제외
         rule("(오전|오후|새벽|아침|점심|저녁|한밤중|밤)\\s?(\\d{1,2})\\s?시(?!간)", (m, today) ->
-                hourOf(m.group(1), Integer.parseInt(m.group(2))));
-        rule("(?<!\\d)(\\d{1,2})\\s?시(?!간)", (m, today) -> hourOf(null, Integer.parseInt(m.group(1))));
+                clockOf(m.group(1), Integer.parseInt(m.group(2))));
+        rule("(?<!\\d)(\\d{1,2})\\s?시(?!간)", (m, today) -> clockOf(null, Integer.parseInt(m.group(1))));
+        rule("자정", (m, today) -> clock(24));   // = 밤 12시 (그날이 끝나는 0시)
         // ---- 시간대
-        rule("한밤중", (m, today) -> hours(0, 3));
+        rule("한밤중", (m, today) -> Optional.of(new Hit.Hours(range(0, 3), 24, 27)));   // 날짜와 함께면 다음날 0–3시
         rule("새벽", (m, today) -> hours(0, 6));
-        rule("아침", (m, today) -> hours(6, 10));
+        rule("아침" + NOT_A_MEAL, (m, today) -> hours(6, 10));
         rule("오전", (m, today) -> hours(0, 12));
-        rule("점심", (m, today) -> hours(11, 14));
+        rule("점심" + NOT_A_MEAL, (m, today) -> hours(11, 14));
         rule("오후", (m, today) -> hours(12, 18));
-        rule("저녁", (m, today) -> hours(18, 22));
+        rule("저녁" + NOT_A_MEAL, (m, today) -> hours(18, 22));
         rule("밤(?![색나송톨])", (m, today) -> hours(20, 24));   // 밤색·밤나무·밤송이·밤톨은 시간이 아니다
     }
 
@@ -115,12 +136,13 @@ public class QueryParser {
      * @param reference 상대 표현("어제", "최근")의 기준 시각 — 운영은 현재, 평가는 질의마다 고정한 referenceTime
      */
     public ParsedQuery parse(String query, Instant reference) {
-        String q = query == null ? "" : query;
+        String q = normalize(query);
         LocalDate today = reference.atZone(KST).toLocalDate();
         boolean[] taken = new boolean[q.length()];
-        Instant from = null;
-        Instant to = null;
-        Set<Integer> hours = null;
+        LocalDate dayFrom = null;
+        LocalDate dayTo = null;
+        boolean recent = false;
+        List<Hit> times = new ArrayList<>();
         for (Rule rule : rules) {
             Matcher m = rule.pattern.matcher(q);
             while (m.find()) {
@@ -136,28 +158,65 @@ public class QueryParser {
                 }
                 Hit h = hit.get();
                 if (h instanceof Hit.Days d) {
-                    Instant f = d.from().atStartOfDay(KST).toInstant();
-                    Instant t = d.toExclusive().atStartOfDay(KST).toInstant();
-                    from = from == null || f.isBefore(from) ? f : from;
-                    to = to == null || t.isAfter(to) ? t : to;
-                } else if (h instanceof Hit.Recent r) {
-                    Instant f = reference.minus(r.window());
-                    from = from == null || f.isBefore(from) ? f : from;
-                    to = to == null || reference.isAfter(to) ? reference : to;
-                } else if (h instanceof Hit.Hours hs) {
-                    if (hours == null) {
-                        hours = new TreeSet<>();
-                    }
-                    hours.addAll(hs.values());
+                    dayFrom = dayFrom == null || d.from().isBefore(dayFrom) ? d.from() : dayFrom;
+                    dayTo = dayTo == null || d.toExclusive().isAfter(dayTo) ? d.toExclusive() : dayTo;
+                } else if (h instanceof Hit.Recent) {
+                    recent = true;
+                } else {
+                    times.add(h);
                 }
             }
         }
+
+        Instant from = dayFrom == null ? null : dayFrom.atStartOfDay(KST).toInstant();
+        Instant to = dayTo == null ? null : dayTo.atStartOfDay(KST).toInstant();
+        if (recent) {
+            Instant f = reference.minus(Duration.ofDays(7));
+            from = from == null || f.isBefore(from) ? f : from;
+            to = to == null || reference.isAfter(to) ? reference : to;
+        }
+        Set<Integer> hours = null;
+        boolean singleDay = !recent && dayFrom != null && dayTo.equals(dayFrom.plusDays(1));
+        int[] window = times.size() == 1 ? times.get(0).window() : null;
+        if (singleDay && window != null) {
+            // 하루 ∧ 시각 하나 → 창으로 좁힌다 (자정을 넘을 수 있다)
+            from = dayFrom.atStartOfDay(KST).plusHours(window[0]).toInstant();
+            to = dayFrom.atStartOfDay(KST).plusHours(window[1]).toInstant();
+        } else if (!times.isEmpty()) {
+            hours = new TreeSet<>();
+            for (Hit t : times) {
+                hours.addAll(t.hourList());
+            }
+            if (hours.size() == 24) {
+                hours = null;   // 하루 전체 = 조건 없음 ("오전이나 오후")
+            }
+        }
+        return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), rest(q, taken));
+    }
+
+    // ---------------------------------------------------------------- 정규화·나머지 문장
+
+    /** NFKC(전각 숫자·호환 문자) + 모든 Unicode 공백(\p{Z}: NBSP, 전각 공백 …)을 보통 공백으로. */
+    static String normalize(String query) {
+        if (query == null) {
+            return "";
+        }
+        return Normalizer.normalize(query, Normalizer.Form.NFKC).replaceAll("\\p{Z}", " ");
+    }
+
+    /** 잡힌 글자를 빼고 공백 정리, 혼자 남은 접속어 낱말 제거. */
+    private static String rest(String q, boolean[] taken) {
         StringBuilder rest = new StringBuilder(q.length());
         for (int i = 0; i < q.length(); i++) {
             rest.append(taken[i] ? ' ' : q.charAt(i));
         }
         String text = rest.toString().replaceAll("\\s+", " ").strip();
-        return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), text);
+        if (text.isEmpty()) {
+            return text;
+        }
+        return java.util.Arrays.stream(text.split(" "))
+                .filter(w -> !CONNECTIVES.contains(w))
+                .collect(Collectors.joining(" "));
     }
 
     // ---------------------------------------------------------------- 규칙 보조
@@ -204,66 +263,80 @@ public class QueryParser {
         return Optional.of(new Hit.Days(from, toExclusive));
     }
 
+    /** 그 주(월요일 시작)의 토·일. */
+    private static Optional<Hit> weekend(LocalDate monday) {
+        return days(monday.plusDays(5), monday.plusDays(7));
+    }
+
     private static Optional<Hit> daysAgo(int n, LocalDate today) {
         return n < 1 || n > 3650 ? Optional.empty() : day(today.minusDays(n));
     }
 
-    /** M월 D일 · M/D: 올해, 오늘보다 미래면 작년. 그해에 없는 날짜(2월 30일, 평년 2월 29일)는 날짜가 아니다. */
+    /**
+     * M월 D일 · M/D: 오늘 이전(오늘 포함)의 가장 최근 그 날짜 — 올해가 미래면 작년. 2월 29일은 직전 윤년까지 거슬러 올라간다
+     * (최대 {@value #LEAP_SEARCH_YEARS}년). 어느 해에도 없는 날짜(2월 30일, 13월)는 날짜가 아니다.
+     */
     private static Optional<Hit> monthDay(String month, String dayOfMonth, LocalDate today) {
         int mo = Integer.parseInt(month);
         int d = Integer.parseInt(dayOfMonth);
-        // 올해가 미래이거나 올해엔 없는 날짜(2월 29일)면 작년. 두 해 모두 아니면 날짜가 아니다(2월 30일, 13월)
-        for (int year : new int[] {today.getYear(), today.getYear() - 1}) {
+        for (int back = 0; back <= LEAP_SEARCH_YEARS; back++) {
             try {
-                LocalDate date = LocalDate.of(year, mo, d);
+                LocalDate date = LocalDate.of(today.getYear() - back, mo, d);
                 if (!date.isAfter(today)) {
                     return day(date);
                 }
-            } catch (DateTimeException notADateThisYear) {
-                // 다음(작년)으로
+            } catch (DateTimeException notADateThatYear) {
+                if (mo != 2 || d != 29) {
+                    return Optional.empty();   // 해와 무관하게 없는 날짜
+                }
             }
         }
         return Optional.empty();
     }
 
-    /** [startHour, endHour) 의 시 목록. */
+    private static Set<Integer> range(int startHour, int endHour) {
+        return IntStream.range(startHour, endHour).boxed().collect(Collectors.toSet());
+    }
+
+    /** [startHour, endHour) 의 시 목록 — 날짜와 함께여도 목록(곱)으로 쓴다. */
     private static Optional<Hit> hours(int startHour, int endHour) {
-        return Optional.of(new Hit.Hours(IntStream.range(startHour, endHour).boxed().collect(Collectors.toSet())));
+        return Optional.of(new Hit.Hours(range(startHour, endHour), null, null));
+    }
+
+    /** 정해진 시각 하나. c 는 그날 0시 기준 시(24 이상 = 다음날 — 밤 12시는 24, 밤 1시는 25). */
+    private static Optional<Hit> clock(int c) {
+        return Optional.of(new Hit.Clock(List.of(c)));
     }
 
     /**
-     * "N시(쯤)" = 그 시 ±1시간 → [N−1:00, N+1:00) → 시 목록 {N−1, N}(자정을 넘으면 23, 0).
-     * 앞의 시간대 단어로 오전/오후를 정하고, 단어가 없는 1–12시는 오전·오후 둘 다(읽는 법을 확정할 수 없다 — 놓치는 것보다
-     * 넓게 거는 쪽). 0–24 밖은 시각이 아니다.
+     * "N시(쯤)" = 그 시각 ±1시간. 앞의 시간대 단어로 오전/오후를 정한다. 시간대 단어와 맞지 않는 시각("오전 13시", "아침 12시")은
+     * 시간대 단어를 버리고 시각만으로 해석한다(뒤의 숫자가 더 구체적이다). 단어가 없는 1–12시는 오전·오후 둘 다(읽는 법을
+     * 확정할 수 없다 — 놓치는 것보다 넓게). 0–24 밖은 시각이 아니다.
      */
-    private static Optional<Hit> hourOf(String period, int n) {
+    private static Optional<Hit> clockOf(String period, int n) {
         if (n < 0 || n > 24) {
             return Optional.empty();
         }
-        List<Integer> clock24 = new ArrayList<>();
-        int h = n % 24;
-        if (period == null) {
-            if (n == 0 || n == 24 || n > 12) {
-                clock24.add(h);
-            } else {
-                clock24.add(n % 12);         // 오전 (12시 → 0시)
-                clock24.add(n % 12 + 12);    // 오후 (12시 → 12시)
-            }
-        } else {
-            clock24.add(switch (period) {
-                case "오전", "새벽", "아침", "한밤중" -> n == 12 ? 0 : h;
-                case "오후", "점심" -> n < 12 ? n + 12 : h;          // 점심 1시 = 13시, 오후 12시 = 12시
-                case "저녁" -> n < 12 ? n + 12 : h;
-                case "밤" -> n == 12 || n == 24 ? 0 : (n <= 5 ? n : (n < 12 ? n + 12 : h));   // 밤 1시 = 새벽 1시
-                default -> h;
-            });
+        Integer c = period == null ? null : switch (period) {
+            case "오전" -> n <= 12 ? n % 12 : null;                                // 오전 12시 = 0시
+            case "오후" -> n >= 1 && n <= 12 ? n % 12 + 12 : (n >= 13 && n <= 23 ? n : null);
+            case "새벽" -> n == 12 ? 0 : (n <= 7 ? n : null);
+            case "아침" -> n >= 5 && n <= 11 ? n : null;
+            case "점심" -> n == 11 || n == 12 ? n : (n == 1 || n == 2 ? n + 12 : null);
+            case "저녁" -> n >= 5 && n <= 11 ? n + 12 : (n == 12 || n == 24 ? 24 : (n >= 17 && n <= 23 ? n : null));
+            case "밤" -> n >= 6 && n <= 11 ? n + 12 : (n == 12 || n == 24 ? 24
+                    : (n >= 1 && n <= 5 ? 24 + n : (n >= 18 && n <= 23 ? n : null)));   // 밤 1시 = 다음날 새벽 1시
+            case "한밤중" -> n == 12 || n == 24 ? 24 : (n <= 4 ? 24 + n : null);
+            default -> null;
+        };
+        if (c != null) {
+            return clock(c);
         }
-        Set<Integer> out = new TreeSet<>();
-        for (int c : clock24) {
-            out.add(Math.floorMod(c - 1, 24));
-            out.add(c);
+        // 시간대 단어가 없거나 맞지 않음 → 시각만
+        if (n == 0 || n == 24 || n > 12) {
+            return clock(n == 0 ? 0 : n);
         }
-        return Optional.of(new Hit.Hours(out));
+        return Optional.of(new Hit.Clock(List.of(n % 12, n % 12 + 12)));   // 오전·오후 둘 다
     }
 
     private record Rule(Pattern pattern, BiFunction<MatchResult, LocalDate, Optional<Hit>> handler) {
@@ -271,13 +344,54 @@ public class QueryParser {
 
     private sealed interface Hit {
 
+        /** 시 목록(KST 0–23) — 날짜가 여러 날이거나 시각이 정해지지 않을 때. */
+        default Set<Integer> hourList() {
+            return Set.of();
+        }
+
+        /** 하루짜리 날짜와 함께일 때 쓸 [시작, 끝) 시(그날 0시 기준, 24 이상 = 다음날). 창으로 표현할 수 없으면 null. */
+        default int[] window() {
+            return null;
+        }
+
         record Days(LocalDate from, LocalDate toExclusive) implements Hit {
         }
 
-        record Recent(Duration window) implements Hit {
+        /** 최근·요즘 = 기준 시각 전 7일. */
+        record Recent() implements Hit {
         }
 
-        record Hours(Set<Integer> values) implements Hit {
+        /** 시간대 단어. 창이 있는 것은 한밤중(날짜와 함께면 다음날 0–3시)뿐. */
+        record Hours(Set<Integer> values, Integer windowStart, Integer windowEnd) implements Hit {
+
+            @Override
+            public Set<Integer> hourList() {
+                return values;
+            }
+
+            @Override
+            public int[] window() {
+                return windowStart == null ? null : new int[] {windowStart, windowEnd};
+            }
+        }
+
+        /** 시각 후보들(그날 0시 기준 c). 후보가 하나일 때만 창 = [c−1, c+1). 시 목록 = 각 c 의 {c−1, c} mod 24. */
+        record Clock(List<Integer> anchors) implements Hit {
+
+            @Override
+            public Set<Integer> hourList() {
+                Set<Integer> out = new TreeSet<>();
+                for (int c : anchors) {
+                    out.add(Math.floorMod(c - 1, 24));
+                    out.add(Math.floorMod(c, 24));
+                }
+                return out;
+            }
+
+            @Override
+            public int[] window() {
+                return anchors.size() == 1 ? new int[] {anchors.get(0) - 1, anchors.get(0) + 1} : null;
+            }
         }
     }
 }
