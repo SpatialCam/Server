@@ -20,7 +20,8 @@ import com.spatialcam.server.auth.CurrentUser;
  * <pre>
  *   GET  /api/events?limit=50&before=…   최근 이벤트 (항목마다 unread)
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
- *   POST /api/events/seen {lastEventId}  읽음 지점을 그 이벤트까지 (앞으로만) → 204
+ *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
+ *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
  * </pre>
  * 읽음 지점은 사용자당 하나라 기기 간에 공유된다 (폰에서 본 알림은 노트북에서도 읽음).
  *
@@ -40,26 +41,48 @@ public class EventController {
     /**
      * 응답 JSON. 서비스 결과와 필드가 같아도 따로 둔다 — 대시보드와의 API 계약을 서비스 내부 변경과 분리.
      *
-     * @param type     "FALL_DETECTED" 등. 서버가 모르는 종류는 "UNRECOGNIZED" (typeCode 로 숫자)
-     * @param clip     클립이 아직 안 왔으면 null
-     * @param unread   아직 확인하지 않은 이벤트
+     * @param type     "FALL", "LOITERING", "TRANSIT", "UNKNOWN_DETECTED" (proto EventType 에서 EVENT_TYPE_ 을 뗀 이름).
+     *                 서버가 모르는 종류는 "UNRECOGNIZED" (typeCode 로 숫자)
+     * @param clip       클립이 아직 안 왔으면 null
+     * @param unread     아직 확인하지 않은 이벤트
+     * @param companions 장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없거나 구 엣지면 빈 배열 — null 은 아니다
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                            String description, String localId, String personName, ClipView clip, boolean unread) {
+                            String description, String localId, String personName, ClipView clip, boolean unread,
+                            List<CompanionView> companions) {
 
         static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
             return new EventView(e.eventId(), e.cameraId(), e.type(), e.typeCode(), e.occurredAt(), e.description(),
                     e.localId(), e.personName(),
                     c == null ? null : new ClipView(c.url(), c.contentType(), c.startTime(), c.eventTime(), c.keyframeUrl()),
-                    e.unread());
+                    e.unread(),
+                    e.companions().stream().map(m -> new CompanionView(m.classId(), m.localId(), m.profileId(),
+                            m.personName())).toList());
         }
+    }
+
+    /**
+     * 함께 있던 대상 1개. 사람 이름 규칙은 주체와 같다(발생 시각 기준, 사람 클래스만).
+     *
+     * @param classId    COCO id (엣지 판정 대상: 0 사람, 15 고양이, 16 개). 이름표는 화면이 고른다
+     * @param localId    엣지가 보낸 id (unknown-N 등). 사람이 아니거나 미해석이면 null
+     * @param profileId  등록된 사람으로 풀렸으면 그 서버 프로필 id, 아니면 null (삭제된 프로필도 null)
+     * @param personName 등록 이름, 모르면 null
+     */
+    public record CompanionView(int classId, String localId, String profileId, String personName) {
     }
 
     public record UnreadCount(long count) {
     }
 
-    public record SeenRequest(String lastEventId) {
+    /**
+     * 둘 중 하나 이상 (둘 다 오면 합친다).
+     *
+     * @param eventIds    화면에 실제로 보여 준 항목들의 id (1~200개). 읽음 지점은 이 중 서버가 가장 늦게 받은 것까지 간다
+     * @param lastEventId 이전 계약 — 항목 1개
+     */
+    public record SeenRequest(String lastEventId, List<String> eventIds) {
     }
 
     @GetMapping
@@ -76,7 +99,7 @@ public class EventController {
 
     @PostMapping("/seen")
     public ResponseEntity<Void> seen(Authentication auth, @RequestBody SeenRequest req) {
-        feed.markSeen(CurrentUser.id(auth), req == null ? null : req.lastEventId());
+        feed.markSeen(CurrentUser.id(auth), req == null ? null : req.lastEventId(), req == null ? null : req.eventIds());
         return ResponseEntity.noContent().build();
     }
 }

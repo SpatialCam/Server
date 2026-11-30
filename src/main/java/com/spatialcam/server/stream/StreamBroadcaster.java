@@ -48,7 +48,7 @@ public class StreamBroadcaster {
     public record ProfileSignal(String profileId, String cameraId, long version, String kind) {
     }
 
-    /** @param type 피드와 같은 종류 이름 ("FALL_DETECTED" 등) — 화면이 알림 문구를 고를 때 쓴다 */
+    /** @param type 피드와 같은 종류 이름 ("FALL", "LOITERING" 등 — EventFeedService.typeName) — 화면이 알림 문구를 고를 때 쓴다 */
     public record EventSignal(String eventId, String cameraId, String type) {
     }
 

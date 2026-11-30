@@ -1,7 +1,9 @@
 package com.spatialcam.server.event;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 이벤트 피드 조회 포트 (읽기 전용). 저장 포트({@link EventStore}, gRPC 수신용)와 나눈 이유: 수신은 쓰기 한 문장,
@@ -20,17 +22,32 @@ public interface EventFeedStore {
     long unreadCount(long ownerId);
 
     /**
-     * 읽음 지점을 그 이벤트의 received_at 으로 옮긴다 — 앞으로만 (이미 더 뒤까지 봤으면 그대로).
+     * 읽음 지점을 그 이벤트들 중 내 카메라 것의 최대 received_at 으로 옮긴다 — 앞으로만 (이미 더 뒤까지 봤으면 그대로).
+     * 없는 id·남의 id 는 무시한다.
      *
-     * @return false = 없는 이벤트이거나 남의 카메라 이벤트
+     * @return false = 내 카메라 이벤트가 하나도 없음
      */
-    boolean markSeen(long ownerId, String lastEventId);
+    boolean markSeen(long ownerId, Collection<String> eventIds);
+
+    /**
+     * 그 이벤트들의 함께 있던 대상(event_participants 의 COMPANION), 이벤트별로 엣지 순서. 이름은 피드 주체와 같은 규칙
+     * (발생 시각 기준, 사람 클래스만). 내 카메라 것만 — 남의 이벤트 id 는 결과에 없다. 대상이 없는 이벤트는 맵에 없다.
+     */
+    Map<String, List<CompanionRow>> companions(long ownerId, Collection<String> eventIds);
+
+    /**
+     * @param localId    엣지가 보낸 id. 사람 클래스가 아니면 null
+     * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id, 아니면 null (삭제된 프로필도 null)
+     * @param personName 등록 이름, 모르면 null
+     */
+    record CompanionRow(int classId, String localId, String profileId, String personName) {
+    }
 
     /**
      * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
      *
-     * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N)
-     * @param personName 등록된 사람 이름 — 직접 서버 프로필 id 이거나, 로컬 id 가 나중에 등록된 프로필에 묶였으면 그 이름.
+     * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N). 주체가 사람 클래스가 아니면 null
+     * @param personName 등록된 사람 이름 ({@link com.spatialcam.server.profile.LocalIdResolution} 규칙 — 발생 시각 기준).
      *                   모르면 null
      * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
      * @param unread     읽음 지점 이후에 서버가 받은 이벤트

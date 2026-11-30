@@ -1,7 +1,10 @@
 package com.spatialcam.server.event;
 
 import java.time.Instant;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -23,15 +26,27 @@ import com.spatialcam.server.storage.ObjectStorage;
 public class EventFeedService {
 
     static final int MAX_LIMIT = 200;
+    /** seen 요청 1건의 id 상한 = 피드 한 번에 받을 수 있는 최대 개수. */
+    static final int MAX_SEEN_IDS = 200;
+    /** seen 의 id 1개 길이 상한 — 엣지 event_id("&lt;camera_id&gt;-&lt;start_ms&gt;-&lt;seq&gt;", proto 주석)보다 넉넉하게, 요청 크기는 묶어 둔다. */
+    static final int MAX_EVENT_ID_LENGTH = 128;
     private static final String TYPE_PREFIX = "EVENT_TYPE_";
 
     private final EventFeedStore store;
     private final ObjectStorage storage;
 
+    /**
+     * 이벤트 목록 + 항목별 함께 있던 대상. 대상은 페이지의 이벤트 id 로 한 번 더 조회해 붙인다(항목마다 조회하는 N+1 없음,
+     * 같은 읽기 전용 트랜잭션이라 두 조회가 같은 시점을 본다).
+     */
     @Transactional(readOnly = true)
     public List<EventResult> recent(long ownerId, Instant before, int limit) {
         int bounded = Math.max(1, Math.min(limit, MAX_LIMIT));
-        return store.recent(ownerId, before, bounded).stream().map(this::toResult).toList();
+        List<EventFeedStore.FeedRow> rows = store.recent(ownerId, before, bounded);
+        Map<String, List<EventFeedStore.CompanionRow>> companions = rows.isEmpty()
+                ? Map.of()
+                : store.companions(ownerId, rows.stream().map(EventFeedStore.FeedRow::eventId).toList());
+        return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()))).toList();
     }
 
     @Transactional(readOnly = true)
@@ -40,30 +55,66 @@ public class EventFeedService {
     }
 
     /**
-     * "여기까지 봤다" — 클라이언트가 화면에 보여 준 가장 최신 항목의 id. 서버 현재 시각을 쓰지 않는 이유는 V7 주석.
+     * "이것들을 봤다" — 클라이언트가 화면에 실제로 보여 준 항목들. 읽음 지점은 그중 서버가 <b>가장 늦게 받은</b> 것의
+     * received_at 까지 (앞으로만). 서버 현재 시각을 쓰지 않는 이유는 V7 주석.
      *
-     * @throws NotFoundException 없는 이벤트이거나 남의 이벤트 (→ 404, 구분 없음)
+     * <p>목록을 받는 이유: 피드는 발생 시각순인데 지점은 수신 시각이라, 맨 위 항목 하나만 받으면 그보다 늦게 도착한 옛 이벤트
+     * (엣지 재연결 후 backlog)를 지점이 영영 못 넘는다 — 화면에서 봐도 계속 안 읽음으로 남는다. 보여 준 집합을 받으면 그
+     * 문제만 정확히 고쳐진다. 한계(지점 방식이라 남음): 보여 준 것보다 먼저 도착했지만 아직 펼치지 않은 옛 이벤트도 같이
+     * 읽음이 된다 — 낙상은 수신 즉시 SSE 토스트가 따로 뜬다.
+     *
+     * @param eventIds    보여 준 항목 id 들. 중복은 합쳐서 한 번으로 친다(개수 상한은 보낸 목록 길이 기준)
+     * @param lastEventId 이전 계약(항목 1개). eventIds 와 함께 오면 합친다
+     * @throws InvalidRequestException 둘 다 없음(또는 빈 목록만) / null·빈 id / id 가 {@value #MAX_EVENT_ID_LENGTH}자 초과 /
+     *                                 eventIds 가 {@value #MAX_SEEN_IDS}개 초과 (→ 400)
+     * @throws NotFoundException       내 이벤트가 하나도 없음 — 없는 id·남의 id 만 옴 (→ 404, 구분 없음).
+     *                                 일부만 내 것이면 그것들로 옮기고 나머지는 무시한다(그사이 사라진 항목이 섞여도 동작)
      */
     @Transactional
-    public void markSeen(long ownerId, String lastEventId) {
-        if (lastEventId == null || lastEventId.isBlank()) {
-            throw new InvalidRequestException("lastEventId is required");
+    public void markSeen(long ownerId, String lastEventId, List<String> eventIds) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (eventIds != null) {
+            if (eventIds.size() > MAX_SEEN_IDS) {
+                throw new InvalidRequestException("at most " + MAX_SEEN_IDS + " eventIds");
+            }
+            for (String id : eventIds) {
+                ids.add(checkedId(id, "eventIds"));
+            }
         }
-        if (!store.markSeen(ownerId, lastEventId)) {
-            throw new NotFoundException("event not found: " + lastEventId);
+        if (lastEventId != null) {
+            ids.add(checkedId(lastEventId, "lastEventId"));
+        }
+        if (ids.isEmpty()) {
+            throw new InvalidRequestException("eventIds or lastEventId is required");
+        }
+        if (!store.markSeen(ownerId, ids)) {
+            throw new NotFoundException("none of the " + ids.size() + " events found");
         }
     }
 
-    private EventResult toResult(EventFeedStore.FeedRow r) {
+    private static String checkedId(String id, String field) {
+        if (id == null || id.isBlank()) {
+            throw new InvalidRequestException(field + " must not contain blank ids");
+        }
+        if (id.length() > MAX_EVENT_ID_LENGTH) {
+            throw new InvalidRequestException(field + " ids must be at most " + MAX_EVENT_ID_LENGTH + " characters");
+        }
+        return id;
+    }
+
+    private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
                 storage.downloadUrl(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(),
                 r.keyframeKey() == null ? null : storage.downloadUrl(r.keyframeKey()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.occurredAt(),
-                r.semanticTag(), r.localId(), r.personName(), clip, r.unread());
+                r.semanticTag(), r.localId(), r.personName(), clip, r.unread(),
+                companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
+                        c.personName())).toList());
     }
 
     /**
-     * 화면용 종류 이름 ("FALL_DETECTED" 등). 서버가 모르는 값(엣지가 먼저 추가한 종류)은 "UNRECOGNIZED" — 숫자는 typeCode 로
+     * 화면용 종류 이름 = proto EventType 에서 EVENT_TYPE_ 을 뗀 것 ("FALL", "LOITERING", "TRANSIT", "UNKNOWN_DETECTED").
+     * 대시보드가 이 문자열로 알림을 고른다(예: "FALL" → 낙상 토스트). 서버가 모르는 값(엣지가 먼저 추가한 종류)은 "UNRECOGNIZED" — 숫자는 typeCode 로
      * 함께 준다(4a 의 forward-compat: 모르는 종류도 저장·표시는 한다).
      */
     public static String typeName(int code) {
@@ -79,12 +130,22 @@ public class EventFeedService {
      * @param personName  등록된 이름, 모르면 null
      * @param clip        클립이 아직 안 왔으면 null (도착하면 event.updated 신호)
      * @param unread      읽음 지점 이후에 서버가 받은 이벤트
+     * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                              String description, String localId, String personName, Clip clip, boolean unread) {
+                              String description, String localId, String personName, Clip clip, boolean unread,
+                              List<Companion> companions) {
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
         public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {
+        }
+
+        /**
+         * @param localId    엣지가 보낸 id. 사람이 아니면 null
+         * @param profileId  등록된 사람으로 풀렸으면 서버 프로필 id (삭제된 프로필이면 null)
+         * @param personName 등록 이름, 모르면 null
+         */
+        public record Companion(int classId, String localId, String profileId, String personName) {
         }
     }
 }

@@ -128,6 +128,23 @@ class ProfileOwnershipTests {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void suggestionNeverResolvesToSomeoneElsesPerson() {
+        // bob 의 카메라에서 unknown-7 이 "엄마" 로 등록됨. alice 의 엣지도 우연히 같은 로컬 id 를 쓰고,
+        // (잘못된·위조된) 엣지가 bob 의 프로필 id 를 직접 보내는 경우까지 — 어느 쪽도 bob 의 사람으로 풀리면 안 된다.
+        String bobsMom = register(bob, "엄마", seed(cameraB, "unknown-7"));
+        String viaLocal = seedSuggesting(cameraA, "unknown-20", "unknown-7");
+        String viaForeignId = seedSuggesting(cameraA, "unknown-21", bobsMom);
+
+        Map<Object, Map<String, Object>> byEvent = new java.util.HashMap<>();
+        for (Map<String, Object> u : unknowns(alice)) {
+            byEvent.put(u.get("eventId"), (Map<String, Object>) u.get("suggestion"));
+        }
+        assertThat(byEvent.get(viaLocal)).containsEntry("profileId", "unknown-7").containsEntry("name", null);
+        assertThat(byEvent.get(viaForeignId)).containsEntry("name", null);   // 엣지가 보낸 문자열 이상은 아무것도 안 나감
+    }
+
+    @Test
     void unclaimedCameraDataIsVisibleToNobody() {
         String orphan = seed("cam-unclaimed-" + UUID.randomUUID(), "unknown-4");   // 출고 전 카메라에서 온 감지
 
@@ -179,6 +196,16 @@ class ProfileOwnershipTests {
         float[] embedding = new float[512];
         embedding[0] = 1f;
         unknownStore.insertIfAbsent(new UnknownDetection(eventId, cameraId, localId, Instant.now(), embedding, -1f, null));
+        return eventId;
+    }
+
+    /** 엣지가 비교 후보(bestProfileId)를 함께 보낸 감지. */
+    private String seedSuggesting(String cameraId, String localId, String bestProfileId) {
+        String eventId = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknownStore.insertIfAbsent(new UnknownDetection(eventId, cameraId, localId, Instant.now(), embedding,
+                0.6f, bestProfileId));
         return eventId;
     }
 

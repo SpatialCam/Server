@@ -6,47 +6,47 @@ import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+
+import com.spatialcam.server.profile.LocalIdResolution;
 
 @Repository
 @RequiredArgsConstructor
 public class JdbcEventFeedStore implements EventFeedStore {
 
     /**
-     * 사람 이름 두 경로:
-     * (1) direct — 이벤트의 profile_id 가 서버 프로필 id 인 경우 (5단계 동기화 이후 엣지가 서버 id 로 보낼 때).
-     * (2) alias  — 카메라 로컬 id(unknown-N)가 나중에 등록된 프로필에 묶인 경우: unknowns(camera_id, local_id) → profile.
-     *     그래서 <b>등록 전에 찍힌 이벤트도 이름으로 보인다</b>. 같은 로컬 id 가 여러 번 감지됐으면 최근 것을 따른다
-     *     (unknowns_camera_local_idx 가 이 순서 그대로).
-     * 삭제된 프로필의 이름은 쓰지 않는다 (tombstone 은 이름이 이미 null).
+     * 사람 이름은 {@link LocalIdResolution} 의 공통 규칙으로 푼다 — 기준 시각은 이벤트 발생 시각(wall_time), 대상 클래스는
+     * 이벤트 주체의 class_id(사람이 아니면 풀지 않고 localId 도 내보내지 않는다). 그래서 등록 전에 찍힌 이벤트도 이름으로
+     * 보이고, 엣지가 크래시 후 번호를 재사용해도 재사용 전 이벤트는 예전 사람 이름을 유지한다.
      * 소유 범위는 4d-1c 와 같은 서브쿼리 — 남의 카메라 이벤트는 결과에 없다.
      * unread: 읽음 지점(users.feed_seen_at)과 <b>서버 수신 시각</b>을 비교한다 (V7 주석 — 늦게 도착한 옛 이벤트도 안 읽음).
+     * 지점은 클라이언트가 보여 준 항목들의 최대 수신 시각까지 간다 ({@link #markSeen}).
      */
     private static final String FEED = """
-            select e.event_id, e.camera_id, e.type, e.wall_time, e.semantic_tag, e.profile_id,
-                   coalesce(direct.name, alias.name) as person_name,
+            select e.event_id, e.camera_id, e.type, e.wall_time, e.semantic_tag,
+                   %1$s as local_id,
+                   who.name as person_name,
                    c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key,
                    (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread
             from events e
             join users me on me.id = :owner
-            left join profiles direct
-                   on direct.profile_id = e.profile_id and direct.camera_id = e.camera_id and not direct.deleted
-            left join lateral (
-                   select p.name from unknowns u
-                   join profiles p on p.profile_id = u.profile_id and not p.deleted
-                   where u.camera_id = e.camera_id and u.local_id = e.profile_id
-                   order by u.detected_at desc
-                   limit 1) alias on true
+            %2$s
             left join clips c on c.event_id = e.event_id
             where e.camera_id in (select camera_id from cameras where owner_id = :owner)
-            %s
+            %%s
             order by e.wall_time desc, e.event_id desc
             limit :limit
-            """;
+            """.formatted(
+                    LocalIdResolution.localId("e.profile_id", "e.class_id"),
+                    LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"));
 
     private final JdbcClient jdbc;
 
@@ -65,7 +65,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getInt("type"),
                         instant(rs, "wall_time"),
                         rs.getString("semantic_tag"),
-                        rs.getString("profile_id"),
+                        rs.getString("local_id"),
                         rs.getString("person_name"),
                         rs.getString("object_key"),
                         rs.getString("content_type"),
@@ -74,6 +74,43 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("keyframe_key"),
                         rs.getBoolean("unread")))
                 .list();
+    }
+
+    /**
+     * 페이지의 이벤트 id 로 한 번에. 이름은 피드 주체와 같은 조각({@link LocalIdResolution}) — 기준 시각은 그 이벤트의
+     * 발생 시각(event_participants.wall_time = events.wall_time), 대상 클래스는 동반 대상 자신의 class_id.
+     * 소유 범위는 event_participants.camera_id 로 직접 건다(V9 가 복사해 둔 이유).
+     */
+    private static final String COMPANIONS = """
+            select pp.event_id, pp.class_id,
+                   %1$s as local_id,
+                   case when who.deleted then null else who.profile_id end as profile_id,
+                   who.name
+            from event_participants pp
+            %2$s
+            where pp.event_id in (:ids)
+              and pp.role = 'COMPANION'
+              and pp.camera_id in (select camera_id from cameras where owner_id = :owner)
+            order by pp.event_id, pp.ordinal
+            """.formatted(
+                    LocalIdResolution.localId("pp.profile_id", "pp.class_id"),
+                    LocalIdResolution.join("who", "pp.camera_id", "pp.profile_id", "pp.class_id", "pp.wall_time"));
+
+    @Override
+    public Map<String, List<CompanionRow>> companions(long ownerId, Collection<String> eventIds) {
+        Map<String, List<CompanionRow>> byEvent = new HashMap<>();
+        if (eventIds.isEmpty()) {
+            return byEvent;
+        }
+        jdbc.sql(COMPANIONS)
+                .param("ids", eventIds)
+                .param("owner", ownerId)
+                .query(rs -> {
+                    byEvent.computeIfAbsent(rs.getString("event_id"), k -> new ArrayList<>()).add(new CompanionRow(
+                            rs.getInt("class_id"), rs.getString("local_id"),
+                            rs.getString("profile_id"), rs.getString("name")));
+                });
+        return byEvent;
     }
 
     @Override
@@ -90,20 +127,27 @@ public class JdbcEventFeedStore implements EventFeedStore {
     }
 
     /**
-     * 한 문장: 이벤트가 내 카메라 것인지 확인 + 읽음 지점 이동. greatest 는 NULL 을 무시하므로 처음(null)에도 그대로 동작하고,
-     * 더 옛 이벤트로 호출해도 지점이 뒤로 가지 않는다 (다른 기기에서 이미 더 뒤까지 본 경우).
+     * 한 문장: 그 이벤트들 중 내 카메라 것만 골라 최대 수신 시각 → 읽음 지점 이동. 내 것이 하나도 없으면 max 가 NULL 이라
+     * 갱신되는 행이 없다(→ false). greatest 는 NULL 을 무시하므로 처음(null)에도 그대로 동작하고, 더 옛 이벤트로 호출해도
+     * 지점이 뒤로 가지 않는다 (다른 기기에서 이미 더 뒤까지 본 경우). 두 기기가 동시에 보내면 users 행 잠금으로 차례가
+     * 정해지고, 뒤에 오는 쪽은 앞쪽이 커밋한 값과 다시 greatest 를 하므로 큰 쪽이 남는다.
+     * 빈 컬렉션이면 조회 없이 false ("in ()" 는 SQL 오류).
      */
     @Override
-    public boolean markSeen(long ownerId, String lastEventId) {
+    public boolean markSeen(long ownerId, Collection<String> eventIds) {
+        if (eventIds.isEmpty()) {
+            return false;
+        }
         return jdbc.sql("""
-                        update users set feed_seen_at = greatest(users.feed_seen_at, e.received_at)
-                        from events e
+                        update users set feed_seen_at = greatest(users.feed_seen_at, s.latest)
+                        from (select max(e.received_at) as latest from events e
+                              where e.event_id in (:ids)
+                                and e.camera_id in (select camera_id from cameras where owner_id = :owner)) s
                         where users.id = :owner
-                          and e.event_id = :eventId
-                          and e.camera_id in (select camera_id from cameras where owner_id = :owner)
+                          and s.latest is not null
                         """)
                 .param("owner", ownerId)
-                .param("eventId", lastEventId)
+                .param("ids", eventIds)
                 .update() == 1;
     }
 

@@ -7,6 +7,8 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -196,20 +198,42 @@ public class JdbcProfileStore implements ProfileStore {
                 .list();
     }
 
+    /**
+     * 한 문장으로 전부 푼다 (후보마다 조회하는 N+1 회피). (camera_id, ref, as_of) 묶음은 VALUES 목록으로 넘긴다 —
+     * Object[] 원소의 컬렉션은 Spring 이 "(?, ?, ?), (?, ?, ?)" 로 펼친다. 규칙은 {@link LocalIdResolution} (피드와 공통):
+     * 기준 시각 = 후보의 감지 시각, 대상 = 사람(후보는 사람 Re-ID 에서만 생긴다). 결과에 행 번호(i)를 실어 입력 순서로
+     * 되짚는다 — VALUES 의 시각을 다시 읽어 키를 만들면 정밀도·시간대 표현 차이로 어긋날 수 있다.
+     */
     @Override
-    public Map<String, String> namesOf(long ownerId, Collection<String> profileIds) {
-        Map<String, String> names = new HashMap<>();
-        if (profileIds.isEmpty()) {
-            return names;
+    public Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs) {
+        Map<SuggestionRef, SuggestionTarget> targets = new HashMap<>();
+        if (refs.isEmpty()) {
+            return targets;
         }
-        jdbc.sql("select profile_id, name from profiles where profile_id in (:ids) and not deleted and camera_id in "
-                        + OWNED_CAMERAS)
-                .param("ids", profileIds)
+        List<SuggestionRef> distinct = refs.stream().distinct().toList();
+        List<Object[]> keys = new ArrayList<>(distinct.size());
+        for (int i = 0; i < distinct.size(); i++) {
+            SuggestionRef r = distinct.get(i);
+            keys.add(new Object[] {i, r.cameraId(), r.id(), OffsetDateTime.ofInstant(r.asOf(), ZoneOffset.UTC)});
+        }
+        jdbc.sql("""
+                        select k.i, who.profile_id, who.name, who.direct
+                        from (values :keys) as k(i, camera_id, ref, as_of)
+                        %s
+                        where k.camera_id in %s
+                          and who.profile_id is not null
+                        """.formatted(
+                                LocalIdResolution.join("who", "k.camera_id", "k.ref",
+                                        String.valueOf(LocalIdResolution.PERSON_CLASS_ID),
+                                        "cast(k.as_of as timestamptz)"),
+                                OWNED_CAMERAS))
+                .param("keys", keys)
                 .param("owner", ownerId)
                 .query(rs -> {
-                    names.put(rs.getString("profile_id"), rs.getString("name"));
+                    targets.put(distinct.get(rs.getInt("i")), new SuggestionTarget(
+                            rs.getString("profile_id"), rs.getString("name"), rs.getBoolean("direct")));
                 });
-        return names;
+        return targets;
     }
 
     // ------------------------------------------------------------------ 매핑

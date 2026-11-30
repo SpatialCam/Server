@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -25,6 +27,8 @@ import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
 import com.spatialcam.edge.event.v1.EventDTO;
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.FallData;
+import com.spatialcam.edge.event.v1.Rect;
+import com.spatialcam.edge.event.v1.SceneObject;
 import com.spatialcam.server.TestcontainersConfiguration;
 
 import io.grpc.ManagedChannel;
@@ -128,6 +132,103 @@ class EdgeEventGrpcServiceTests {
                 .param(id).query(Boolean.class).single()).isTrue();
     }
 
+    // ---------------------------------------------------------------- 2-2. 장면의 대상 (V9 event_participants)
+
+    @Test
+    void subjectAndCompanionsAreStoredInEdgeOrder() {
+        String id = uniqueId();
+        EventDTO withScene = fallEvent(id).toBuilder()
+                .setClassId(0).setProfileId("unknown-3")
+                .setBox(Rect.newBuilder().setX(10).setY(20).setWidth(30).setHeight(40))
+                .addPresent(SceneObject.newBuilder().setTrackId(11).setClassId(0).setProfileId("p-mom")
+                        .setProfileKnown(true).setBox(Rect.newBuilder().setX(1).setY(2).setWidth(3).setHeight(4)))
+                .addPresent(SceneObject.newBuilder().setTrackId(12).setClassId(16))   // 개: box·profile 없음
+                .build();
+
+        assertThat(send(withScene).getAccepted()).isTrue();
+
+        List<Map<String, Object>> rows = participants(id);
+        assertThat(rows).hasSize(3);
+        assertThat(rows.get(0)).containsEntry("ordinal", 0).containsEntry("role", "SUBJECT")
+                .containsEntry("camera_id", "cam-test").containsEntry("track_id", 7).containsEntry("class_id", 0)
+                .containsEntry("box_x", 10).containsEntry("box_h", 40)
+                .containsEntry("profile_id", "unknown-3").containsEntry("profile_known", false);
+        assertThat(rows.get(1)).containsEntry("ordinal", 1).containsEntry("role", "COMPANION")
+                .containsEntry("track_id", 11).containsEntry("class_id", 0).containsEntry("box_x", 1)
+                .containsEntry("box_h", 4).containsEntry("profile_id", "p-mom").containsEntry("profile_known", true);
+        assertThat(rows.get(2)).containsEntry("ordinal", 2).containsEntry("role", "COMPANION")
+                .containsEntry("track_id", 12).containsEntry("class_id", 16).containsEntry("box_x", null)
+                .containsEntry("profile_id", null).containsEntry("profile_known", false);
+        // camera·시각은 events 와 같은 값 (복사)
+        assertThat(jdbc.sql("""
+                        select count(*) from event_participants p join events e using (event_id)
+                        where p.event_id = ? and p.camera_id = e.camera_id and p.wall_time = e.wall_time
+                        """).param(id).query(Integer.class).single()).isEqualTo(3);
+    }
+
+    @Test
+    void resentEventKeepsItsParticipantsOnce() {
+        String id = uniqueId();
+        EventDTO withScene = fallEvent(id).toBuilder()
+                .addPresent(SceneObject.newBuilder().setTrackId(11).setClassId(0)).build();
+
+        assertThat(send(withScene).getAccepted()).isTrue();
+        assertThat(send(withScene).getAccepted()).isTrue();   // ack 유실 후 재전송
+
+        assertThat(participants(id)).hasSize(2);
+    }
+
+    @Test
+    void oldEdgeWithoutPresentStoresOnlyTheSubject() {
+        String id = uniqueId();
+
+        assertThat(send(fallEvent(id)).getAccepted()).isTrue();
+
+        assertThat(participants(id)).singleElement()
+                .satisfies(r -> assertThat(r).containsEntry("role", "SUBJECT").containsEntry("box_x", null)
+                        .containsEntry("profile_id", null));
+    }
+
+    @Test
+    void companionsBeyondTheLimitAreDroppedButTheEventIsAccepted() {
+        String id = uniqueId();
+        EventDTO.Builder crowded = fallEvent(id).toBuilder();
+        for (int i = 0; i < EventMapper.MAX_PRESENT + 1; i++) {
+            crowded.addPresent(SceneObject.newBuilder().setTrackId(100 + i).setClassId(0));
+        }
+
+        assertThat(send(crowded.build()).getAccepted()).isTrue();
+
+        List<Map<String, Object>> rows = participants(id);
+        assertThat(rows).hasSize(1 + EventMapper.MAX_PRESENT);
+        assertThat(rows.get(rows.size() - 1)).containsEntry("track_id", 100 + EventMapper.MAX_PRESENT - 1);
+    }
+
+    @Test
+    void participantsFailureRollsBackTheEvent() {
+        // 대상 저장이 실패하면 이벤트도 남지 않는다 (반쪽 저장 없음). 실패 재현: Postgres text 에 못 들어가는 NUL 문자.
+        String id = uniqueId();
+        EventDTO broken = fallEvent(id).toBuilder()
+                .addPresent(SceneObject.newBuilder().setTrackId(11).setClassId(0).setProfileId("bad\u0000id"))
+                .build();
+
+        assertThatThrownBy(() -> send(broken)).isInstanceOf(StatusRuntimeException.class);
+
+        assertThat(rowCount(id)).isZero();
+        assertThat(participants(id)).isEmpty();
+    }
+
+    @Test
+    void deletingAnEventDeletesItsParticipants() {
+        String id = uniqueId();
+        assertThat(send(fallEvent(id).toBuilder()
+                .addPresent(SceneObject.newBuilder().setTrackId(11).setClassId(0)).build()).getAccepted()).isTrue();
+
+        jdbc.sql("delete from events where event_id = ?").param(id).update();
+
+        assertThat(participants(id)).isEmpty();
+    }
+
     // ---------------------------------------------------------------- 3. 영구 결함 → INVALID_ARGUMENT
 
     @Test
@@ -193,6 +294,14 @@ class EdgeEventGrpcServiceTests {
         assertThatThrownBy(call::run)
                 .isInstanceOfSatisfying(StatusRuntimeException.class,
                         e -> assertThat(e.getStatus().getCode()).isEqualTo(expected));
+    }
+
+    private List<Map<String, Object>> participants(String eventId) {
+        return jdbc.sql("""
+                        select ordinal, role, camera_id, track_id, class_id, box_x, box_y, box_w, box_h,
+                               profile_id, profile_known
+                        from event_participants where event_id = ? order by ordinal
+                        """).param(eventId).query().listOfRows();
     }
 
     private int rowCount(String eventId) {

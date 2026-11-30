@@ -17,10 +17,13 @@ public record CandidateResult(
         Suggestion suggestion) {
 
     /**
-     * 엣지가 "가장 비슷했지만 임계 미달" 이라고 보낸 후보.
+     * 엣지가 "가장 비슷했지만 임계 미달" 이라고 보낸 후보. 엣지가 로컬 id(unknown-N)로 보냈어도 그 로컬 id 가 이미 등록된
+     * 사람에 묶여 있으면 서버가 그 사람으로 풀어서 준다 (피드의 사람 이름과 같은 규칙).
      *
-     * @param name 서버에 등록된 프로필이면 이름. 엣지 로컬 id(다른 unknown-N)거나 삭제된 프로필이면 null
+     * @param profileId 풀렸으면 서버 프로필 id. 못 풀었으면 엣지가 보낸 id 그대로(= localId)
+     * @param name      등록된 사람 이름. 아직 이름 없는 로컬 id 이거나 삭제된 프로필이면 null
+     * @param localId   엣지가 로컬 id 로 보냈으면 그 id(풀렸든 아니든). 서버 프로필 id 로 직접 보냈으면 null
      */
-    public record Suggestion(String profileId, String name, float score) {
+    public record Suggestion(String profileId, String name, String localId, float score) {
     }
 }

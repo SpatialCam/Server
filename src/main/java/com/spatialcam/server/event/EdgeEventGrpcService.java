@@ -56,6 +56,11 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
             return;
         }
 
+        if (request.getPresentCount() > EventMapper.MAX_PRESENT) {
+            log.warn("event id={} has {} scene companions; storing the first {}",
+                    request.getEventId(), request.getPresentCount(), EventMapper.MAX_PRESENT);
+        }
+
         if (request.getType() == EventType.UNRECOGNIZED) {
             log.info("event id={} has type={} unknown to this server; storing as-is",
                     request.getEventId(), request.getTypeValue());

@@ -61,8 +61,13 @@ class EventFeedTests {
     UnknownStore unknowns;
 
     private RestClient http;
+    @Autowired
+    EventFeedStore feedStore;
+
     private String alice;
     private String bob;
+    private String aliceName;
+    private String bobName;
     private String cameraA;
     private String cameraB;
     /** 이벤트 시각의 기준 (밀리초로 자름 — 응답의 ISO 시각과 정확히 비교하려고). 카메라가 테스트마다 새것이라 섞이지 않는다. */
@@ -72,8 +77,8 @@ class EventFeedTests {
     void setUp() {
         http = RestClient.builder().baseUrl("http://localhost:" + port)
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
-        String aliceName = newUser();
-        String bobName = newUser();
+        aliceName = newUser();
+        bobName = newUser();
         alice = login(aliceName, PASSWORD);
         bob = login(bobName, PASSWORD);
         cameraA = "cam-a-" + UUID.randomUUID();
@@ -131,6 +136,167 @@ class EventFeedTests {
         http.delete().uri("/api/profiles/" + registered.getBody().get("profileId"))
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
         assertThat(feed(alice, "").get(0)).containsEntry("personName", null);
+    }
+
+    @Test
+    void reusedLocalIdFollowsItsLatestDetectionEvenWhenUnassigned() {
+        // 엣지가 재시작해 unknown-30 번호를 새 사람에게 다시 쓴 경우: 최신 감지 행이 지금 그 번호의 사람이다
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-30");
+        register(alice, "엄마", detection(cameraA, "unknown-30", base.minusSeconds(100)));
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", "엄마");
+
+        detection(cameraA, "unknown-30", base.minusSeconds(10));   // 새 사람 X — 아직 이름 없음
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", null);
+    }
+
+    @Test
+    void latestLinkToADeletedPersonDoesNotFallBackToAnOlderOne() {
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-31");
+        register(alice, "민수", detection(cameraA, "unknown-31", base.minusSeconds(100)));
+        String jisu = register(alice, "지수", detection(cameraA, "unknown-31", base.minusSeconds(10)));
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", "지수");
+
+        http.delete().uri("/api/profiles/" + jisu)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        assertThat(feed(alice, "").get(0)).containsEntry("eventId", fall).containsEntry("personName", null);
+    }
+
+    @Test
+    void eventsBeforeANumberIsReusedKeepTheEarlierPerson() {
+        // as-of: 이벤트는 자기 발생 시각 이전의 최신 감지로 푼다 — 크래시 전 엄마의 이벤트는 재사용 뒤에도 엄마
+        register(alice, "엄마", detection(cameraA, "unknown-32", base.minusSeconds(100)));
+        String before = event(cameraA, FALL, base.minusSeconds(50), "엄마가 넘어짐", "unknown-32");
+        detection(cameraA, "unknown-32", base.minusSeconds(10));   // 재사용: 새 사람 X
+        String after = event(cameraA, FALL, base, "X 가 넘어짐", "unknown-32");
+
+        assertThat(itemOf(alice, before)).containsEntry("personName", "엄마").containsEntry("localId", "unknown-32");
+        assertThat(itemOf(alice, after)).containsEntry("personName", null).containsEntry("localId", "unknown-32");
+    }
+
+    @Test
+    void detectionInTheSameFrameAsTheEventResolves() {
+        // 엣지는 새 unknown-N 을 판정 프레임에서 만들고 UnknownDetected 를 먼저 보낸다 → 같은 시각이어도 풀려야 한다
+        register(alice, "엄마", detection(cameraA, "unknown-33", base));
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-33");
+
+        assertThat(itemOf(alice, fall)).containsEntry("personName", "엄마");
+    }
+
+    @Test
+    void nonPersonSubjectIsNeverNamed() {
+        // 구 엣지: 주체 클래스가 흔들려 개(16) 이벤트에 사람 id 가 실린 경우 — 저장은 그대로, 읽을 때 무시
+        register(alice, "엄마", detection(cameraA, "unknown-34", base.minusSeconds(100)));
+        String dog = eventOfClass(cameraA, 16, base, "unknown-34");
+
+        assertThat(itemOf(alice, dog)).containsEntry("personName", null).containsEntry("localId", null);
+        assertThat(jdbc.sql("select profile_id from events where event_id = ?").param(dog)
+                .query(String.class).single()).isEqualTo("unknown-34");
+    }
+
+    // ---------------------------------------------------------------- 함께 있던 대상 (V9 event_participants)
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void companionsAreListedInEdgeOrderWithTheSameNameRule() {
+        register(alice, "엄마", detection(cameraA, "unknown-40", base.minusSeconds(100)));
+        String fall = eventWithCompanions(cameraA, base, List.of(
+                new EventRecord.Participant(11, 0, null, "unknown-40", false),   // 등록된 엄마
+                new EventRecord.Participant(12, 16, null, "unknown-40", false),  // 개 — 사람 id 가 실려 와도 무시
+                new EventRecord.Participant(13, 0, null, "unknown-41", false),   // 아직 이름 없는 사람
+                new EventRecord.Participant(14, 0, null, null, false)));         // Re-ID 해석 전
+
+        List<Map<String, Object>> companions = (List<Map<String, Object>>) itemOf(alice, fall).get("companions");
+        assertThat(companions).hasSize(4);
+        assertThat(companions.get(0)).containsEntry("classId", 0).containsEntry("localId", "unknown-40")
+                .containsEntry("personName", "엄마").containsKey("profileId");
+        assertThat(companions.get(0).get("profileId")).asString().startsWith("p-");
+        assertThat(companions.get(1)).containsEntry("classId", 16).containsEntry("localId", null)
+                .containsEntry("profileId", null).containsEntry("personName", null);
+        assertThat(companions.get(2)).containsEntry("classId", 0).containsEntry("localId", "unknown-41")
+                .containsEntry("profileId", null).containsEntry("personName", null);
+        assertThat(companions.get(3)).containsEntry("classId", 0).containsEntry("localId", null)
+                .containsEntry("personName", null);
+    }
+
+    @Test
+    void asOfToleratesADetectionStampedJustAfterTheEvent() {
+        // 엣지는 이벤트마다 발생 시각을 따로 찍는다 — 같은 프레임의 감지가 1ms 늦게 찍혀도 풀려야 한다
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-50");
+        register(alice, "엄마", detection(cameraA, "unknown-50", base.plusMillis(1)));
+        // 여유(5초) 밖의 감지는 이 이벤트 이후의 사람이다
+        String other = event(cameraA, FALL, base.minusSeconds(30), "넘어짐", "unknown-51");
+        register(alice, "아빠", detection(cameraA, "unknown-51", base.minusSeconds(30).plusSeconds(6)));
+
+        assertThat(itemOf(alice, fall)).containsEntry("personName", "엄마");
+        assertThat(itemOf(alice, other)).containsEntry("personName", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void companionByServerIdResolvesAndHidesADeletedProfile() {
+        // 5단계 동기화 이후 엣지는 등록된 사람을 서버 프로필 id 로 보낸다 (direct)
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-53", base.minusSeconds(100)));
+        String fall = eventWithCompanions(cameraA, base, List.of(new EventRecord.Participant(11, 0, null, mom, true)));
+
+        assertThat(((List<Map<String, Object>>) itemOf(alice, fall).get("companions")).get(0))
+                .containsEntry("localId", mom).containsEntry("profileId", mom).containsEntry("personName", "엄마");
+
+        http.delete().uri("/api/profiles/" + mom)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        // 삭제된 프로필(tombstone) id 는 내보내지 않는다 — 없는 사람으로 가는 링크가 생기지 않게
+        assertThat(((List<Map<String, Object>>) itemOf(alice, fall).get("companions")).get(0))
+                .containsEntry("profileId", null).containsEntry("personName", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void companionNamesFollowTheAsOfRuleAcrossAReuse() {
+        register(alice, "엄마", detection(cameraA, "unknown-52", base.minusSeconds(100)));
+        String before = eventWithCompanions(cameraA, base.minusSeconds(50),
+                List.of(new EventRecord.Participant(11, 0, null, "unknown-52", false)));
+        detection(cameraA, "unknown-52", base.minusSeconds(10));   // 재사용: 새 사람 X
+        String after = eventWithCompanions(cameraA, base,
+                List.of(new EventRecord.Participant(11, 0, null, "unknown-52", false)));
+
+        assertThat(((List<Map<String, Object>>) itemOf(alice, before).get("companions")).get(0))
+                .containsEntry("personName", "엄마");
+        assertThat(((List<Map<String, Object>>) itemOf(alice, after).get("companions")).get(0))
+                .containsEntry("personName", null).containsEntry("profileId", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void eachItemOfEveryPageGetsItsOwnCompanions() {
+        String e1 = eventWithCompanions(cameraA, base.minusSeconds(3), List.of(new EventRecord.Participant(31, 0, null, null, false)));
+        String e2 = eventWithCompanions(cameraA, base.minusSeconds(2), List.of(new EventRecord.Participant(32, 0, null, null, false),
+                new EventRecord.Participant(42, 15, null, null, false)));
+        String e3 = eventWithCompanions(cameraA, base.minusSeconds(1), List.of(new EventRecord.Participant(33, 16, null, null, false)));
+
+        List<Map<String, Object>> first = feed(alice, "?limit=2");
+        assertThat(ids(first)).containsExactly(e3, e2);
+        assertThat((List<Map<String, Object>>) first.get(0).get("companions")).extracting(c -> c.get("classId"))
+                .containsExactly(16);
+        assertThat((List<Map<String, Object>>) first.get(1).get("companions")).extracting(c -> c.get("classId"))
+                .containsExactly(0, 15);
+
+        List<Map<String, Object>> next = feed(alice, "?limit=2&before=" + first.get(1).get("occurredAt"));
+        assertThat(ids(next)).containsExactly(e1);
+        assertThat((List<Map<String, Object>>) next.get(0).get("companions")).hasSize(1);
+    }
+
+    @Test
+    void eventWithoutCompanionsHasAnEmptyList() {
+        String fall = event(cameraA, FALL, base, null, "unknown-1");   // 구 엣지 또는 혼자 있던 장면
+
+        assertThat(itemOf(alice, fall).get("companions")).isEqualTo(List.of());
+    }
+
+    @Test
+    void companionsOfSomeoneElsesEventAreNeverReturned() {
+        String bobsFall = eventWithCompanions(cameraB, base, List.of(new EventRecord.Participant(11, 0, null, "unknown-1", false)));
+
+        assertThat(feedStore.companions(userId(aliceName), List.of(bobsFall))).isEmpty();
+        assertThat(feedStore.companions(userId(bobName), List.of(bobsFall))).containsKey(bobsFall);
     }
 
     @Test
@@ -232,7 +398,129 @@ class EventFeedTests {
         assertThat(unreadCount(alice)).isEqualTo(1);           // bob 이 본 것은 alice 와 무관
     }
 
+    // ---------------------------------------------------------------- 읽음: 보여 준 항목 목록 (backlog 버그)
+
+    @Test
+    void lateArrivalBelowTheTopIsClearedOnceShown() {
+        // 맨 위 항목(지금)을 받은 뒤에, 엣지 재연결로 어제 일이 도착한다 → 피드에서는 아래쪽이지만 수신은 더 늦다
+        String top = event(cameraA, FALL, base, null, null);
+        String backlog = event(cameraA, FALL, base.minus(1, ChronoUnit.DAYS), "어제 넘어짐", null);
+
+        // 이전 방식(맨 위 1개)으로는 지점이 backlog 를 못 넘는다 — 화면에서 봐도 계속 안 읽음 (버그의 원인)
+        assertThat(seenIds(alice, List.of(top))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+        assertThat(unreadOf(alice, backlog)).isTrue();
+
+        // 보여 준 항목들을 보내면 그중 가장 늦게 받은 것까지 간다
+        assertThat(seenIds(alice, List.of(top, backlog))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isZero();
+        assertThat(feed(alice, "")).allSatisfy(e -> assertThat(e).containsEntry("unread", false));
+    }
+
+    @Test
+    void seenIdsNeverMoveTheMarkerBackwards() {
+        String older = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String newer = event(cameraA, FALL, base, null, null);
+        seenIds(alice, List.of(older, newer));                     // 노트북에서 끝까지 봄
+
+        assertThat(seenIds(alice, List.of(older))).isEqualTo(204);  // 폰이 옛 화면 기준으로 늦게 보고
+        assertThat(unreadCount(alice)).isZero();
+    }
+
+    @Test
+    void foreignAndUnknownIdsAreIgnoredButNotAlone() {
+        String bobs = event(cameraB, FALL, base, null, null);
+        String mine1 = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String mine2 = event(cameraA, FALL, base, null, null);
+
+        // 내 것이 하나도 없으면 404 — lastEventId 와 같은 규칙, 지점은 그대로
+        assertThat(seenIds(alice, List.of(bobs, "no-such-event"))).isEqualTo(404);
+        assertThat(unreadCount(alice)).isEqualTo(2);
+
+        // 섞여 있으면 내 것만 반영 (남의 이벤트 수신 시각이 내 지점을 밀지 않는다)
+        assertThat(seenIds(alice, List.of(bobs, "no-such-event", mine1))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+        assertThat(unreadOf(alice, mine2)).isTrue();
+        assertThat(unreadCount(bob)).isEqualTo(1);                  // bob 의 읽음과 무관
+
+        // 이전 필드와 함께 오면 합친다
+        assertThat(postSeen(alice, Map.of("lastEventId", mine2, "eventIds", List.of(mine1)))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isZero();
+    }
+
+    @Test
+    void invalidSeenRequestsAreRejected() {
+        event(cameraA, FALL, base, null, null);
+        List<String> tooMany = java.util.stream.IntStream.range(0, 201).mapToObj(i -> "id-" + i).toList();
+        java.util.ArrayList<String> withNull = new java.util.ArrayList<>();
+        withNull.add(null);
+
+        assertThat(postSeen(alice, Map.of())).isEqualTo(400);                          // 둘 다 없음
+        assertThat(postSeen(alice, Map.of("eventIds", List.of()))).isEqualTo(400);     // 빈 목록
+        assertThat(postSeen(alice, Map.of("eventIds", List.of(" ")))).isEqualTo(400);  // 빈 id
+        assertThat(postSeen(alice, Map.of("eventIds", withNull))).isEqualTo(400);      // null id
+        assertThat(postSeen(alice, Map.of("eventIds", tooMany))).isEqualTo(400);       // 200개 초과
+        assertThat(unreadCount(alice)).isEqualTo(1);                                    // 아무것도 안 바뀜
+    }
+
+    @Test
+    void seenLimitsAreInclusiveAndDuplicatesCountOnce() {
+        String older = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String newer = event(cameraA, FALL, base, null, null);
+        String id128 = "x".repeat(128);
+        String id129 = "x".repeat(129);
+
+        // id 길이: 128자는 통과(없는 id 라 404), 129자는 400 — eventIds·lastEventId 둘 다
+        assertThat(seenIds(alice, List.of(id128))).isEqualTo(404);
+        assertThat(seenIds(alice, List.of(older, id129))).isEqualTo(400);
+        assertThat(postSeen(alice, Map.of("lastEventId", id129))).isEqualTo(400);
+        assertThat(unreadCount(alice)).isEqualTo(2);
+
+        // 중복 id 는 한 번으로 친다
+        assertThat(seenIds(alice, List.of(older, older))).isEqualTo(204);
+        assertThat(unreadCount(alice)).isEqualTo(1);
+
+        // 정확히 200개는 받는다
+        List<String> exactly200 = new java.util.ArrayList<>(
+                java.util.stream.IntStream.range(0, 199).mapToObj(i -> "id-" + i).toList());
+        exactly200.add(newer);
+        assertThat(seenIds(alice, exactly200)).isEqualTo(204);
+        assertThat(unreadCount(alice)).isZero();
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /** 수신 경로가 남기는 후보 감지 행 (unknowns). */
+    private String detection(String cameraId, String localId, Instant at) {
+        String id = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknowns.insertIfAbsent(new UnknownDetection(id, cameraId, localId, at, embedding, -1f, null));
+        return id;
+    }
+
+    private String register(String token, String name, String unknownEventId) {
+        ResponseEntity<Map> res = http.post().uri("/api/profiles")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", name, "unknownEventIds", List.of(unknownEventId))).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).as("register %s", res.getBody()).isEqualTo(201);
+        return (String) res.getBody().get("profileId");
+    }
+
+    private int seenIds(String token, List<String> eventIds) {
+        return postSeen(token, Map.of("eventIds", eventIds));
+    }
+
+    private int postSeen(String token, Map<String, Object> body) {
+        return http.post().uri("/api/events/seen").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(body)
+                .retrieve().toBodilessEntity().getStatusCode().value();
+    }
+
+    private boolean unreadOf(String token, String eventId) {
+        return (Boolean) feed(token, "").stream().filter(e -> eventId.equals(e.get("eventId")))
+                .findFirst().orElseThrow().get("unread");
+    }
 
     private int seen(String token, String lastEventId) {
         return http.post().uri("/api/events/seen").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
@@ -248,10 +536,33 @@ class EventFeedTests {
     }
 
     private String event(String cameraId, int type, Instant at, String description, String localId) {
+        return save(cameraId, type, 0, at, description, localId);
+    }
+
+    private String eventOfClass(String cameraId, int classId, Instant at, String localId) {
+        return save(cameraId, FALL, classId, at, null, localId);
+    }
+
+    private String save(String cameraId, int type, int classId, Instant at, String description, String localId) {
         String id = "test-" + UUID.randomUUID();
-        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, 0, null, null, null, description, localId,
-                false, null, at, new byte[] {1}))).isTrue();
+        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, classId, null, null, null, description,
+                localId, false, null, at, new byte[] {1}, List.of()))).isTrue();
         return id;
+    }
+
+    private String eventWithCompanions(String cameraId, Instant at, List<EventRecord.Participant> companions) {
+        String id = "test-" + UUID.randomUUID();
+        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, FALL, 1, 0, null, null, null, null, null, false,
+                null, at, new byte[] {1}, companions))).isTrue();
+        return id;
+    }
+
+    private long userId(String username) {
+        return jdbc.sql("select id from users where username = ?").param(username).query(Long.class).single();
+    }
+
+    private Map<String, Object> itemOf(String token, String eventId) {
+        return feed(token, "").stream().filter(e -> eventId.equals(e.get("eventId"))).findFirst().orElseThrow();
     }
 
     @SuppressWarnings("unchecked")
