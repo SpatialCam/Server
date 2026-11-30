@@ -1,15 +1,25 @@
 # 개발 전용 덧씌우기 — docker compose 가 compose.yaml 다음에 자동으로 읽는다.
-# 서버를 호스트에서 실행하는 개발 환경에서만 임베딩 서비스를 루프백(127.0.0.1)에 연다.
-# = application.properties spatialcam.embedding.url 기본값 (http://127.0.0.1:8000)
+# 서버를 호스트에서 실행하는 개발 환경에서만 RAG 서비스를 루프백(127.0.0.1)에 연다.
+#   embedding = application.properties spatialcam.rag.embedding.url 기본값 (http://127.0.0.1:8000)
+#   qdrant    = spatialcam.rag.qdrant.url 기본값 (http://127.0.0.1:6333, REST 만 — gRPC 6334 는 열지 않는다)
 #
-# 운영 배포는 이 파일을 쓰지 않는다: 서버도 compose 내부망(embedding-net)에 붙고 호스트 포트는 없다.
+# 운영 배포는 이 파일을 쓰지 않는다: 서버도 compose 내부망(rag-net)에 붙고 호스트 포트는 없다.
 # 이 파일 없이 기본 구성만 보려면: docker compose -f compose.yaml --profile rag up -d
+#
+# internal 네트워크에만 붙은 컨테이너는 Docker 가 포트를 publish 하지 않는다 → 개발에서만 일반 네트워크(default)를 같이 붙인다.
+# 이 때문에 개발 중에는 컨테이너 밖으로 나가는 길이 생긴다: embedding 은 HF_HUB_OFFLINE=1 이라 가중치를 받으러 나가지 않고,
+# qdrant 는 텔레메트리를 꺼 두었다(compose.yaml).
 services:
   embedding:
     ports:
       - "127.0.0.1:8000:8000"
-    # internal 네트워크에만 붙은 컨테이너는 Docker 가 포트를 publish 하지 않는다 → 개발에서만 일반 네트워크를 같이 붙인다.
-    # 이 때문에 개발 중에는 컨테이너 밖으로 나가는 길이 생기지만, 이미지는 HF_HUB_OFFLINE=1 이라 가중치를 받으러 나가지 않는다.
     networks:
-      - embedding-net
+      - rag-net
+      - default
+
+  qdrant:
+    ports:
+      - "127.0.0.1:6333:6333"
+    networks:
+      - rag-net
       - default

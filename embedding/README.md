@@ -63,8 +63,8 @@ docker compose --profile rag up -d embedding
 curl http://127.0.0.1:8000/health                                             # 개발 override 가 연 루프백 주소
 ```
 
-- `compose.yaml` 은 `ports` 없이 `internal: true` 네트워크(`embedding-net`)에만 붙인다 → 호스트에서도, 컨테이너 안에서 밖으로도 접근 불가.
-  운영에서 호출하는 쪽(서버 컨테이너)은 `embedding-net` 에 붙어 `http://embedding:8000` 을 쓴다.
+- `compose.yaml` 은 `ports` 없이 `internal: true` 네트워크(`rag-net`, Qdrant 와 공유)에만 붙인다 → 호스트에서도, 컨테이너 안에서 밖으로도 접근 불가.
+  운영에서 호출하는 쪽(서버 컨테이너)은 `rag-net` 에 붙어 `http://embedding:8000` 을 쓴다.
 - 개발: `compose.override.yaml`(자동 로드)이 `127.0.0.1:8000` 에만 publish 한다(서버 `EMBEDDING_URL` 기본값). internal 네트워크만으로는
   publish 가 안 돼서 개발에서는 일반 네트워크도 붙는다. override 없이 보려면 `docker compose -f compose.yaml --profile rag up -d`.
 - 이미지에는 `HF_HUB_OFFLINE=1` — 구운 모델과 다른 `EMBED_*_MODEL` 을 런타임에 주면 내려받지 않고 `/health` 503 으로 실패한다.

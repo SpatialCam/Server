@@ -31,16 +31,20 @@ docker compose up -d     # Postgres :5432 + MinIO(S3) :9000 (객체 브라우저
 ./gradlew test           # Testcontainers 가 Postgres/MinIO 를 따로 띄움 (Docker 필요)
 ```
 
-### RAG 임베딩 서비스 (profile `rag`)
+### RAG 임베딩 서비스·Qdrant (profile `rag`)
 
 ```bash
-docker compose --profile rag up -d     # + embedding (첫 실행 시 이미지 빌드: 가중치 포함, 수 분 · 약 4 GB)
-docker compose --profile rag down      # embedding 까지 정지
+docker compose --profile rag up -d     # + embedding + qdrant (embedding 첫 실행 시 이미지 빌드: 가중치 포함, 수 분 · 약 3.9 GB)
+docker compose --profile rag down      # rag 서비스까지 정지
+RAG_ENABLED=true ./gradlew bootRun     # 서버 쪽 RAG 는 기본 꺼짐(spatialcam.rag.enabled=false)
 ```
 
-- 기본 `compose.yaml` 은 임베딩 서비스를 **내부망(`embedding-net`, internal)에만** 둔다 — 호스트 포트 없음.
-- 개발용 `compose.override.yaml`(자동 로드)이 `127.0.0.1:8000` 에만 publish 한다 → 호스트에서 실행한 서버가 `EMBEDDING_URL` 기본값으로 호출.
-- 운영은 서버도 compose 내부망에 붙여 `EMBEDDING_URL=http://embedding:8000` 으로 부르고 override 는 쓰지 않는다.
+- 기본 `compose.yaml` 은 embedding·qdrant 를 **내부망(`rag-net`, internal)에만** 둔다 — 호스트 포트 없음.
+- 개발용 `compose.override.yaml`(자동 로드)이 `127.0.0.1:8000`(embedding)·`127.0.0.1:6333`(Qdrant REST)에만 publish 한다
+  → 호스트에서 실행한 서버가 `EMBEDDING_URL` / `QDRANT_URL` 기본값으로 호출. Qdrant gRPC(6334)는 쓰지 않아 열지 않는다.
+- 운영은 서버도 compose 내부망에 붙여 `EMBEDDING_URL=http://embedding:8000`, `QDRANT_URL=http://qdrant:6333` 으로 부르고
+  override 는 쓰지 않는다. `QDRANT_API_KEY` 는 compose(Qdrant)와 서버가 같은 값을 읽는다 — 운영은 반드시 환경변수로 덮는다.
+- RAG 가 꺼져 있거나 의존 서비스가 없어도 서버는 기동하고 이벤트 수신은 정상이다(Qdrant 는 파생 인덱스).
 - 모델·API·테스트: [`embedding/README.md`](embedding/README.md). 평가 세트: [`eval/rag/README.md`](eval/rag/README.md).
 
 환경변수 (기본값은 `application.properties`):
@@ -50,7 +54,10 @@ docker compose --profile rag down      # embedding 까지 정지
 | `DB_URL` / `DB_USER` / `DB_PASSWORD` | `jdbc:postgresql://localhost:5432/spatialcam` / `spatialcam` / `spatialcam` |
 | `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` | `http://localhost:9000` / `spatialcam` / `spatialcam-secret` / `spatialcam` |
 | `GRPC_PORT` | `50051` |
+| `RAG_ENABLED` | `false` (자연어 검색·인덱싱. 꺼져 있으면 `/api/search` = 503) |
 | `EMBEDDING_URL` | `http://127.0.0.1:8000` (개발 override 주소. 운영은 `http://embedding:8000`) |
+| `QDRANT_URL` / `QDRANT_API_KEY` | `http://127.0.0.1:6333` / 개발 기본값 (운영은 `http://qdrant:6333` + 환경변수 key) |
+| `RAG_EVAL_MODE` | `false` (평가 서버에서만 `true` — `/api/search` 의 `referenceTime` 허용) |
 
 ### S3 이미지 고정
 

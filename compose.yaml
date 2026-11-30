@@ -1,12 +1,12 @@
-# 로컬 개발용 의존 서비스: Postgres + S3 호환 오브젝트 스토리지(MinIO) [+ RAG 임베딩 서비스, profile "rag"].
+# 로컬 개발용 의존 서비스: Postgres + S3 호환 오브젝트 스토리지(MinIO) [+ RAG 임베딩 서비스·Qdrant, profile "rag"].
 # 서버는 호스트에서 실행 (./gradlew bootRun 또는 IntelliJ) — 코드 수정 후 재시작이 이미지 빌드보다 빠르다.
 #
 #   docker compose up -d                  # postgres + s3 만
-#   docker compose --profile rag up -d    # + embedding (첫 실행 시 이미지 빌드 — 가중치 포함이라 수 분)
-#   docker compose down                   # 정지 (데이터 유지) — embedding 까지 내리려면 --profile rag
+#   docker compose --profile rag up -d    # + embedding + qdrant (embedding 첫 실행 시 이미지 빌드 — 가중치 포함이라 수 분)
+#   docker compose down                   # 정지 (데이터 유지) — rag 서비스까지 내리려면 --profile rag
 #   docker compose down -v                # 정지 + 데이터 초기화
 #
-# compose.override.yaml(개발 전용, 자동 로드)이 embedding 을 127.0.0.1 에만 publish 한다. 이 파일 자체는 포트를 열지 않는다.
+# compose.override.yaml(개발 전용, 자동 로드)이 embedding·qdrant 를 127.0.0.1 에만 publish 한다. 이 파일 자체는 포트를 열지 않는다.
 name: spatialcam
 
 services:
@@ -46,7 +46,7 @@ services:
   embedding:
     # RAG 임베딩 서비스(Python, embedding/). 내부망 전용 — ports 없음.
     # internal 네트워크라 컨테이너에서 밖으로도 못 나간다(가중치는 이미지에 포함, 집 안 장면이 외부로 안 나감).
-    # 운영: 서버도 컨테이너로 embedding-net 에 붙어 EMBEDDING_URL=http://embedding:8000 으로 호출한다(호스트 포트 없음).
+    # 운영: 서버도 컨테이너로 rag-net 에 붙어 EMBEDDING_URL=http://embedding:8000 으로 호출한다(호스트 포트 없음).
     # 개발: 호스트의 서버가 부를 수 있게 compose.override.yaml 이 127.0.0.1:8000 으로만 연다.
     # 모델 교체: EMBED_TEXT_MODEL=BAAI/bge-m3 docker compose --profile rag build embedding  (후보는 embedding/app/models.py)
     profiles: ["rag"]
@@ -59,12 +59,32 @@ services:
     expose:
       - "8000"
     networks:
-      - embedding-net
+      - rag-net
+
+  qdrant:
+    # RAG 검색 인덱스(벡터 DB, rag_design 7절). 파생 데이터 — 원본은 Postgres + S3 라 볼륨을 지워도 재인덱싱으로 복구된다.
+    # 임베딩 서비스 없이는 인덱싱이 안 되므로 같은 "rag" profile 로 같이 켜고 끈다(2절 19번). 서버는 REST(6333)만 쓴다 —
+    # gRPC(6334)는 열지 않는다. 내부망 전용 + API key(QDRANT_API_KEY) — 운영은 환경변수로 개발 기본값을 덮는다.
+    # 개발 기본값 = application.properties spatialcam.rag.qdrant.api-key 기본값.
+    # 텔레메트리 끔: 내부망이라 어차피 못 나가지만, 개발 override 에서 default 네트워크가 붙을 때도 밖으로 보내지 않게.
+    profiles: ["rag"]
+    image: qdrant/qdrant:v1.20.2
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-spatialcam-dev-qdrant-key}
+      QDRANT__TELEMETRY_DISABLED: "true"
+    expose:
+      - "6333"
+    volumes:
+      - qdrantdata:/qdrant/storage
+    networks:
+      - rag-net
 
 networks:
-  embedding-net:
+  # RAG 내부망: embedding + qdrant (+ 운영에서는 서버 컨테이너). internal — 호스트 포트 publish 불가, 외부로도 못 나감.
+  rag-net:
     internal: true
 
 volumes:
   pgdata:
   s3data:
+  qdrantdata:
