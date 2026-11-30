@@ -57,6 +57,10 @@ class QdrantClientTests {
     void collectionAndAliasLifecycle() {
         assertThat(client.aliasTarget()).contains(collection);
         assertThat(client.collection(collection).orElseThrow().vectorSizes()).isEqualTo(DIMS);
+        assertThat(client.collection(collection).orElseThrow().payloadIndexes())
+                .containsExactlyInAnyOrder("camera_id", "wall_time_ms", "hour_kst", "type", "class_id");
+        client.ensurePayloadIndexes(collection);   // 멱등 — 이미 있는 인덱스를 다시 걸어도 성공
+        assertThat(client.collection(collection).orElseThrow().payloadIndexes()).hasSize(5);
         assertThat(client.collection("no_such_collection")).isEmpty();
 
         // 재구축: 새 컬렉션을 만들고 alias 를 옮긴다

@@ -137,8 +137,8 @@ public class QdrantClient {
     public record StoredPoint(Map<String, Object> payload, Map<String, float[]> vectors) {
     }
 
-    /** 컬렉션 설정: 이름 붙은 벡터 → 차원. */
-    public record CollectionInfo(String name, Map<String, Integer> vectorSizes) {
+    /** 컬렉션 설정: 이름 붙은 벡터 → 차원, payload 인덱스가 걸린 필드. */
+    public record CollectionInfo(String name, Map<String, Integer> vectorSizes, Set<String> payloadIndexes) {
     }
 
     private final RestClient http;
@@ -240,11 +240,16 @@ public class QdrantClient {
                 sizes.put(String.valueOf(k), n.intValue());
             }
         });
-        return Optional.of(new CollectionInfo(name, Map.copyOf(sizes)));
+        Set<String> indexed = new java.util.TreeSet<>();
+        if (path(result(body, "get-collection"), "payload_schema") instanceof Map<?, ?> schema) {
+            schema.keySet().forEach(k -> indexed.add(String.valueOf(k)));
+        }
+        return Optional.of(new CollectionInfo(name, Map.copyOf(sizes), Set.copyOf(indexed)));
     }
 
     /**
-     * 새 컬렉션: text / frame / person 이름 붙은 벡터(Cosine) + payload 인덱스. alias 는 옮기지 않는다({@link #pointAliasTo}).
+     * 새 컬렉션: text / frame / person 이름 붙은 벡터(Cosine) + payload 인덱스({@link #ensurePayloadIndexes}).
+     * alias 는 옮기지 않는다({@link #pointAliasTo}).
      *
      * @param vectorSizes 이름 → 차원 (임베딩 서비스 /health 에서 읽은 값)
      */
@@ -252,7 +257,15 @@ public class QdrantClient {
         Map<String, Object> vectors = new LinkedHashMap<>();
         vectorSizes.forEach((k, size) -> vectors.put(k, Map.of("size", size, "distance", "Cosine")));
         json("put", "create-collection", "/collections/" + name, Map.of("vectors", vectors));
-        // camera_id: 모든 질의에 걸리는 소유자 필터 — tenant 인덱스. wall_time_ms: 날짜 범위(range). hour_kst: 값 목록(match any).
+        ensurePayloadIndexes(name);
+    }
+
+    /**
+     * payload 인덱스를 (다시) 만든다 — 멱등(같은 스키마로 다시 PUT 해도 성공). 컬렉션 생성은 됐는데 인덱스 생성이 실패했거나
+     * 생성 요청이 timeout 이었는데 실제로는 만들어진 경우에도 다음 초기화가 인덱스를 채우도록, 워커는 매 초기화에서 부른다.
+     * camera_id: 모든 질의에 걸리는 소유자 필터 — tenant 인덱스. wall_time_ms: 날짜 범위(range). hour_kst·type·class_id: 값 목록.
+     */
+    public void ensurePayloadIndexes(String name) {
         index(name, "camera_id", Map.of("type", "keyword", "is_tenant", true));
         index(name, "wall_time_ms", Map.of("type", "integer", "lookup", false, "range", true));
         index(name, "hour_kst", Map.of("type", "integer", "lookup", true, "range", false));

@@ -40,7 +40,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                    (x.text_indexed_at is null) as needs_text,
                    (c.keyframe_key is not null and x.image_indexed_at is null) as needs_image,
                    (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
-                   x.text_hash, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,
+                   x.text_hash, x.text_model, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,
                    coalesce(x.attempts, 0) as attempts
             from events e
             left join event_index x on x.event_id = e.event_id
@@ -93,7 +93,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
             """;
 
     /** text·image 기록을 같이 비운다 — CHECK(인덱싱됨 ⇒ hash/version/model)를 지키도록 indexed_at 과 근거 컬럼을 함께. */
-    private static final String RESET_POINT = """
+    private static final String RESET = """
             update event_index set
                 text_hash            = null,
                 text_profile_version = null,
@@ -104,8 +104,9 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 attempts             = 0,
                 next_attempt_at      = null,
                 last_error           = null
-            where event_id = :eventId
             """;
+
+    private static final String RESET_POINT = RESET + " where event_id = :eventId";
 
     private final JdbcClient jdbc;
 
@@ -127,6 +128,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                         rs.getBoolean("needs_image"),
                         rs.getBoolean("point_exists"),
                         rs.getString("text_hash"),
+                        rs.getString("text_model"),
                         rs.getLong("text_generation"),
                         rs.getString("keyframe_key"),
                         rs.getInt("attempts")))
@@ -170,6 +172,11 @@ public class JdbcEventIndexStore implements EventIndexStore {
         return jdbc.sql(RESET_POINT)
                 .param("eventId", Objects.requireNonNull(eventId, "eventId"))
                 .update() == 1;
+    }
+
+    @Override
+    public int resetAll() {
+        return jdbc.sql(RESET).update();
     }
 
     /**

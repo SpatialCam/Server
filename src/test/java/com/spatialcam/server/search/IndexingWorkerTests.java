@@ -3,11 +3,15 @@ package com.spatialcam.server.search;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -22,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
@@ -30,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.junit.jupiter.Container;
@@ -48,6 +54,7 @@ import com.spatialcam.server.TestcontainersConfiguration;
 import com.spatialcam.server.event.EventMapper;
 import com.spatialcam.server.event.EventRecorded;
 import com.spatialcam.server.event.JdbcEventStore;
+import com.spatialcam.server.search.EventIndexStore.Task;
 import com.spatialcam.server.search.IndexingWorker.Cycle;
 import com.spatialcam.server.search.QdrantClient.CollectionInfo;
 import com.spatialcam.server.search.QdrantClient.IndexPoint;
@@ -60,7 +67,7 @@ import com.spatialcam.server.search.RagDependencyException.Reason;
 /**
  * 인덱싱 워커: 실제 Postgres(테스트마다 새 스키마) + 실제 Qdrant(테스트마다 새 alias) + 해시 기반 가짜 임베더.
  * 사이클은 {@link IndexingWorker#cycle()} 을 직접 불러 결정적으로 진행하고(시계도 가짜), 단일 스레드 계약만 실제 executor 로 본다.
- * 실패 분류(사용자 결정: 재시도 최대 5번 — 장애는 세지 않는다)를 시나리오로 고정한다.
+ * 실패 분류(사용자 결정: 재시도 최대 5번 — 장애는 세지 않는다, 차원 불일치는 장애처럼 쉬다가 연속 5번이면 끈다)를 시나리오로 고정한다.
  */
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest(properties = "spring.grpc.server.port=0")
@@ -74,6 +81,7 @@ class IndexingWorkerTests {
     static final Instant T0 = Instant.parse("2026-11-20T12:00:00Z");
     static final Duration RETRY_BASE = Duration.ofSeconds(5);
     static final Duration RETRY_MAX = Duration.ofMinutes(10);
+    static final Map<String, Integer> DIMS = Map.of("text", 4, "frame", 3, "person", 3);
 
     @Autowired
     PostgreSQLContainer postgres;
@@ -81,7 +89,10 @@ class IndexingWorkerTests {
     String schema;
     JdbcClient db;
     JdbcEventStore events;
-    JdbcEventIndexStore ledger;
+    Tracker tracker;
+    EventIndexStore ledger;
+    RenderInputStore inputs;
+    KoreanSentenceRenderer renderer;
     FakeEmbedder embedder;
     FlakyQdrant qdrant;
     MutableClock clock;
@@ -98,15 +109,17 @@ class IndexingWorkerTests {
         ds.setSchema(schema);
         db = JdbcClient.create(ds);
         events = new JdbcEventStore(db);
-        ledger = new JdbcEventIndexStore(db);
-        embedder = new FakeEmbedder();
+        tracker = new Tracker();
+        ledger = new TrackedLedger(new JdbcEventIndexStore(db), tracker);
+        inputs = new JdbcRenderInputStore(db);
+        renderer = new KoreanSentenceRenderer();
+        embedder = new FakeEmbedder(tracker);
         String alias = "w" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
-        URI url = URI.create("http://" + QDRANT.getHost() + ":" + QDRANT.getMappedPort(6333));
-        qdrant = new FlakyQdrant(QdrantClient.create(new RagProperties.Qdrant(url, QdrantClientTests.KEY, alias,
-                Duration.ofSeconds(2), Duration.ofSeconds(10))));
+        qdrant = new FlakyQdrant(QdrantClient.create(new RagProperties.Qdrant(qdrantUrl(), QdrantClientTests.KEY, alias,
+                Duration.ofSeconds(2), Duration.ofSeconds(10))), tracker);
         clock = new MutableClock(T0);
         status = new RagStatus();
-        worker = newWorker(Duration.ofMinutes(5));   // sweep 은 쓰지 않는다 (cycle 직접 호출)
+        worker = newWorker(Duration.ofMinutes(5), 32);   // sweep 은 쓰지 않는다 (cycle 직접 호출)
     }
 
     @AfterEach
@@ -126,9 +139,10 @@ class IndexingWorkerTests {
         assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
 
         assertThat(status.state()).isEqualTo(RagStatus.State.READY);
-        assertThat(qdrant.aliasTarget()).contains(qdrant.alias() + "_v1");
-        assertThat(qdrant.collection(qdrant.alias() + "_v1").orElseThrow().vectorSizes())
-                .isEqualTo(Map.of("text", 4, "frame", 3, "person", 3));
+        assertThat(qdrant.aliasTarget()).contains(collection());
+        CollectionInfo info = qdrant.collection(collection()).orElseThrow();
+        assertThat(info.vectorSizes()).isEqualTo(DIMS);
+        assertThat(info.payloadIndexes()).contains("camera_id", "wall_time_ms", "hour_kst", "type", "class_id");
         assertThat(pointCount()).isEqualTo(2);
         assertThat(indexedCount()).isEqualTo(2);
         assertThat(embedder.passageCalls.get()).isEqualTo(1);       // 한 배치
@@ -150,7 +164,7 @@ class IndexingWorkerTests {
         tagEdited(a);                                               // 6-3 흉내: 문장(수정본 테이블 없음)은 그대로
         tagEdited(b);
         assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
-        assertThat(embedder.passageCalls.get()).isEqualTo(1);       // hash 가 같아 재임베딩 생략
+        assertThat(embedder.passageCalls.get()).isEqualTo(1);       // hash·모델이 같아 재임베딩 생략
         assertThat(indexedCount()).isEqualTo(2);
 
         db.sql("update event_index set text_hash = 'stale', text_indexed_at = null where event_id = :id")
@@ -159,6 +173,22 @@ class IndexingWorkerTests {
         assertThat(embedder.passageCalls.get()).isEqualTo(2);
         assertThat(pointCount()).isEqualTo(2);                      // 같은 포인트(UUIDv5)
         assertThat(ledgerRow(a).get("text_hash")).isNotEqualTo("stale");
+    }
+
+    /** reviewer S5: 같은 차원의 다른 모델로 바꾼 뒤에는 문장이 같아도 다시 임베딩한다(옛 벡터에 새 모델 이름을 붙이지 않게). */
+    @Test
+    void sameSentenceWithADifferentModelIsReembedded() {
+        String a = save(fall("unknown-1"));
+        worker.cycle();
+
+        embedder.textModel = "fake-text-2";                         // 같은 4d, 다른 모델 — 재시작
+        status = new RagStatus();
+        worker = newWorker(Duration.ofMinutes(5), 32);
+        tagEdited(a);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(embedder.passageCalls.get()).isEqualTo(2);
+        assertThat(ledgerRow(a)).containsEntry("text_model", "fake-text-2");
     }
 
     @Test
@@ -174,6 +204,44 @@ class IndexingWorkerTests {
         assertThat(qdrant.retrieve(a)).isPresent();
         assertThat(ledgerRow(a)).containsEntry("attempts", 0).containsEntry("last_error", null);
         assertThat(ledgerRow(a).get("text_indexed_at")).isNotNull();
+    }
+
+    /** reviewer S1: 컬렉션을 새로 만들어야 했으면 장부 전체를 리셋 — "인덱싱됨" 인데 비어 있는 컬렉션이 남지 않게. */
+    @Test
+    void lostCollectionIsRecreatedAndEveryEventReindexed() throws Exception {
+        String a = save(fall("unknown-1"));
+        worker.cycle();
+        rawQdrant("DELETE", "/collections/" + collection(), null);   // 볼륨 유실·컬렉션 삭제
+        String b = save(transit());
+
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN); // upsert 404(컬렉션 없음) → 재초기화
+        assertThat(status.state()).isEqualTo(RagStatus.State.STARTING);
+
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(qdrant.retrieve(a)).isPresent();                  // 장부는 indexed 였지만 다시 썼다
+        assertThat(qdrant.retrieve(b)).isPresent();
+        assertThat(pointCount()).isEqualTo(2);
+        assertThat(maxAttempts()).isZero();
+    }
+
+    /** reviewer S2: 컬렉션은 있는데 payload 인덱스가 빠졌으면(생성 중 실패) 초기화가 채운다. */
+    @Test
+    void missingPayloadIndexesAreRestoredOnInitialization() throws Exception {
+        rawQdrant("PUT", "/collections/" + collection(), """
+                {"vectors":{"text":{"size":4,"distance":"Cosine"},"frame":{"size":3,"distance":"Cosine"},
+                            "person":{"size":3,"distance":"Cosine"}}}
+                """);
+        qdrant.pointAliasTo(collection());
+        assertThat(qdrant.collection(collection()).orElseThrow().payloadIndexes()).isEmpty();
+        save(fall("unknown-1"));
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(qdrant.collection(collection()).orElseThrow().payloadIndexes())
+                .contains("camera_id", "wall_time_ms", "hour_kst", "type", "class_id");
+        qdrant.ensurePayloadIndexes(collection());                   // 멱등
     }
 
     @Test
@@ -218,6 +286,20 @@ class IndexingWorkerTests {
         assertThat(maxAttempts()).isZero();
     }
 
+    /** reviewer S4: health 가 ready 여도 모델 이름이 없으면 준비 안 됨(장부에 기록할 수 없다). */
+    @Test
+    void healthWithoutAModelNameIsNotReady() {
+        save(fall("unknown-1"));
+        embedder.textModel = null;
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.NOT_READY);
+        assertThat(qdrant.aliasTarget()).isEmpty();
+
+        embedder.textModel = "fake-text";
+        clock.advance(RETRY_BASE);
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+    }
+
     @Test
     void outageAfterReadyDoesNotCountAgainstEvents() {
         save(fall("unknown-1"));
@@ -259,8 +341,37 @@ class IndexingWorkerTests {
         assertThat(ledgerRow(a)).containsEntry("attempts", 0);
     }
 
+    /** reviewer S3: 모든 이벤트가 같이 거부되면(스키마 불일치 422, 프록시 HTML, 벡터 이름 400) 이벤트 탓이 아니다. */
     @Test
-    void missingCollectionReinitializes() {
+    void serviceWideRejectionIsAnOutageNotPerEventFailures() {
+        save(fall("unknown-1"));
+        save(transit());
+        save(loitering("cam-w-ep9"));
+        embedder.failWhen.put("다.", http("embedding", 422));         // 모든 문장이 거부됨
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(maxAttempts()).isZero();
+
+        embedder.failWhen.put("다.", new RagDependencyException("embedding", "embed-text", Reason.MALFORMED,
+                "malformed response"));                              // 프록시가 HTML 을 줌
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(maxAttempts()).isZero();
+
+        embedder.failWhen.clear();
+        qdrant.failAll = http("qdrant", 400);                         // 벡터 이름 불일치 등 — 모든 쓰기가 거부됨
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(maxAttempts()).isZero();
+
+        qdrant.failAll = null;
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(indexedCount()).isEqualTo(3);
+    }
+
+    @Test
+    void missingCollectionResponseReinitializes() {
         save(fall("unknown-1"));
         worker.cycle();
         save(transit());
@@ -277,6 +388,22 @@ class IndexingWorkerTests {
         assertThat(maxAttempts()).isZero();
     }
 
+    /** reviewer N2: Postgres 오류는 이벤트 탓이 아니다 — 쉬고 다시. */
+    @Test
+    void databaseErrorsPauseTheWorkerWithoutCountingFailures() {
+        save(fall("unknown-1"));
+        worker.cycle();
+        String b = save(transit());
+        RenderInputStore broken = id -> {
+            throw new DataAccessResourceFailureException("connection reset");
+        };
+        worker = newWorker(Duration.ofMinutes(5), 32, broken, renderer);
+        status.ready();
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(ledgerRows(b)).isEmpty();
+    }
+
     // ---------------------------------------------------------------- 이벤트 고유 실패: 5번이면 포기
 
     @Test
@@ -290,7 +417,7 @@ class IndexingWorkerTests {
         assertThat(ledgerRow(poison)).containsEntry("attempts", 1)
                 .containsEntry("last_error", "embedding embed-text failed: HTTP 422");
 
-        for (int i = 2; i <= 5; i++) {
+        for (int i = 2; i <= 5; i++) {                                // 이제 혼자 — 혼자 있는 422 는 그 이벤트 탓
             clock.advance(RETRY_MAX);
             worker.cycle();
             assertThat(ledgerRow(poison)).containsEntry("attempts", i);
@@ -330,7 +457,12 @@ class IndexingWorkerTests {
         assertThat(ledgerRow(poison)).containsEntry("attempts", 1);  // 다른 이벤트가 성공 → 이 이벤트 탓
         assertThat(ledgerRow(good).get("text_indexed_at")).isNotNull();
 
-        // 모두 500 이면 서비스 장애로 본다 — 세지 않는다
+        // 혼자 남은 500 은 비교 대상이 없어 장애로 본다 (사용자 결정 — 새 이벤트가 오면 그때 판정)
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(ledgerRow(poison)).containsEntry("attempts", 1);
+
+        // 모두 500 이면 서비스 장애 — 세지 않는다
         String c = save(loitering("cam-w-ep2"));
         embedder.failWhen.put("다.", http("embedding", 500));
         clock.advance(RETRY_MAX);
@@ -355,7 +487,7 @@ class IndexingWorkerTests {
     }
 
     @Test
-    void unreadableEmbeddingResponseIsTheEventsFault() {
+    void unreadableResponseForALoneEventIsThatEventsFault() {
         String a = save(fall("unknown-1"));
         embedder.failWhen.put("넘어졌다",
                 new RagDependencyException("embedding", "embed-text", Reason.MALFORMED, "malformed response"));
@@ -366,47 +498,110 @@ class IndexingWorkerTests {
                 .containsEntry("last_error", "embedding embed-text failed: malformed response");
     }
 
-    // ---------------------------------------------------------------- 결정 A: 차원 불일치 → RAG 만 끈다
+    /** reviewer N2: 렌더러에서 어떤 예외가 나도 그 이벤트만 실패하고 배치는 계속된다. */
+    @Test
+    void anyRenderErrorFailsOnlyThatEvent() {
+        String broken = save(fall("boom"));
+        String ok = save(transit());
+        KoreanSentenceRenderer exploding = new KoreanSentenceRenderer() {
+            @Override
+            public KoreanSentenceRenderer.Rendered render(RenderInput in) {
+                if ("boom".equals(in.subject().localId())) {
+                    throw new NullPointerException();
+                }
+                return super.render(in);
+            }
+        };
+        worker = newWorker(Duration.ofMinutes(5), 32, inputs, exploding);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(ledgerRow(broken)).containsEntry("attempts", 1)
+                .containsEntry("last_error", "render failed: NullPointerException");
+        assertThat(ledgerRow(ok).get("text_indexed_at")).isNotNull();
+    }
+
+    // ---------------------------------------------------------------- 차원 불일치: 장애처럼 쉬다가 연속 5번이면 끈다
 
     @Test
-    void dimensionMismatchWithTheCollectionDisablesRagOnly() {
+    void dimensionMismatchBacksOffAndRecoversWhenTheModelIsFixed() {
         save(fall("unknown-1"));
-        String existing = qdrant.alias() + "_v1";
-        qdrant.createCollection(existing, Map.of("text", 8, "frame", 3, "person", 3));   // 예전 모델로 만든 컬렉션
-        qdrant.pointAliasTo(existing);
+        createCollectionWithTextDim(8);                              // 예전(8d) 모델로 만든 컬렉션
 
-        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);
-
-        assertThat(status.state()).isEqualTo(RagStatus.State.DISABLED);
-        assertThat(status.disabledReason()).contains("differ");
+        assertThat(worker.cycle()).isEqualTo(Cycle.NOT_READY);
+        assertThat(status.state()).isEqualTo(RagStatus.State.STARTING);
+        assertThat(worker.pausedUntil()).isEqualTo(T0.plus(RETRY_BASE));
+        clock.advance(RETRY_BASE);
+        assertThat(worker.cycle()).isEqualTo(Cycle.NOT_READY);
+        assertThat(worker.pausedUntil()).isEqualTo(clock.instant().plus(RETRY_BASE.multipliedBy(2)));
         assertThat(embedder.passageCalls.get()).isZero();
-        clock.advance(RETRY_MAX);
-        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);        // 재시작·재구축 전까지 그대로
-        assertThat(pointCount()).isZero();
+        assertThat(ledgerCount()).isZero();                          // 이벤트는 실패로 기록하지 않는다
+
+        embedder.textDim = 8;                                        // 맞는 모델로 되돌림
+        clock.advance(RETRY_BASE.multipliedBy(2));
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(status.state()).isEqualTo(RagStatus.State.READY);
+        assertThat(indexedCount()).isEqualTo(1);
     }
 
     @Test
-    void embeddingModelChangingDimensionsAtRuntimeDisablesRag() {
+    void fiveConsecutiveDimensionMismatchesDisableRag() {
+        save(fall("unknown-1"));
+        createCollectionWithTextDim(8);
+
+        for (int i = 1; i <= 4; i++) {
+            assertThat(worker.cycle()).as("mismatch %d", i).isEqualTo(Cycle.NOT_READY);
+            clock.advance(RETRY_MAX);
+        }
+        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);        // 5번째
+
+        assertThat(status.state()).isEqualTo(RagStatus.State.DISABLED);
+        assertThat(status.disabledReason()).contains("5 consecutive dimension mismatches");
+        assertThat(ledgerCount()).isZero();                          // 미처리로 남는다 → 설정 수정 후 인덱싱
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);
+        assertThat(embedder.passageCalls.get()).isZero();
+    }
+
+    @Test
+    void embeddingDimensionChangingAtRuntimeIsRetriedThenGivenUp() {
         save(fall("unknown-1"));
         worker.cycle();
         save(transit());
-        embedder.textDim = 8;                                        // 실행 중 모델 교체
 
+        embedder.textDim = 8;                                        // 실행 중 모델 교체 → 응답 차원이 바뀜
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(status.state()).isEqualTo(RagStatus.State.STARTING);
+
+        embedder.textDim = 4;                                        // 되돌리면 이어서 처리
+        clock.advance(RETRY_MAX);
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(indexedCount()).isEqualTo(2);
+
+        save(loitering("cam-w-ep4"));
+        embedder.textDim = 8;                                        // 이번엔 계속 → 응답 1번 + 초기화 4번 = 연속 5번
+        for (int i = 1; i <= 4; i++) {
+            clock.advance(RETRY_MAX);
+            assertThat(worker.cycle()).as("mismatch %d", i).isIn(Cycle.DEPENDENCY_DOWN, Cycle.NOT_READY);
+        }
         clock.advance(RETRY_MAX);
         assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);
-        assertThat(status.disabledReason()).contains("dim changed");
         assertThat(maxAttempts()).isZero();                          // 이벤트 탓으로 세지 않는다
     }
 
     // ---------------------------------------------------------------- 단일 스레드 계약
 
+    /**
+     * reviewer N5: 배치 2 로 여러 사이클이 실제로 임베딩·쓰기·장부 기록을 하게 하고, 그 모든 호출(임베더·Qdrant·장부)을 한
+     * 추적기로 감싸 동시 진입이 없었는지와 실행 스레드를 본다.
+     */
     @Test
     void allWorkRunsOnTheSingleWorkerThreadEvenUnderConcurrentWakes() throws Exception {
         for (int i = 0; i < 12; i++) {
             save(i % 2 == 0 ? fall("unknown-" + i) : transit());
         }
         embedder.delayMs = 3;                                        // 겹칠 기회를 만든다
-        worker = newWorker(Duration.ofMillis(20));
+        worker = newWorker(Duration.ofMillis(20), 2);
         worker.start();
 
         ExecutorService callers = Executors.newFixedThreadPool(8);
@@ -432,9 +627,35 @@ class IndexingWorkerTests {
         worker.stop();
 
         assertThat(indexedCount()).isEqualTo(12);
-        assertThat(embedder.maxInFlight.get()).isEqualTo(1);
-        assertThat(embedder.threads).containsExactly(IndexingWorker.THREAD_NAME);
-        assertThat(qdrant.threads).containsExactly(IndexingWorker.THREAD_NAME);
+        assertThat(embedder.passageCalls.get()).isGreaterThanOrEqualTo(6);   // 배치 2 → 최소 6 사이클이 실제로 일했다
+        assertThat(tracker.calls.get()).isGreaterThan(30);
+        assertThat(tracker.maxInFlight.get()).isEqualTo(1);
+        assertThat(tracker.threads).containsExactly(IndexingWorker.THREAD_NAME);
+    }
+
+    /** reviewer N1: stop 이 큐의 wake 를 버려도 재시작 후 wake 가 무시되지 않는다(합치기 표시가 남지 않게). */
+    @Test
+    void stoppedAndRestartedWorkerStillWakes() throws Exception {
+        worker = newWorker(Duration.ofMinutes(5), 32);
+        worker.start();
+        for (int i = 0; i < 50; i++) {
+            worker.wake();                                           // 첫 sweep(초기화) 중이면 큐에 남는다
+        }
+        worker.stop();                                               // 큐의 wake 가 버려져도
+        // 종료 중 interrupt 로 끊긴 사이클이 남긴 전역 pause 는 시계가 흘러야 풀린다(테스트 시계는 멈춰 있다)
+        clock.advance(RETRY_MAX);
+        save(fall("unknown-1"));
+        worker.start();
+        Thread.sleep(200);                                           // startDelay 0 의 첫 sweep 이 지나간 뒤
+        String later = save(transit());
+
+        worker.wake();                                               // 무시되면 5분 sweep 까지 안 돈다
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (ledgerRows(later).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        worker.stop();
+        assertThat(ledgerRows(later)).isNotEmpty();
     }
 
     @Test
@@ -448,15 +669,40 @@ class IndexingWorkerTests {
 
     // ---------------------------------------------------------------- helpers
 
-    private IndexingWorker newWorker(Duration sweep) {
+    private IndexingWorker newWorker(Duration sweep, int batch) {
+        return newWorker(sweep, batch, inputs, renderer);
+    }
+
+    private IndexingWorker newWorker(Duration sweep, int batch, RenderInputStore in, KoreanSentenceRenderer r) {
         RagProperties props = new RagProperties(true, false, 5,
                 new RagProperties.Embedding(URI.create("http://unused"), Duration.ofSeconds(1), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
                 new RagProperties.Qdrant(URI.create("http://unused"), null, qdrant.alias(), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
-                new RagProperties.Indexing(Duration.ZERO, sweep, 32, RETRY_BASE, RETRY_MAX));
-        return new IndexingWorker(ledger, new JdbcRenderInputStore(db), new KoreanSentenceRenderer(), embedder, qdrant,
-                props, status, clock);
+                new RagProperties.Indexing(Duration.ZERO, sweep, batch, RETRY_BASE, RETRY_MAX, 5));
+        return new IndexingWorker(ledger, in, r, embedder, qdrant, props, status, clock);
+    }
+
+    private String collection() {
+        return qdrant.alias() + "_v1";
+    }
+
+    private void createCollectionWithTextDim(int dim) {
+        qdrant.createCollection(collection(), Map.of("text", dim, "frame", 3, "person", 3));
+        qdrant.pointAliasTo(collection());
+    }
+
+    private static URI qdrantUrl() {
+        return URI.create("http://" + QDRANT.getHost() + ":" + QDRANT.getMappedPort(6333));
+    }
+
+    /** 클라이언트에 없는 조작(컬렉션 삭제, 인덱스 없는 컬렉션 생성)을 Qdrant REST 로 직접. */
+    private static void rawQdrant(String method, String path, String json) throws Exception {
+        HttpRequest.Builder req = HttpRequest.newBuilder(qdrantUrl().resolve(path)).header("api-key", QdrantClientTests.KEY);
+        req = json == null ? req.method(method, HttpRequest.BodyPublishers.noBody())
+                : req.header("Content-Type", "application/json").method(method, HttpRequest.BodyPublishers.ofString(json));
+        HttpResponse<String> res = HttpClient.newHttpClient().send(req.build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(res.statusCode()).as(method + " " + path).isEqualTo(200);
     }
 
     private String save(EventDTO.Builder dto) {
@@ -504,6 +750,10 @@ class IndexingWorkerTests {
         return db.sql("select count(*) from event_index where text_indexed_at is not null").query(Integer.class).single();
     }
 
+    private int ledgerCount() {
+        return db.sql("select count(*) from event_index").query(Integer.class).single();
+    }
+
     private int maxAttempts() {
         return db.sql("select coalesce(max(attempts), 0) from event_index").query(Integer.class).single();
     }
@@ -518,7 +768,7 @@ class IndexingWorkerTests {
 
     private Instant nextAttempt(String eventId) {
         return db.sql("select next_attempt_at from event_index where event_id = :id").param("id", eventId)
-                .query(java.time.OffsetDateTime.class).single().toInstant();
+                .query(OffsetDateTime.class).single().toInstant();
     }
 
     private static RagDependencyException io() {
@@ -529,41 +779,107 @@ class IndexingWorkerTests {
         return new RagDependencyException(service, QdrantClient.SERVICE.equals(service) ? "upsert" : "embed-text", status);
     }
 
+    /** 워커가 부르는 외부 호출(임베더·Qdrant·장부)의 동시 진입과 실행 스레드를 센다. */
+    static final class Tracker {
+
+        final AtomicInteger inFlight = new AtomicInteger();
+        final AtomicInteger maxInFlight = new AtomicInteger();
+        final AtomicInteger calls = new AtomicInteger();
+        final Set<String> threads = ConcurrentHashMap.newKeySet();
+
+        <T> T around(Supplier<T> call) {
+            threads.add(Thread.currentThread().getName());
+            calls.incrementAndGet();
+            maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+            try {
+                return call.get();
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        }
+
+        void around(Runnable call) {
+            around(() -> {
+                call.run();
+                return null;
+            });
+        }
+    }
+
+    /** 실제 장부에 위임하며 호출을 추적한다. */
+    static final class TrackedLedger implements EventIndexStore {
+
+        private final EventIndexStore d;
+        private final Tracker t;
+
+        TrackedLedger(EventIndexStore delegate, Tracker tracker) {
+            this.d = delegate;
+            this.t = tracker;
+        }
+
+        @Override
+        public List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage) {
+            return t.around(() -> d.due(now, limit, maxAttempts, withImage));
+        }
+
+        @Override
+        public boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel,
+                                       long expectedGeneration, Instant at) {
+            return t.around(() -> d.markTextIndexed(eventId, textHash, profileVersion, textModel, expectedGeneration, at));
+        }
+
+        @Override
+        public boolean markImageIndexed(String eventId, String imageModel, Instant at) {
+            return t.around(() -> d.markImageIndexed(eventId, imageModel, at));
+        }
+
+        @Override
+        public boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
+            return t.around(() -> d.recordFailure(eventId, error, nextAttemptAt));
+        }
+
+        @Override
+        public boolean resetPoint(String eventId) {
+            return t.around(() -> d.resetPoint(eventId));
+        }
+
+        @Override
+        public int resetAll() {
+            return t.around(d::resetAll);
+        }
+    }
+
     /** 문장 → 결정적 단위 벡터(sha256). 특정 문구가 들어간 문장은 지정한 예외로 실패시킨다(배치면 배치 전체가 실패). */
     static final class FakeEmbedder extends EmbeddingClient {
 
+        private final Tracker tracker;
         volatile boolean ready = true;
         volatile RagDependencyException down;
         volatile int textDim = 4;
+        volatile String textModel = "fake-text";
         volatile long delayMs;
         final Map<String, RagDependencyException> failWhen = new ConcurrentHashMap<>();
         final AtomicInteger passageCalls = new AtomicInteger();
-        final AtomicInteger inFlight = new AtomicInteger();
-        final AtomicInteger maxInFlight = new AtomicInteger();
-        final Set<String> threads = ConcurrentHashMap.newKeySet();
 
-        FakeEmbedder() {
+        FakeEmbedder(Tracker tracker) {
             super(null, null);
+            this.tracker = tracker;
         }
 
         @Override
         public Health health() {
-            enter();
-            try {
+            return tracker.around(() -> {
                 if (down != null) {
                     throw down;
                 }
-                return ready ? new Health(true, "fake-text", textDim, "fake-clip", 3)
-                        : new Health(false, "fake-text", null, "fake-clip", null);
-            } finally {
-                exit();
-            }
+                return ready ? new Health(true, textModel, textDim, "fake-clip", 3)
+                        : new Health(false, textModel, null, "fake-clip", null);
+            });
         }
 
         @Override
         public Vectors embedPassages(List<String> sentences) {
-            enter();
-            try {
+            return tracker.around(() -> {
                 passageCalls.incrementAndGet();
                 if (down != null) {
                     throw down;
@@ -577,10 +893,8 @@ class IndexingWorkerTests {
                 }
                 sleep();
                 int dim = textDim;
-                return new Vectors("fake-text", dim, sentences.stream().map(s -> vector(s, dim)).toList());
-            } finally {
-                exit();
-            }
+                return new Vectors(textModel, dim, sentences.stream().map(s -> vector(s, dim)).toList());
+            });
         }
 
         static float[] vector(String s, int dim) {
@@ -601,15 +915,6 @@ class IndexingWorkerTests {
             }
         }
 
-        private void enter() {
-            threads.add(Thread.currentThread().getName());
-            maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
-        }
-
-        private void exit() {
-            inFlight.decrementAndGet();
-        }
-
         private void sleep() {
             if (delayMs > 0) {
                 try {
@@ -621,18 +926,19 @@ class IndexingWorkerTests {
         }
     }
 
-    /** 실제 Qdrant 에 위임하되 쓰기에 장애·거부·끼어들기를 주입한다. */
+    /** 실제 Qdrant 에 위임하되 쓰기에 장애·거부·끼어들기를 주입한다. 워커가 부르는 호출은 추적한다. */
     static final class FlakyQdrant extends QdrantClient {
 
         private final QdrantClient delegate;
+        private final Tracker tracker;
         volatile RagDependencyException failAll;
         final Map<String, RagDependencyException> failFor = new ConcurrentHashMap<>();
         volatile Consumer<String> beforeWrite;
-        final Set<String> threads = ConcurrentHashMap.newKeySet();
 
-        FlakyQdrant(QdrantClient delegate) {
+        FlakyQdrant(QdrantClient delegate, Tracker tracker) {
             super(null, delegate.alias());
             this.delegate = delegate;
+            this.tracker = tracker;
         }
 
         private void inject(String eventId) {
@@ -651,16 +957,18 @@ class IndexingWorkerTests {
 
         @Override
         public void upsert(IndexPoint point, Map<String, float[]> vectors) {
-            threads.add(Thread.currentThread().getName());
-            inject(point.eventId());
-            delegate.upsert(point, vectors);
+            tracker.around(() -> {
+                inject(point.eventId());
+                delegate.upsert(point, vectors);
+            });
         }
 
         @Override
         public void updateVectors(String eventId, Map<String, float[]> vectors) {
-            threads.add(Thread.currentThread().getName());
-            inject(eventId);
-            delegate.updateVectors(eventId, vectors);
+            tracker.around(() -> {
+                inject(eventId);
+                delegate.updateVectors(eventId, vectors);
+            });
         }
 
         @Override
@@ -676,6 +984,11 @@ class IndexingWorkerTests {
         @Override
         public void createCollection(String name, Map<String, Integer> vectorSizes) {
             delegate.createCollection(name, vectorSizes);
+        }
+
+        @Override
+        public void ensurePayloadIndexes(String name) {
+            delegate.ensurePayloadIndexes(name);
         }
 
         @Override

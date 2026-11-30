@@ -33,13 +33,17 @@ public record RagProperties(
      * @param batchSize     한 번에 처리할 이벤트 수 (임베딩 서비스 요청 1건의 문장 수 — 서비스 상한 64 이하)
      * @param retryBase     실패 backoff 의 첫 대기. n 번째 실패 = retryBase × 2^(n−1)
      * @param retryMax      backoff 상한 (이벤트별 · 워커 전체 공통)
+     * @param maxDimensionMismatches 임베딩 차원 ≠ Qdrant 컬렉션 차원이 <b>연속</b> 이만큼 나오면 RAG 를 끈다. 그 전까지는 의존
+     *                      장애처럼 워커 전체 backoff 로 재시도 — 그 사이 임베딩 서비스를 맞는 모델로 되돌리면 자동 복구.
+     *                      max-attempts(이벤트 고유 실패)와 따로 둔다: 같은 숫자여도 대상(이벤트 vs 서비스 설정)이 다르다
      */
     public record Indexing(
             @DefaultValue("3s") Duration startDelay,
             @DefaultValue("30s") Duration sweepInterval,
             @DefaultValue("32") int batchSize,
             @DefaultValue("5s") Duration retryBase,
-            @DefaultValue("10m") Duration retryMax) {
+            @DefaultValue("10m") Duration retryMax,
+            @DefaultValue("5") int maxDimensionMismatches) {
     }
 
     /**

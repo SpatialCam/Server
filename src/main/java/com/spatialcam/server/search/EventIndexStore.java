@@ -53,14 +53,15 @@ public interface EventIndexStore {
      * @param needsImage     대표 프레임이 있는데 이미지 벡터를 아직 안 씀
      * @param pointExists    Qdrant 포인트가 이미 있음(text 나 image 중 하나라도 쓴 적 있음) → upsert 대신 update_vectors 로
      *                       써야 다른 벡터가 지워지지 않는다(7절). false 면 upsert 로 포인트를 만든다
-     * @param textHash       마지막으로 쓴 문장의 hash (없으면 null) — 다시 렌더링한 결과와 같으면 재임베딩 생략
+     * @param textHash       마지막으로 쓴 문장의 hash (없으면 null) — 다시 렌더링한 결과와 같고 모델도 같으면 재임베딩 생략
+     * @param textModel      그 문장을 임베딩한 모델 (없으면 null) — 같은 차원의 다른 모델로 바꾼 뒤 옛 벡터를 그대로 두지 않게
      * @param textGeneration 지금 문장 입력의 세대 — {@link #markTextIndexed} 에 그대로 돌려줄 값 (행이 없으면 0)
      * @param keyframeKey    대표 프레임 오브젝트 키 (없으면 null)
      * @param attempts       지금까지 연속 실패 횟수 — 다음 backoff 계산용
      */
     record Task(String eventId, String cameraId, int type, int classId, String episodeKey, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
-                String textHash, long textGeneration, String keyframeKey, int attempts) {
+                String textHash, String textModel, long textGeneration, String keyframeKey, int attempts) {
     }
 
     /**
@@ -106,4 +107,13 @@ public interface EventIndexStore {
      * @return 장부 행이 있었으면 true
      */
     boolean resetPoint(String eventId);
+
+    /**
+     * 모든 이벤트에 {@link #resetPoint} — Qdrant 컬렉션을 새로 만들어야 했을 때(볼륨 유실, 컬렉션 삭제). 그대로 두면 장부는
+     * "인덱싱됨" 인데 컬렉션은 비어 있어 검색이 조용히 빈 결과를 낸다. 세대 번호는 유지한다. 포기한 이벤트도 다시 대상이 된다.
+     * 워커는 컬렉션을 만들기 <b>전에</b> 부른다 — 생성 후 리셋이 실패하면 다음 초기화는 컬렉션이 있어 리셋을 건너뛰기 때문.
+     *
+     * @return 리셋한 행 수
+     */
+    int resetAll();
 }

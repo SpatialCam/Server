@@ -340,6 +340,41 @@ class EventIndexStoreTests {
         assertThat(store.due(T0, 10, 5, true)).extracting(Task::eventId).containsExactly("e-text-done", "e-new");
     }
 
+    /** reviewer S1: 컬렉션을 새로 만들 때 장부 전체를 리셋 — 세대는 유지, 포기한 이벤트도 다시 대상. */
+    @Test
+    void resetAllClearsEveryRowButKeepsGenerations() {
+        event("e-1", 2, T0.minusSeconds(10));
+        event("e-2", 2, T0.minusSeconds(20));
+        clip("e-1", "keyframes/e-1.jpg");
+        store.markTextIndexed("e-1", "h", 3, "m", 0, T0);
+        store.markImageIndexed("e-1", "c", T0);
+        tagEdited("e-1");
+        for (int i = 0; i < 5; i++) {
+            store.recordFailure("e-2", "x", T0.plusSeconds(600));
+        }
+
+        assertThat(store.resetAll()).isEqualTo(2);
+
+        List<Task> due = due(T0, 10);
+        assertThat(due).extracting(Task::eventId).containsExactly("e-1", "e-2");
+        assertThat(due).allSatisfy(t -> {
+            assertThat(t.needsText()).isTrue();
+            assertThat(t.pointExists()).isFalse();
+            assertThat(t.attempts()).isZero();
+            assertThat(t.textModel()).isNull();
+        });
+        assertThat(due.get(0).textGeneration()).isEqualTo(1);
+    }
+
+    @Test
+    void taskCarriesTheModelThatEmbeddedTheText() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.markTextIndexed("e-1", "h", 0, "e5-small", 0, T0);
+        tagEdited("e-1");
+
+        assertThat(due(T0, 10)).extracting(Task::textModel).containsExactly("e5-small");
+    }
+
     @Test
     void taskCarriesClassAndEpisodeKey() {
         db.sql("""

@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -18,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -37,14 +39,30 @@ import com.spatialcam.server.search.QdrantClient.IndexPoint;
  * 계약). AFTER_COMMIT 알림({@link EventRecorded})은 그 스레드에 "한 번 돌아라" 를 맡기기만 하고(이미 맡겨 둔 게 있으면 합친다),
  * 정확성은 주기 sweep(기본 30 s)이 보장한다 — 알림이 유실돼도 수렴. 수신 경로(gRPC 스레드)는 RAG 를 기다리지 않는다.
  *
- * <h2>준비 (결정 A)</h2>
- * 처음 임베딩 서비스가 ready 를 주면 차원을 확인하고 Qdrant 컬렉션·alias 를 만든다(없을 때). 기존 컬렉션과 차원이 다르면
- * <b>RAG 만 끈다</b>({@link RagStatus.State#DISABLED}, ERROR 1회) — 서버 기동·이벤트 수신은 계속. 준비 전·장애 중에는 전역
- * backoff 로 쉰다.
+ * <h2>준비 (결정 A, 2026-11-30 수정)</h2>
+ * 임베딩 서비스가 ready(모델 이름·차원 포함)를 주면 차원을 확인하고 Qdrant 컬렉션·alias·payload 인덱스를 준비한다.
+ * <ul>
+ *   <li>컬렉션을 <b>새로 만들어야</b> 했으면(첫 배포, 볼륨 유실, 삭제) 만들기 전에 장부 전체를 리셋한다 — 장부는 "인덱싱됨" 인데
+ *       컬렉션이 비어 검색이 조용히 빈 결과를 내지 않게.</li>
+ *   <li>payload 인덱스는 매 초기화에서 멱등으로 다시 건다 — 컬렉션 생성 후 인덱스 생성이 실패했어도 채워진다.</li>
+ *   <li><b>차원 불일치</b>(기존 컬렉션 ≠ 임베딩, 실행 중 응답 차원 변경)는 의존 장애처럼 워커 전체 backoff 로 재시도하고 매번
+ *       ERROR. 그 사이 맞는 모델로 되돌리면 자동 복구. <b>연속</b> max-dimension-mismatches(기본 5)번이면 RAG 를 끈다
+ *       ({@link RagStatus.State#DISABLED}). 이벤트는 실패로 기록하지 않는다 — 장부에 미처리로 남아 설정을 고친 뒤 인덱싱된다.</li>
+ *   <li>서버 기동·이벤트 수신(REQ-01)은 어떤 경우에도 영향 없음.</li>
+ * </ul>
  *
  * <h2>실패</h2>
- * {@link IndexingFailures} 의 분류대로: 의존 서비스 장애는 워커 전체 backoff(이벤트 attempts 그대로), 이벤트 고유 실패만
- * attempts + 1, 상한(기본 5)에 닿으면 WARN 1회 후 자동 재시도에서 빠진다. Qdrant 에 포인트가 없으면 장부를 리셋하고 바로 upsert.
+ * {@link IndexingFailures} 의 분류 + 같은 사이클의 다른 이벤트와 비교:
+ * <ul>
+ *   <li>의존 장애(IO·503 등): 워커 전체 backoff(5 s × 2^(n−1), 상한 10 min), 이벤트 attempts 그대로, 무한 재시도.</li>
+ *   <li>4xx·해석 불가·500: 같은 단계에서 다른 이벤트가 성공했으면 그 이벤트 탓(attempts + 1). 아무도 성공하지 못했고
+ *       2건 이상 실패했으면 서비스 전체 문제로 보고 장애 처리(세지 않음) — 스키마 불일치 422·프록시 HTML 같은 설정 문제로
+ *       대기 이벤트가 몇 분 만에 전부 포기되지 않게. 혼자 있는 한 건은 4xx·해석 불가면 그 이벤트 탓, 500 이면 장애.</li>
+ *   <li>그 이벤트 고유 실패가 max-attempts(기본 5)에 닿으면 WARN 1회 후 자동 재시도에서 빠진다.</li>
+ *   <li>Postgres 오류: 장애처럼 쉰다(이벤트 탓이 아니다).</li>
+ *   <li>한계(사용자 결정): 특정 이벤트만 500 을 내는데 대기 이벤트가 그것뿐이면 비교할 대상이 없어 장애로 보고 쉰다. 새 이벤트가
+ *       들어오면 같은 배치에서 판정된다 — 그 동안 새 이벤트의 인덱싱 지연은 최대 retry-max(10 min).</li>
+ * </ul>
  *
  * <h2>범위 (6-1)</h2>
  * text 벡터만 쓴다. 이미지(frame / person, 6-2)는 장부 계약만 유지하고 할 일로 가져오지 않는다({@link #WITH_IMAGE}).
@@ -67,6 +85,8 @@ public class IndexingWorker implements SmartLifecycle {
     /** 사이클 결과 (테스트·진단용). */
     enum Cycle { DISABLED, PAUSED, NOT_READY, IDLE, WORKED, DEPENDENCY_DOWN }
 
+    private enum Init { READY, NOT_READY, MISMATCH }
+
     private final EventIndexStore ledger;
     private final RenderInputStore inputs;
     private final KoreanSentenceRenderer renderer;
@@ -81,7 +101,9 @@ public class IndexingWorker implements SmartLifecycle {
 
     // ---- 아래는 워커 스레드만 읽고 쓴다 (테스트는 cycle() 을 직접 부르고 executor 를 띄우지 않는다)
     private int dependencyFailures;
+    private int dimensionMismatches;
     private Instant pausedUntil = Instant.MIN;
+    /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
     private int textDim;
 
@@ -132,6 +154,7 @@ public class IndexingWorker implements SmartLifecycle {
 
     @Override
     public void start() {
+        wakePending.set(false);
         ScheduledExecutorService ex = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, THREAD_NAME);
             t.setDaemon(true);
@@ -148,13 +171,14 @@ public class IndexingWorker implements SmartLifecycle {
         ScheduledExecutorService ex = executor;
         executor = null;
         if (ex != null) {
-            ex.shutdownNow();
+            ex.shutdownNow();   // 큐에 남은 wake 는 버려진다 → 아래에서 표시를 지워 재시작 후 wake 가 무시되지 않게
             try {
                 ex.awaitTermination(5, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
+        wakePending.set(false);
     }
 
     @Override
@@ -167,7 +191,7 @@ public class IndexingWorker implements SmartLifecycle {
         try {
             cycle();
         } catch (RuntimeException e) {
-            // 메시지는 남기지 않는다 — DB 예외 등에 어떤 값이 섞일지 보장할 수 없다
+            // 메시지는 남기지 않는다 — 어떤 값이 섞일지 보장할 수 없다. (종료 중 interrupt 로 1회 날 수 있다)
             log.error("RAG indexing cycle failed unexpectedly: {}", e.getClass().getName());
         }
     }
@@ -184,46 +208,56 @@ public class IndexingWorker implements SmartLifecycle {
             return Cycle.PAUSED;
         }
         if (status.state() != RagStatus.State.READY) {
+            Init init;
             try {
-                if (!initialize()) {
-                    pause("embedding service not ready");
-                    return Cycle.NOT_READY;
-                }
+                init = initialize();
             } catch (RagDependencyException e) {
-                pause(e.getMessage());
+                pause(e.getMessage(), true);
+                return Cycle.NOT_READY;
+            } catch (DataAccessException e) {
+                pause("postgres " + e.getClass().getSimpleName(), true);
                 return Cycle.NOT_READY;
             }
-            if (status.state() == RagStatus.State.DISABLED) {
-                return Cycle.DISABLED;
+            if (init == Init.NOT_READY) {
+                pause("embedding service not ready", true);
+                return Cycle.NOT_READY;
+            }
+            if (init == Init.MISMATCH) {
+                return status.state() == RagStatus.State.DISABLED ? Cycle.DISABLED : Cycle.NOT_READY;
             }
         }
 
-        List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(), WITH_IMAGE);
-        if (tasks.isEmpty()) {
-            resumed();
-            return Cycle.IDLE;
-        }
         try {
+            List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(), WITH_IMAGE);
+            if (tasks.isEmpty()) {
+                healthy();
+                return Cycle.IDLE;
+            }
             process(tasks);
         } catch (DependencyDown e) {
-            if (e.reinitialize) {
+            if (e.dimensionMismatch) {
                 status.restart();
+                dimensionMismatch(e.getMessage());
+            } else {
+                if (e.reinitialize) {
+                    status.restart();
+                }
+                pause(e.getMessage(), true);
             }
-            pause(e.getMessage());
             return status.state() == RagStatus.State.DISABLED ? Cycle.DISABLED : Cycle.DEPENDENCY_DOWN;
+        } catch (DataAccessException e) {
+            pause("postgres " + e.getClass().getSimpleName(), true);
+            return Cycle.DEPENDENCY_DOWN;
         }
-        resumed();
+        healthy();
         return Cycle.WORKED;
     }
 
-    /**
-     * 임베딩 서비스 health → 차원 확인 → 컬렉션·alias 준비. false = 아직 준비 안 됨(다음에 다시).
-     * 차원 불일치면 RAG 를 끄고 true(더 시도하지 않는다).
-     */
-    private boolean initialize() {
+    /** 임베딩 health → 차원 확인 → 컬렉션·alias·payload 인덱스 준비. */
+    private Init initialize() {
         EmbeddingClient.Health h = embedding.health();
-        if (!h.ready() || h.textDim() == null || h.clipDim() == null) {
-            return false;
+        if (!h.ready() || h.textDim() == null || h.clipDim() == null || h.textModel() == null || h.textModel().isBlank()) {
+            return Init.NOT_READY;   // 모델 이름이 없으면 장부에 기록할 수 없다 — 준비 안 됨으로 본다
         }
         Map<String, Integer> wanted = Map.of(QdrantClient.TEXT, h.textDim(),
                 QdrantClient.FRAME, h.clipDim(), QdrantClient.PERSON, h.clipDim());
@@ -231,12 +265,21 @@ public class IndexingWorker implements SmartLifecycle {
         String collection = target.orElse(qdrant.alias() + "_v1");
         Optional<CollectionInfo> existing = qdrant.collection(collection);
         if (existing.isPresent() && !existing.get().vectorSizes().equals(wanted)) {
-            disable("embedding dims " + wanted + " differ from Qdrant collection " + collection + " "
-                    + existing.get().vectorSizes() + " — rebuild the index (rag_design 9.5)");
-            return true;
+            dimensionMismatch("embedding dims " + wanted + " differ from Qdrant collection " + collection + " "
+                    + existing.get().vectorSizes());
+            return Init.MISMATCH;
         }
         if (existing.isEmpty()) {
+            // 만들기 전에 리셋 — 생성 뒤 리셋이 실패하면 다음 초기화는 컬렉션이 있어 리셋을 건너뛴다
+            int reset = ledger.resetAll();
+            if (reset > 0) {
+                log.warn("RAG index: Qdrant collection {} was missing but the ledger had {} rows (Qdrant data lost?)"
+                        + " — every event will be re-indexed", collection, reset);
+            }
             qdrant.createCollection(collection, wanted);
+            log.info("RAG index: created Qdrant collection {}", collection);
+        } else {
+            qdrant.ensurePayloadIndexes(collection);
         }
         if (target.isEmpty()) {
             qdrant.pointAliasTo(collection);
@@ -246,30 +289,32 @@ public class IndexingWorker implements SmartLifecycle {
         status.ready();
         log.info("RAG index ready: alias={} collection={} text={} ({}d) clip={} ({}d)", qdrant.alias(), collection,
                 h.textModel(), h.textDim(), h.clipModel(), h.clipDim());
-        return true;
+        return Init.READY;
     }
 
-    /** 렌더링 → (배치) 임베딩 → 이벤트별 Qdrant 쓰기 → 장부. 의존 서비스 장애면 {@link DependencyDown}. */
+    /** 렌더링 → (배치) 임베딩 → 이벤트별 Qdrant 쓰기 → 장부. 의존 장애면 {@link DependencyDown}. */
     private void process(List<Task> tasks) {
         List<Prepared> toEmbed = new ArrayList<>();
         for (Task task : tasks) {
             if (!task.needsText()) {
                 continue;   // WITH_IMAGE = false 라 오지 않는다 (6-2 에서 이미지 처리)
             }
-            Optional<RenderInput> input = inputs.load(task.eventId());
+            Optional<RenderInput> input = inputs.load(task.eventId());   // DB 오류는 사이클 전체가 쉰다
             if (input.isEmpty()) {
                 continue;   // 그 사이 사라진 이벤트
             }
             Rendered rendered;
             try {
                 rendered = renderer.render(input.get());
-            } catch (IllegalArgumentException e) {
+            } catch (RuntimeException e) {
+                // 렌더러는 순수 코드 — 여기서 나는 예외는 그 이벤트의 데이터 탓이다. 배치 전체를 멈추지 않는다
                 eventFailed(task, "render failed: " + e.getClass().getSimpleName());
                 continue;
             }
             long version = input.get().profileVersion();
-            if (task.pointExists() && rendered.hash().equals(task.textHash())) {
-                // 같은 문장이 이미 그 포인트에 있다(태그 수정 후 되돌림, 이름 변경이 문장을 안 바꿈 등) → 재임베딩 생략
+            if (task.pointExists() && rendered.hash().equals(task.textHash())
+                    && Objects.equals(task.textModel(), textModel)) {
+                // 같은 문장·같은 모델의 벡터가 이미 그 포인트에 있다 → 재임베딩 생략
                 ledger.markTextIndexed(task.eventId(), rendered.hash(), version, textModel, task.textGeneration(),
                         clock.instant());
                 continue;
@@ -279,54 +324,52 @@ public class IndexingWorker implements SmartLifecycle {
         if (toEmbed.isEmpty()) {
             return;
         }
-        Map<Prepared, float[]> vectors = embed(toEmbed);
-        write(vectors);
+        write(embed(toEmbed));
     }
 
-    /** 배치 임베딩. 배치가 이벤트 탓으로 실패하면 이벤트별로 다시 보내 범인만 실패 처리한다. */
+    /** 배치 임베딩. 배치가 실패하면 한 건씩 다시 보내 누구 탓인지(혹은 서비스 전체 문제인지) 가린다. */
     private Map<Prepared, float[]> embed(List<Prepared> batch) {
         Map<Prepared, float[]> out = new LinkedHashMap<>();
+        Outcomes outcomes = new Outcomes();
         try {
-            List<float[]> vs = embedding.embedPassages(batch.stream().map(p -> p.rendered.sentence()).toList()).vectors();
+            EmbeddingClient.Vectors v = embedding.embedPassages(batch.stream().map(p -> p.rendered.sentence()).toList());
+            noteModel(v);
             for (int i = 0; i < batch.size(); i++) {
-                out.put(batch.get(i), checkDim(vs.get(i)));
+                out.put(batch.get(i), checkDim(v.vectors().get(i)));
             }
             return out;
         } catch (RagDependencyException e) {
             Kind kind = IndexingFailures.classify(e);
             if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
-                throw new DependencyDown(e.getMessage(), false);
+                throw new DependencyDown(e.getMessage());
             }
             if (batch.size() == 1) {
-                // 한 건뿐: 4xx·해석 불가는 그 이벤트 탓, 500 은 비교할 다른 이벤트가 없으니 장애로 본다
-                if (kind == Kind.EVENT) {
-                    eventFailed(batch.get(0).task, e.getMessage());
-                    return out;
-                }
-                throw new DependencyDown(e.getMessage(), false);
+                outcomes.failed(batch.get(0).task, kind, e.getMessage());
+                outcomes.settle();
+                return out;
             }
         }
-        // 배치가 SUSPECT(500) / EVENT(4xx·해석 불가) — 한 건씩 보내 누구 탓인지 가린다
-        Suspects suspects = new Suspects();
         for (Prepared p : batch) {
             try {
-                out.put(p, checkDim(embedding.embedPassages(List.of(p.rendered.sentence())).vectors().get(0)));
-                suspects.succeeded();
+                EmbeddingClient.Vectors v = embedding.embedPassages(List.of(p.rendered.sentence()));
+                noteModel(v);
+                out.put(p, checkDim(v.vectors().get(0)));
+                outcomes.succeeded();
             } catch (RagDependencyException e) {
-                switch (IndexingFailures.classify(e)) {
-                    case DEPENDENCY, REINITIALIZE -> throw new DependencyDown(e.getMessage(), false);
-                    case SUSPECT -> suspects.add(p.task, e.getMessage());
-                    case EVENT -> eventFailed(p.task, e.getMessage());
+                Kind kind = IndexingFailures.classify(e);
+                if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
+                    throw new DependencyDown(e.getMessage());
                 }
+                outcomes.failed(p.task, kind, e.getMessage());
             }
         }
-        suspects.settle();
+        outcomes.settle();
         return out;
     }
 
     /** 이벤트별 Qdrant 쓰기 → 성공하면 장부. */
     private void write(Map<Prepared, float[]> vectors) {
-        Suspects suspects = new Suspects();
+        Outcomes outcomes = new Outcomes();
         for (Map.Entry<Prepared, float[]> entry : vectors.entrySet()) {
             Prepared p = entry.getKey();
             Map<String, float[]> named = Map.of(QdrantClient.TEXT, entry.getValue());
@@ -342,34 +385,41 @@ public class IndexingWorker implements SmartLifecycle {
                 } else {
                     qdrant.upsert(point(p.task), named);
                 }
-                suspects.succeeded();
+                outcomes.succeeded();
                 boolean recorded = ledger.markTextIndexed(p.task.eventId(), p.rendered.hash(), p.profileVersion,
                         textModel, p.task.textGeneration(), clock.instant());
                 if (!recorded) {
                     log.debug("RAG index: event {} changed while indexing, will be redone", p.task.eventId());
                 }
             } catch (RagDependencyException e) {
-                switch (IndexingFailures.classify(e)) {
-                    case DEPENDENCY -> throw new DependencyDown(e.getMessage(), false);
-                    case REINITIALIZE -> throw new DependencyDown(e.getMessage(), true);
-                    case SUSPECT -> suspects.add(p.task, e.getMessage());
-                    case EVENT -> eventFailed(p.task, e.getMessage());
+                Kind kind = IndexingFailures.classify(e);
+                if (kind == Kind.DEPENDENCY) {
+                    throw new DependencyDown(e.getMessage());
                 }
+                if (kind == Kind.REINITIALIZE) {
+                    throw DependencyDown.reinitialize(e.getMessage());
+                }
+                outcomes.failed(p.task, kind, e.getMessage());
             }
         }
-        suspects.settle();
+        outcomes.settle();
     }
 
     private static IndexPoint point(Task t) {
         return IndexPoint.of(t.eventId(), t.cameraId(), t.wallTime(), t.type(), t.classId(), t.episodeKey());
     }
 
-    /** 응답 벡터가 확인해 둔 차원과 다르면 임베딩 모델이 바뀐 것 — 이벤트 탓이 아니고 재구축 없이는 안 고쳐진다. */
+    private void noteModel(EmbeddingClient.Vectors v) {
+        if (v.model() != null && !v.model().isBlank()) {
+            textModel = v.model();
+        }
+    }
+
+    /** 응답 벡터가 확인해 둔 차원과 다르면 임베딩 모델이 바뀐 것 — 이벤트 탓이 아니다. 차원 불일치로 처리. */
     private float[] checkDim(float[] v) {
         if (v.length != textDim) {
-            disable("embedding text dim changed to " + v.length + " (collection expects " + textDim
-                    + ") — rebuild the index (rag_design 9.5)");
-            throw new DependencyDown("embedding dim changed", false);
+            throw DependencyDown.dimensionMismatch("embedding text dim changed to " + v.length
+                    + " (collection expects " + textDim + ")");
         }
         return v;
     }
@@ -385,29 +435,45 @@ public class IndexingWorker implements SmartLifecycle {
         }
     }
 
-    /** 의존 서비스 장애: 워커 전체가 쉰다(지수 backoff, 상한 retryMax). 연속 장애의 첫 번째만 WARN. */
-    private void pause(String reason) {
+    /** 의존 장애: 워커 전체가 쉰다(지수 backoff, 상한 retryMax). 연속 장애의 첫 번째만 WARN(logFirst 일 때). */
+    private void pause(String reason, boolean logFirst) {
         dependencyFailures++;
         Duration wait = backoff(dependencyFailures);
         pausedUntil = clock.instant().plus(wait);
-        if (dependencyFailures == 1) {
+        if (dependencyFailures == 1 && logFirst) {
             log.warn("RAG indexing paused: {} (retrying with backoff, events are not counted as failed)", reason);
         } else {
             log.debug("RAG indexing still paused ({}): {}, next try in {}", dependencyFailures, reason, wait);
         }
     }
 
-    private void resumed() {
+    /**
+     * 차원 불일치: 매번 ERROR, 장애처럼 쉬다가 연속 상한에 닿으면 RAG 를 끈다. 이벤트는 실패로 기록하지 않는다.
+     * 연속 횟수는 사이클이 정상으로 끝나야(IDLE / WORKED) 0 으로 돌아간다 — 초기화만 통과하고 임베딩에서 다시 어긋나는
+     * 서비스도 "연속" 으로 센다.
+     */
+    private void dimensionMismatch(String reason) {
+        dimensionMismatches++;
+        int max = properties.indexing().maxDimensionMismatches();
+        log.error("RAG embedding dimension mismatch ({}/{}): {} — fix the embedding model or rebuild the index"
+                + " (rag_design 9.5)", dimensionMismatches, max, reason);
+        if (dimensionMismatches >= max) {
+            status.disable("gave up after " + dimensionMismatches + " consecutive dimension mismatches: " + reason);
+            log.error("RAG disabled (server keeps running, events are still received and stay unindexed): {}",
+                    status.disabledReason());
+            return;
+        }
+        pause(reason, false);
+    }
+
+    /** 사이클이 정상으로 끝났다 — 장애·차원 불일치 연속 횟수를 지운다. */
+    private void healthy() {
         if (dependencyFailures > 0) {
             log.info("RAG indexing resumed after {} paused cycles", dependencyFailures);
         }
         dependencyFailures = 0;
+        dimensionMismatches = 0;
         pausedUntil = Instant.MIN;
-    }
-
-    private void disable(String reason) {
-        status.disable(reason);
-        log.error("RAG disabled (server keeps running, events are still received): {}", reason);
     }
 
     /** n 번째 실패의 대기: retryBase × 2^(n−1), 상한 retryMax. */
@@ -428,28 +494,48 @@ public class IndexingWorker implements SmartLifecycle {
     private record Prepared(Task task, Rendered rendered, long profileVersion) {
     }
 
-    /** 의존 서비스 장애로 이 사이클을 멈춘다. 이미 처리한 이벤트의 기록은 남는다. */
+    /** 의존 장애(또는 차원 불일치)로 이 사이클을 멈춘다. 이미 처리한 이벤트의 기록은 남는다. */
     private static final class DependencyDown extends RuntimeException {
 
         final boolean reinitialize;
+        final boolean dimensionMismatch;
 
-        DependencyDown(String message, boolean reinitialize) {
+        DependencyDown(String message) {
+            this(message, false, false);
+        }
+
+        private DependencyDown(String message, boolean reinitialize, boolean dimensionMismatch) {
             super(message, null, false, false);
             this.reinitialize = reinitialize;
+            this.dimensionMismatch = dimensionMismatch;
+        }
+
+        static DependencyDown reinitialize(String message) {
+            return new DependencyDown(message, true, false);
+        }
+
+        static DependencyDown dimensionMismatch(String message) {
+            return new DependencyDown(message, true, true);
         }
     }
 
     /**
-     * HTTP 500 판정: 같은 단계에서 이 사이클의 다른 이벤트가 성공했으면 서비스는 살아 있다 → 그 이벤트 탓(attempts + 1).
-     * 아무도 성공하지 못했으면 장애로 보고 attempts 를 올리지 않는다.
+     * 한 단계(임베딩 / Qdrant 쓰기)의 이벤트별 결과를 모았다가 판정한다:
+     * <ul>
+     *   <li>다른 이벤트가 성공했다 → 서비스는 살아 있다 → 실패한 이벤트들은 그 이벤트 탓(attempts + 1).</li>
+     *   <li>아무도 성공하지 못했고 2건 이상 실패 → 서비스 전체 문제 → 장애(세지 않음).</li>
+     *   <li>한 건뿐이고 실패 → 4xx·해석 불가면 그 이벤트 탓, 500 이면 비교할 대상이 없어 장애.</li>
+     * </ul>
      */
-    private final class Suspects {
+    private final class Outcomes {
 
         private final Map<Task, String> failed = new LinkedHashMap<>();
+        private boolean anySuspect;
         private boolean anySuccess;
 
-        void add(Task task, String error) {
+        void failed(Task task, Kind kind, String error) {
             failed.put(task, error);
+            anySuspect |= kind == Kind.SUSPECT;
         }
 
         void succeeded() {
@@ -460,8 +546,12 @@ public class IndexingWorker implements SmartLifecycle {
             if (failed.isEmpty()) {
                 return;
             }
-            if (!anySuccess) {
-                throw new DependencyDown(failed.values().iterator().next(), false);
+            String first = failed.values().iterator().next();
+            if (!anySuccess && failed.size() >= 2) {
+                throw new DependencyDown(first + " (all " + failed.size() + " events failed — service-wide problem)");
+            }
+            if (!anySuccess && anySuspect) {
+                throw new DependencyDown(first);
             }
             failed.forEach(IndexingWorker.this::eventFailed);
         }
