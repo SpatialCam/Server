@@ -1,9 +1,13 @@
 package com.spatialcam.server.search;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -23,7 +27,7 @@ import com.spatialcam.server.TestcontainersConfiguration;
 import com.spatialcam.server.search.EventIndexStore.Task;
 
 /**
- * 인덱싱 장부의 의미: 무엇이 "할 일" 로 나오는가(due), 성공·실패 기록이 그것을 어떻게 바꾸는가.
+ * 인덱싱 장부의 의미: 무엇이 "할 일" 로 나오는가(due), 성공·실패·리셋 기록이 그것을 어떻게 바꾸는가.
  * due 는 카메라 범위가 없는 전역 질의라 다른 테스트의 이벤트와 섞이지 않게 <b>테스트마다 새 스키마</b>(최신까지 migrate)에서
  * store 를 직접 만든다. 컨테이너는 Spring 테스트 컨텍스트의 것을 같이 쓴다.
  */
@@ -80,6 +84,7 @@ class EventIndexStoreTests {
         assertThat(fall.needsImage()).isFalse();        // 클립 없음
         assertThat(fall.pointExists()).isFalse();
         assertThat(fall.textHash()).isNull();
+        assertThat(fall.textGeneration()).isZero();
         assertThat(fall.attempts()).isZero();
         assertThat(count()).isZero();                   // due 는 읽기만 한다
 
@@ -107,7 +112,7 @@ class EventIndexStoreTests {
         event("e-1", 2, T0.minusSeconds(10));
         clip("e-1", "keyframes/e-1.jpg");
 
-        assertThat(store.markTextIndexed("e-1", "hash-1", 4, "e5-small", T0)).isTrue();
+        assertThat(store.markTextIndexed("e-1", "hash-1", 4, "e5-small", 0, T0)).isTrue();
 
         Task left = store.due(T0, 10).get(0);
         assertThat(left.needsText()).isFalse();
@@ -126,8 +131,12 @@ class EventIndexStoreTests {
         assertThat(row.get("image_indexed_at")).isNotNull();
     }
 
+    /**
+     * 리뷰 must-fix: image 가 먼저 upsert 로 포인트를 만들면, 다음 text 쓰기는 update_vectors 여야 한다. pointExists 를
+     * text_hash 로만 판단하면 text 가 upsert(전체 교체)로 frame 벡터를 지우고, 장부에는 image_indexed_at 이 남아 다시 안 쓴다.
+     */
     @Test
-    void imageBeforeTextKeepsTheTextWorkAndThePointUncreated() {
+    void imageFirstMeansTheTextWriteMustNotReplaceThePoint() {
         event("e-1", 2, T0.minusSeconds(10));
         clip("e-1", "keyframes/e-1.jpg");
 
@@ -136,7 +145,59 @@ class EventIndexStoreTests {
         Task left = store.due(T0, 10).get(0);
         assertThat(left.needsText()).isTrue();
         assertThat(left.needsImage()).isFalse();
-        assertThat(left.pointExists()).isFalse();       // 포인트 존재 판단은 text_hash 로만
+        assertThat(left.pointExists()).isTrue();        // image 가 만든 포인트 → text 는 update_vectors
+        assertThat(left.textHash()).isNull();
+
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", left.textGeneration(), T0.plusSeconds(1));
+        assertThat(store.due(T0.plusSeconds(1), 10)).isEmpty();
+        assertThat(row("e-1").get("image_indexed_at")).isNotNull();   // image 기록은 그대로
+    }
+
+    @Test
+    void invalidatedTextIsDueAgainOnTheExistingPoint() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
+
+        tagEdited("e-1");                               // 6-3 태그 수정이 할 일 (지금은 SQL 로 흉내)
+
+        Task again = store.due(T0, 10).get(0);
+        assertThat(again.needsText()).isTrue();
+        assertThat(again.pointExists()).isTrue();       // hash 는 남아 있다 → update_vectors
+        assertThat(again.textHash()).isEqualTo("hash-1");
+        assertThat(again.textGeneration()).isEqualTo(1);
+    }
+
+    /** 리뷰 #2: 렌더링 중 태그가 고쳐지면 워커의 옛 결과가 "인덱싱됨" 으로 덮지 못한다. */
+    @Test
+    void staleRenderCannotOverwriteATagEditMadeMeanwhile() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
+        tagEdited("e-1");
+        Task task = store.due(T0, 10).get(0);           // 세대 1 로 렌더링 시작
+
+        tagEdited("e-1");                               // 그 사이 다시 수정 → 세대 2
+
+        assertThat(store.markTextIndexed("e-1", "hash-old", 0, "e5-small", task.textGeneration(), T0)).isFalse();
+        Task again = store.due(T0, 10).get(0);
+        assertThat(again.needsText()).isTrue();
+        assertThat(again.textGeneration()).isEqualTo(2);
+        assertThat(row("e-1")).containsEntry("text_hash", "hash-1");    // 옛 결과로 바뀌지 않음
+
+        assertThat(store.markTextIndexed("e-1", "hash-2", 0, "e5-small", again.textGeneration(), T0)).isTrue();
+        assertThat(store.due(T0, 10)).isEmpty();
+    }
+
+    /** 장부 행이 생기기 전(첫 인덱싱 중)에 태그가 고쳐져도 같다 — 태그 수정은 행을 세대 1 로 만든다. */
+    @Test
+    void tagEditBeforeTheFirstRecordAlsoWins() {
+        event("e-1", 2, T0.minusSeconds(10));
+        Task task = store.due(T0, 10).get(0);
+        assertThat(task.textGeneration()).isZero();
+
+        tagEdited("e-1");
+
+        assertThat(store.markTextIndexed("e-1", "hash-old", 0, "e5-small", task.textGeneration(), T0)).isFalse();
+        assertThat(store.due(T0, 10).get(0).textGeneration()).isEqualTo(1);
     }
 
     @Test
@@ -144,7 +205,7 @@ class EventIndexStoreTests {
         event("e-1", 2, T0.minusSeconds(10));
         Instant retry = T0.plus(Duration.ofSeconds(30));
 
-        assertThat(store.recordFailure("e-1", "embedding 503", retry)).isTrue();   // 행이 없어도 만든다
+        assertThat(store.recordFailure("e-1", "EmbeddingUnavailable 503", retry)).isTrue();   // 행이 없어도 만든다
 
         assertThat(store.due(T0, 10)).isEmpty();                                   // backoff 중
         assertThat(store.due(retry.minusMillis(1), 10)).isEmpty();
@@ -152,10 +213,10 @@ class EventIndexStoreTests {
         assertThat(again.attempts()).isEqualTo(1);
         assertThat(again.needsText()).isTrue();
 
-        store.recordFailure("e-1", "qdrant timeout", retry.plusSeconds(60));
-        assertThat(row("e-1")).containsEntry("attempts", 2).containsEntry("last_error", "qdrant timeout");
+        store.recordFailure("e-1", "ResourceAccessException", retry.plusSeconds(60));
+        assertThat(row("e-1")).containsEntry("attempts", 2).containsEntry("last_error", "ResourceAccessException");
 
-        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", retry.plusSeconds(60));
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, retry.plusSeconds(60));
         assertThat(row("e-1")).containsEntry("attempts", 0).containsEntry("next_attempt_at", null)
                 .containsEntry("last_error", null);
     }
@@ -164,9 +225,9 @@ class EventIndexStoreTests {
     void failureAfterSuccessKeepsTheIndexedState() {
         event("e-1", 2, T0.minusSeconds(10));
         clip("e-1", "keyframes/e-1.jpg");
-        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", T0);
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
 
-        store.recordFailure("e-1", "image decode", T0.plusSeconds(30));            // 이미지 작업 실패
+        store.recordFailure("e-1", "ImageDecode 422", T0.plusSeconds(30));         // 이미지 작업 실패
 
         Task left = store.due(T0.plusSeconds(30), 10).get(0);
         assertThat(left.needsText()).isFalse();
@@ -175,12 +236,37 @@ class EventIndexStoreTests {
         assertThat(left.attempts()).isEqualTo(1);
     }
 
+    /** 리뷰 #4: Qdrant 에서 포인트가 사라졌으면 기록을 비워 upsert 로 다시 만든다(update_vectors 404 무한 backoff 방지). */
+    @Test
+    void resetPointMakesBothVectorsDueForAFreshUpsert() {
+        event("e-1", 2, T0.minusSeconds(10));
+        clip("e-1", "keyframes/e-1.jpg");
+        store.markTextIndexed("e-1", "hash-1", 3, "e5-small", 0, T0);
+        store.markImageIndexed("e-1", "clip-ko", T0);
+        tagEdited("e-1");
+        store.recordFailure("e-1", "QdrantNotFound 404", T0.plusSeconds(600));
+
+        assertThat(store.resetPoint("e-1")).isTrue();
+
+        Task fresh = store.due(T0, 10).get(0);                                     // backoff 도 풀림
+        assertThat(fresh.needsText()).isTrue();
+        assertThat(fresh.needsImage()).isTrue();
+        assertThat(fresh.pointExists()).isFalse();
+        assertThat(fresh.textHash()).isNull();
+        assertThat(fresh.attempts()).isZero();
+        assertThat(fresh.textGeneration()).isEqualTo(1);                           // 세대는 유지
+        assertThat(row("e-1")).containsEntry("text_profile_version", null).containsEntry("text_model", null)
+                .containsEntry("image_model", null).containsEntry("last_error", null);
+
+        assertThat(store.resetPoint("no-row")).isFalse();
+    }
+
     @Test
     void markingTheSameResultTwiceKeepsOneRow() {
         event("e-1", 2, T0.minusSeconds(10));
 
-        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", T0);
-        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", T0);
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
 
         assertThat(count()).isEqualTo(1);
         assertThat(store.due(T0, 10)).isEmpty();
@@ -188,19 +274,46 @@ class EventIndexStoreTests {
 
     @Test
     void writesForAVanishedEventAreNoOps() {
-        assertThat(store.markTextIndexed("gone", "h", 0, "m", T0)).isFalse();
+        assertThat(store.markTextIndexed("gone", "h", 0, "m", 0, T0)).isFalse();
         assertThat(store.markImageIndexed("gone", "m", T0)).isFalse();
         assertThat(store.recordFailure("gone", "x", T0)).isFalse();
         assertThat(count()).isZero();
     }
 
+    /** 리뷰 #5: 제어 문자(특히 NUL — Postgres text 에 못 넣어 실패 기록 자체가 깨짐)를 지우고 길이를 자른다. */
     @Test
-    void longErrorsAreTruncated() {
+    void errorsAreStrippedOfControlCharactersAndTruncated() {
         event("e-1", 2, T0.minusSeconds(10));
 
-        store.recordFailure("e-1", "x".repeat(5000), T0);
+        assertThat(store.recordFailure("e-1", "Bad\u0000Request\n422\tx", T0)).isTrue();
+        assertThat(row("e-1")).containsEntry("last_error", "Bad Request 422 x");
 
+        store.recordFailure("e-1", "x".repeat(5000), T0);
         assertThat((String) row("e-1").get("last_error")).hasSize(JdbcEventIndexStore.MAX_ERROR_LENGTH);
+
+        // 자르는 자리가 surrogate pair 한가운데면 반쪽을 남기지 않는다
+        String cut = JdbcEventIndexStore.sanitize("x".repeat(JdbcEventIndexStore.MAX_ERROR_LENGTH - 1) + "😀tail");
+        assertThat(cut).hasSize(JdbcEventIndexStore.MAX_ERROR_LENGTH - 1).doesNotContain("\uD83D");
+    }
+
+    @Test
+    void failureNeedsANextAttemptTime() {
+        event("e-1", 2, T0.minusSeconds(10));
+
+        assertThatThrownBy(() -> store.recordFailure("e-1", "x", null)).isInstanceOf(NullPointerException.class);
+        assertThat(count()).isZero();
+    }
+
+    /** 6-3 태그 수정이 할 일: text 만 무효화 + 세대 +1, 행이 없으면 세대 1 로 만든다. */
+    private void tagEdited(String eventId) {
+        db.sql("""
+                        insert into event_index (event_id, text_generation) values (:id, 1)
+                        on conflict (event_id) do update set
+                            text_indexed_at = null,
+                            text_generation = event_index.text_generation + 1
+                        """)
+                .param("id", eventId)
+                .update();
     }
 
     private void event(String id, int type, Instant wallTime) {
@@ -210,7 +323,7 @@ class EventIndexStoreTests {
                         """)
                 .param("id", id)
                 .param("type", type)
-                .param("wall", java.time.OffsetDateTime.ofInstant(wallTime, java.time.ZoneOffset.UTC))
+                .param("wall", OffsetDateTime.ofInstant(wallTime, ZoneOffset.UTC))
                 .update();
     }
 
@@ -221,7 +334,7 @@ class EventIndexStoreTests {
                         """)
                 .param("id", eventId)
                 .param("key", "clips/" + eventId + ".mp4")
-                .param("keyframe", keyframeKey, java.sql.Types.VARCHAR)
+                .param("keyframe", keyframeKey, Types.VARCHAR)
                 .update();
     }
 

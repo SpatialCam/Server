@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Objects;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -16,6 +17,7 @@ import lombok.RequiredArgsConstructor;
 /**
  * Postgres 구현. 쓰기는 모두 한 문장(auto-commit) — {@code insert … select … where exists(events) on conflict do update}.
  * 이벤트가 사라졌으면(삭제 → 장부 행도 cascade) 아무 행도 넣지 않아 FK 오류 없이 false 를 돌려준다.
+ * 호출 계약(단일 스레드 워커, 기록 순서, 오류 내용)은 {@link EventIndexStore} 참고.
  */
 @Repository
 @RequiredArgsConstructor
@@ -28,13 +30,15 @@ public class JdbcEventIndexStore implements EventIndexStore {
      * events 에서 출발한다: 장부 행이 없는 이벤트(x.event_id is null)도 대상이어야 하기 때문이다(V10 주석 — backfill 없음).
      * 클립(대표 프레임)은 메타보다 먼저 와도 되므로 clips 와는 left join — 이미지 작업은 keyframe_key 가 있을 때만.
      * 숫자 1·2·3 = proto EventType LOITERING / FALL / TRANSIT (UNKNOWN_DETECTED·모르는 값은 렌더링할 의미가 없다, 4절).
+     * point_exists: text 와 image 중 먼저 성공한 쪽이 upsert 로 포인트를 만든다 → 어느 쪽이든 기록이 있으면 포인트가 있다.
+     *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
      */
     private static final String DUE = """
             select e.event_id, e.camera_id, e.type, e.wall_time,
                    (x.text_indexed_at is null) as needs_text,
                    (c.keyframe_key is not null and x.image_indexed_at is null) as needs_image,
-                   (x.text_hash is not null) as point_exists,
-                   x.text_hash, c.keyframe_key,
+                   (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
+                   x.text_hash, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,
                    coalesce(x.attempts, 0) as attempts
             from events e
             left join event_index x on x.event_id = e.event_id
@@ -47,9 +51,10 @@ public class JdbcEventIndexStore implements EventIndexStore {
             limit :limit
             """;
 
+    /** 세대가 같을 때만 갱신(on conflict … where) — 렌더링 중 태그가 바뀌었으면 0행 → false. */
     private static final String MARK_TEXT = """
-            insert into event_index (event_id, text_hash, text_profile_version, text_model, text_indexed_at)
-            select :eventId, :hash, :version, :model, :at
+            insert into event_index (event_id, text_hash, text_profile_version, text_model, text_indexed_at, text_generation)
+            select :eventId, :hash, :version, :model, :at, :generation
             where exists (select 1 from events where event_id = :eventId)
             on conflict (event_id) do update set
                 text_hash            = excluded.text_hash,
@@ -59,6 +64,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 attempts             = 0,
                 next_attempt_at      = null,
                 last_error           = null
+            where event_index.text_generation = excluded.text_generation
             """;
 
     private static final String MARK_IMAGE = """
@@ -83,12 +89,27 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 last_error      = excluded.last_error
             """;
 
+    /** text·image 기록을 같이 비운다 — CHECK(인덱싱됨 ⇒ hash/version/model)를 지키도록 indexed_at 과 근거 컬럼을 함께. */
+    private static final String RESET_POINT = """
+            update event_index set
+                text_hash            = null,
+                text_profile_version = null,
+                text_model           = null,
+                text_indexed_at      = null,
+                image_model          = null,
+                image_indexed_at     = null,
+                attempts             = 0,
+                next_attempt_at      = null,
+                last_error           = null
+            where event_id = :eventId
+            """;
+
     private final JdbcClient jdbc;
 
     @Override
     public List<Task> due(Instant now, int limit) {
         return jdbc.sql(DUE)
-                .param("now", timestamp(now), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("now", timestamp(Objects.requireNonNull(now, "now")), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("limit", limit)
                 .query((rs, n) -> new Task(
                         rs.getString("event_id"),
@@ -99,49 +120,72 @@ public class JdbcEventIndexStore implements EventIndexStore {
                         rs.getBoolean("needs_image"),
                         rs.getBoolean("point_exists"),
                         rs.getString("text_hash"),
+                        rs.getLong("text_generation"),
                         rs.getString("keyframe_key"),
                         rs.getInt("attempts")))
                 .list();
     }
 
     @Override
-    public boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel, Instant at) {
+    public boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel,
+                                   long expectedGeneration, Instant at) {
         return jdbc.sql(MARK_TEXT)
-                .param("eventId", eventId)
-                .param("hash", textHash)
+                .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("hash", Objects.requireNonNull(textHash, "textHash"))
                 .param("version", profileVersion)
-                .param("model", textModel)
-                .param("at", timestamp(at), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("model", Objects.requireNonNull(textModel, "textModel"))
+                .param("generation", expectedGeneration)
+                .param("at", timestamp(Objects.requireNonNull(at, "at")), Types.TIMESTAMP_WITH_TIMEZONE)
                 .update() == 1;
     }
 
     @Override
     public boolean markImageIndexed(String eventId, String imageModel, Instant at) {
         return jdbc.sql(MARK_IMAGE)
-                .param("eventId", eventId)
-                .param("model", imageModel)
-                .param("at", timestamp(at), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("model", Objects.requireNonNull(imageModel, "imageModel"))
+                .param("at", timestamp(Objects.requireNonNull(at, "at")), Types.TIMESTAMP_WITH_TIMEZONE)
                 .update() == 1;
     }
 
     @Override
     public boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
         return jdbc.sql(FAILURE)
-                .param("eventId", eventId)
-                .param("next", timestamp(nextAttemptAt), Types.TIMESTAMP_WITH_TIMEZONE)
-                .param("error", truncate(error), Types.VARCHAR)
+                .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("next", timestamp(Objects.requireNonNull(nextAttemptAt, "nextAttemptAt")),
+                        Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("error", sanitize(error), Types.VARCHAR)
                 .update() == 1;
     }
 
-    static String truncate(String error) {
-        if (error == null || error.length() <= MAX_ERROR_LENGTH) {
-            return error;
+    @Override
+    public boolean resetPoint(String eventId) {
+        return jdbc.sql(RESET_POINT)
+                .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .update() == 1;
+    }
+
+    /**
+     * 장부에 넣을 오류 요약: 제어 문자(줄바꿈·탭·NUL 등)를 공백으로 — 특히 NUL 은 Postgres text 에 넣을 수 없어 실패 기록
+     * 자체가 실패한다. 그다음 {@value #MAX_ERROR_LENGTH}자로 자르되 surrogate pair 를 반으로 가르지 않는다.
+     */
+    static String sanitize(String error) {
+        if (error == null) {
+            return null;
         }
-        return error.substring(0, MAX_ERROR_LENGTH);
+        StringBuilder b = new StringBuilder(Math.min(error.length(), MAX_ERROR_LENGTH));
+        for (int i = 0; i < error.length() && b.length() < MAX_ERROR_LENGTH; i++) {
+            char c = error.charAt(i);
+            b.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        if (b.length() == MAX_ERROR_LENGTH && Character.isHighSurrogate(b.charAt(b.length() - 1))) {
+            b.setLength(b.length() - 1);
+        }
+        return b.toString();
     }
 
     private static OffsetDateTime timestamp(Instant t) {
-        return t == null ? null : OffsetDateTime.ofInstant(t, ZoneOffset.UTC);
+        return OffsetDateTime.ofInstant(t, ZoneOffset.UTC);
     }
 
     private static Instant instant(ResultSet rs, String column) throws SQLException {

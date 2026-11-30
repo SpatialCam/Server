@@ -50,8 +50,14 @@ class EventIndexMigrationTests {
                             insert into %s.event_index (event_id, text_hash, text_profile_version, text_model, text_indexed_at)
                             values ('e-old', 'h', 0, 'm', now()), ('e-other', null, null, null, null)
                             """.formatted(schema)).update();
-            assertThat(jdbc.sql("select attempts from %s.event_index where event_id = 'e-other'".formatted(schema))
-                    .query(Integer.class).single()).isZero();   // 기본값 0
+            assertThat(jdbc.sql("""
+                            select attempts = 0 and text_generation = 0 from %s.event_index where event_id = 'e-other'
+                            """.formatted(schema)).query(Boolean.class).single()).isTrue();   // 기본값 0
+            // FK 이름은 V9(event_participants_event_fk)와 같은 규칙으로 명시
+            assertThat(jdbc.sql("""
+                            select count(*) from pg_constraint c join pg_namespace n on n.oid = c.connamespace
+                            where n.nspname = ? and c.conname = 'event_index_event_fk' and c.contype = 'f'
+                            """).param(schema).query(Integer.class).single()).isEqualTo(1);
 
             // 이벤트를 지우면 장부 행도 (on delete cascade)
             jdbc.sql("delete from %s.events where event_id = 'e-old'".formatted(schema)).update();
@@ -87,9 +93,12 @@ class EventIndexMigrationTests {
             assertThatThrownBy(() -> jdbc.sql("""
                             insert into %s.event_index (event_id, image_indexed_at) values ('e-1', now())
                             """.formatted(schema)).update()).isInstanceOf(DataIntegrityViolationException.class);
-            // 음수 attempts → 거부
+            // 음수 attempts / 음수 세대 → 거부
             assertThatThrownBy(() -> jdbc.sql("""
                             insert into %s.event_index (event_id, attempts) values ('e-1', -1)
+                            """.formatted(schema)).update()).isInstanceOf(DataIntegrityViolationException.class);
+            assertThatThrownBy(() -> jdbc.sql("""
+                            insert into %s.event_index (event_id, text_generation) values ('e-1', -1)
                             """.formatted(schema)).update()).isInstanceOf(DataIntegrityViolationException.class);
 
             // hash 만 있고 indexed_at 이 null = "포인트는 있고 다시 써야 함"(태그 수정 후) — 허용

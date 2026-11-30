@@ -6,29 +6,51 @@ import java.util.List;
 /**
  * RAG 인덱싱 장부(V10 {@code event_index}) 포트. 인덱싱 워커만 쓴다 — 수신 경로(이벤트·클립)는 이 장부를 모른다.
  *
- * <p>순서 규칙(rag_design 9.3): 워커는 <b>Qdrant 쓰기가 성공한 뒤에</b> {@link #markTextIndexed} / {@link #markImageIndexed}
- * 를 부른다. 그래서 장부의 "인덱싱됨" 은 항상 Qdrant 에 실제로 있는 것보다 늦거나 같다(앞서지 않는다).
+ * <h2>호출 계약 (워커, rag_design 9.3)</h2>
+ * <ul>
+ *   <li><b>단일 스레드</b>: 이 장부의 쓰기는 인덱싱 워커 스레드 하나만 부른다. AFTER_COMMIT 알림(EventRecorded·ClipStored)은
+ *       워커를 깨우기만 하고 직접 쓰지 않는다. 같은 이벤트를 두 스레드가 동시에 처리하는 경우를 막는 장치는 여기에 없다
+ *       (6-3 의 태그 수정만 예외 — 세대 번호로 보호, 아래).</li>
+ *   <li><b>순서</b>: Qdrant 쓰기가 성공한 뒤에 {@link #markTextIndexed} / {@link #markImageIndexed}. 그래서 장부의 "인덱싱됨" 은
+ *       Qdrant 에 실제로 있는 것보다 앞서지 않는다.</li>
+ *   <li><b>한 처리 안에서 text 와 image 결과가 갈리면</b> 성공 기록을 먼저, 실패 기록({@link #recordFailure})을 나중에 쓴다.
+ *       성공 기록은 backoff 를 지우므로, 반대 순서면 한쪽 성공이 다른 쪽 실패의 backoff 를 지운다.</li>
+ *   <li><b>프로필 version 은 렌더링 전에</b> 읽는다(camera_profile_versions). 렌더링 중 이름이 바뀌면 옛 version 이 기록돼 다음
+ *       sweep(6-3, version 비교)이 다시 렌더링한다 — 렌더링 후에 읽으면 새 version 으로 옛 문장이 기록돼 영영 안 고쳐진다.</li>
+ *   <li><b>포인트가 Qdrant 에 없다는 응답</b>(update_vectors 404 등 — Qdrant 볼륨 유실, 재구축, 6-3 숨김 해제)이면
+ *       {@link #resetPoint} 후 다음 sweep 에서 upsert 로 다시 만든다. 그냥 실패로 두면 무한 backoff 가 된다.</li>
+ *   <li><b>오류 기록</b>에는 상태 코드와 예외 클래스명만 넣는다. 응답 본문을 넣지 않는다 — 임베딩 서비스의 검증 오류(422)는
+ *       입력 문장을 그대로 되돌려 주므로 이벤트 문장(이름 포함)이 장부에 남는다(rag_design 12절).</li>
+ *   <li>영구 실패(깨진 대표 프레임 등)는 지금 상한 backoff 로 계속 재시도한다 — 최대 시도 횟수는 단위 5 에서 정한다.</li>
+ * </ul>
+ *
+ * <h2>태그 수정과의 경합 (세대 번호)</h2>
+ * 워커가 옛 태그로 렌더링하는 사이 6-3 태그 수정이 {@code text_indexed_at = null} 로 만들면, 워커의 성공 기록이 그것을 다시
+ * "인덱싱됨" 으로 덮어 새 태그가 영영 임베딩되지 않는다(lost update). 그래서 태그 수정은 {@code text_generation} 을 +1 하고
+ * (행이 없으면 세대 1 로 만든다), 워커는 {@link #due} 의 {@link Task#textGeneration()} 을 {@link #markTextIndexed} 에 그대로
+ * 돌려준다. 세대가 다르면 기록하지 않고 false — 다음 sweep 이 새 태그로 다시 한다(Qdrant 쓰기는 멱등).
  */
 public interface EventIndexStore {
 
     /**
      * 할 일이 있는 이벤트 하나.
      *
-     * @param eventId     이벤트 id
-     * @param cameraId    카메라 id (Qdrant payload)
-     * @param type        proto EventType 숫자
-     * @param wallTime    발생 시각
-     * @param needsText   text 벡터를 (다시) 써야 함 — 장부 행이 없거나 text_indexed_at 이 null
-     * @param needsImage  대표 프레임이 있는데 이미지 벡터를 아직 안 씀
-     * @param pointExists Qdrant 포인트가 이미 있음(최초 upsert 성공 = text_hash 있음) → upsert 대신 update_vectors 로
-     *                    써야 다른 벡터가 지워지지 않는다(7절)
-     * @param textHash    마지막으로 쓴 문장의 hash (없으면 null) — 다시 렌더링한 결과와 같으면 재임베딩 생략
-     * @param keyframeKey 대표 프레임 오브젝트 키 (없으면 null)
-     * @param attempts    지금까지 연속 실패 횟수 — 다음 backoff 계산용
+     * @param eventId        이벤트 id
+     * @param cameraId       카메라 id (Qdrant payload)
+     * @param type           proto EventType 숫자
+     * @param wallTime       발생 시각
+     * @param needsText      text 벡터를 (다시) 써야 함 — 장부 행이 없거나 text_indexed_at 이 null
+     * @param needsImage     대표 프레임이 있는데 이미지 벡터를 아직 안 씀
+     * @param pointExists    Qdrant 포인트가 이미 있음(text 나 image 중 하나라도 쓴 적 있음) → upsert 대신 update_vectors 로
+     *                       써야 다른 벡터가 지워지지 않는다(7절). false 면 upsert 로 포인트를 만든다
+     * @param textHash       마지막으로 쓴 문장의 hash (없으면 null) — 다시 렌더링한 결과와 같으면 재임베딩 생략
+     * @param textGeneration 지금 문장 입력의 세대 — {@link #markTextIndexed} 에 그대로 돌려줄 값 (행이 없으면 0)
+     * @param keyframeKey    대표 프레임 오브젝트 키 (없으면 null)
+     * @param attempts       지금까지 연속 실패 횟수 — 다음 backoff 계산용
      */
     record Task(String eventId, String cameraId, int type, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
-                String textHash, String keyframeKey, int attempts) {
+                String textHash, long textGeneration, String keyframeKey, int attempts) {
     }
 
     /**
@@ -42,22 +64,32 @@ public interface EventIndexStore {
 
     /**
      * text 벡터를 Qdrant 에 쓴 뒤 호출. 장부 행이 없으면 만든다. 성공이므로 실패 상태(attempts 등)를 지운다.
-     * 이벤트가 그 사이 지워졌으면 아무것도 하지 않는다.
      *
-     * @param profileVersion 렌더링 당시 그 카메라의 camera_profile_versions.version (없으면 0)
-     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     * @param profileVersion     렌더링 <b>전에</b> 읽은 그 카메라의 camera_profile_versions.version (없으면 0)
+     * @param expectedGeneration 이 렌더링의 입력이 된 {@link Task#textGeneration()}
+     * @return 기록했으면 true. false = 그 사이 태그가 바뀌었거나(세대 불일치) 이벤트가 사라짐 — 어느 쪽이든 "인덱싱됨" 이 아니고
+     *         워커는 다음 sweep 에 맡긴다
      */
-    boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel, Instant at);
+    boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel,
+                            long expectedGeneration, Instant at);
 
-    /** 이미지 벡터를 Qdrant 에 쓴 뒤 호출. 나머지는 {@link #markTextIndexed} 와 같다. */
+    /** 이미지 벡터를 Qdrant 에 쓴 뒤 호출. 실패 상태를 지운다. 이벤트가 사라졌으면 false. */
     boolean markImageIndexed(String eventId, String imageModel, Instant at);
 
     /**
-     * 실패 기록: attempts 1 증가, 다음 시도 시각, 오류 요약(길이 제한). 성공한 상태(hash·indexed_at)는 건드리지 않는다.
+     * 실패 기록: attempts 1 증가, 다음 시도 시각, 오류 요약. 성공한 상태(hash·indexed_at)는 건드리지 않는다.
      *
-     * @param error         진단용 요약 — 검색어·문장 원문을 넣지 말 것(rag_design 12절)
-     * @param nextAttemptAt 이 시각 전에는 {@link #due} 에 나오지 않는다
+     * @param error         상태 코드·예외 클래스명만 (응답 본문 금지 — 위 계약). 제어 문자는 지우고 길이는 자른다
+     * @param nextAttemptAt 이 시각 전에는 {@link #due} 에 나오지 않는다 (null 불가)
      * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
      */
     boolean recordFailure(String eventId, String error, Instant nextAttemptAt);
+
+    /**
+     * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태를 함께 비운다 → 다음 {@link #due} 에서
+     * needsText·needsImage 가 다시 나오고 pointExists = false(upsert 로 다시 만든다). 세대 번호는 유지한다.
+     *
+     * @return 장부 행이 있었으면 true
+     */
+    boolean resetPoint(String eventId);
 }
