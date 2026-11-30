@@ -60,6 +60,8 @@ dependencies {
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
 	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testImplementation 'org.testcontainers:testcontainers-postgresql'
+	// RAG 벡터 DB(Qdrant) 통합 테스트 — QdrantClient 테스트 클래스에서만 컨테이너를 띄운다
+	testImplementation 'org.testcontainers:testcontainers-qdrant'
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-security-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
