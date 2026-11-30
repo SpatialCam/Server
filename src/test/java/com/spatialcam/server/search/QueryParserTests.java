@@ -403,6 +403,22 @@ class QueryParserTests {
         assertThat(parser.parse("어제나간 사람", REF).text()).isEqualTo("나간 사람");
     }
 
+    /** 이름이 될 수 없는 접속어(그리고·또는·및·아니면·혹은)는 떨어져 있어도 지운다. 이름일 수 있는 것은 붙은 경우만(위 테스트). */
+    @Test
+    void functionWordConnectivesAreRemovedEvenWhenStandalone() {
+        assertThat(parser.parse("어제 그리고 오늘", REF).filterOnly()).isTrue();
+        assertThat(parser.parse("어제 또는 그제", REF).filterOnly()).isTrue();
+        assertThat(parser.parse("어제 아니면 오늘", REF).filterOnly()).isTrue();
+        assertThat(parser.parse("넘어진 사람 및 쓰러진 사람", REF).text()).isEqualTo("넘어진 사람 쓰러진 사람");
+        assertThat(parser.parse("그리고는 나갔다", REF).text()).isEqualTo("그리고는 나갔다");   // 낱말 전체가 같을 때만
+    }
+
+    @Test
+    void lastNightGuardsAgainstChestnutColorSymmetrically() {
+        assertThat(parser.parse("간밤색 옷", REF).hasTimeCondition()).isFalse();
+        assertThat(parser.parse("어젯밤색 옷", REF).hasDateRange()).isFalse();
+    }
+
     private static OffsetDateTime kst(String day) {
         return OffsetDateTime.parse(day + "T00:00:00+09:00");
     }

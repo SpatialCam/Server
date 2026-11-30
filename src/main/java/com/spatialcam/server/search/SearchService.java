@@ -81,15 +81,19 @@ public class SearchService {
     private final RagProperties properties;
     private final ObjectProvider<EmbeddingClient> embedding;
     private final ObjectProvider<QdrantClient> qdrant;
+    /** 관찰용(로그)만 — 검색을 막는 데 쓰지 않는다. */
+    private final ObjectProvider<RagStatus> status;
 
     public SearchService(QueryParser parser, SearchStore store, EventFeedService feed, RagProperties properties,
-                         ObjectProvider<EmbeddingClient> embedding, ObjectProvider<QdrantClient> qdrant) {
+                         ObjectProvider<EmbeddingClient> embedding, ObjectProvider<QdrantClient> qdrant,
+                         ObjectProvider<RagStatus> status) {
         this.parser = parser;
         this.store = store;
         this.feed = feed;
         this.properties = properties;
         this.embedding = embedding;
         this.qdrant = qdrant;
+        this.status = status;
     }
 
     /**
@@ -116,9 +120,11 @@ public class SearchService {
             items = semantic(ownerId, cameras, parsed);
         }
 
-        log.info("search: length={} dateRange={} hours={} semantic={} cameras={} results={} took={}ms",
+        RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
+        log.info("search: length={} dateRange={} hours={} semantic={} cameras={} results={} indexer={} took={}ms",
                 q.codePointCount(0, q.length()), parsed.hasDateRange(), parsed.hoursKst() != null,
-                !parsed.filterOnly(), cameras.size(), items.size(), (System.nanoTime() - started) / 1_000_000);
+                !parsed.filterOnly(), cameras.size(), items.size(), indexer == null ? "none" : indexer.state(),
+                (System.nanoTime() - started) / 1_000_000);
         return new Result(parsed, items.isEmpty(), items);
     }
 
@@ -156,17 +162,68 @@ public class SearchService {
                 parsed.to() == null ? null : parsed.to().toEpochMilli(),
                 parsed.hoursKst(), null);
         List<List<ScoredPoint>> signals;
+        Integer queryDim = null;
         try {
             float[] vector = embedding.getObject().embedQuery(parsed.text());   // 질의 경로 timeout(1.5 s)
+            queryDim = vector.length;
             signals = qdrant.getObject().queryBatch(List.of(
                     new VectorQuery(QdrantClient.TEXT, vector, filter, CANDIDATES)));
         } catch (RagDependencyException e) {
-            // 메시지는 서비스·작업·상태 코드뿐(RagDependencyException 규칙) — 로그로만, 응답은 고정 문구
-            log.warn("search unavailable: {}", e.getMessage());
+            failures.failed(e, queryDim);
             throw new SearchUnavailableException(SearchUnavailableException.Kind.UNAVAILABLE, UNAVAILABLE_DETAIL);
         }
+        failures.succeeded();
         return present(ownerId, fold(fuse(List.of(QdrantClient.TEXT), signals)));
     }
+
+    /**
+     * 의미 검색의 의존 실패 로그(응답은 항상 503 search-unavailable 고정 문구). 장애 동안 요청마다 로그가 넘치지 않게 연속 실패의
+     * 첫 번째만 WARN(일시 장애) 또는 ERROR(요청 거부)로 남기고, 이후는 DEBUG 로 세다가 {@value #FAILURE_SUMMARY_EVERY}번째마다
+     * 요약, 다음 성공에서 INFO 1회로 회복을 알린다. 메시지는 RagDependencyException 의 서비스·작업·상태 코드뿐 — 질의 원문 없음.
+     *
+     * <p>요청 거부(HTTP 4xx, 404·408·429 제외)는 서비스 장애가 아니라 우리 쪽 문제일 가능성이 크다(질의 벡터 차원 ≠ 컬렉션,
+     * 필터 JSON 오류, text 벡터가 없는 예전 컬렉션) → ERROR 로 올리고 질의 벡터 차원(사용자 데이터 아님)을 같이 남긴다.
+     * 404(컬렉션·alias 없음), 408·429, 5xx, IO 는 일시 장애로 본다.
+     */
+    final class FailureLog {
+
+        private final java.util.concurrent.atomic.AtomicInteger outages = new java.util.concurrent.atomic.AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicInteger rejections = new java.util.concurrent.atomic.AtomicInteger();
+
+        void failed(RagDependencyException e, Integer queryDim) {
+            boolean rejected = e.reason() == RagDependencyException.Reason.HTTP_STATUS && e.status() != null
+                    && e.status() >= 400 && e.status() < 500
+                    && e.status() != 404 && e.status() != 408 && e.status() != 429;
+            if (rejected) {
+                int n = rejections.incrementAndGet();
+                if (n == 1 || n % FAILURE_SUMMARY_EVERY == 0) {
+                    log.error("search request rejected ({} in a row): {} (queryDim={}) — check query dim vs collection / filter",
+                            n, e.getMessage(), queryDim);
+                } else {
+                    log.debug("search request rejected ({} in a row): {}", n, e.getMessage());
+                }
+            } else {
+                int n = outages.incrementAndGet();
+                if (n == 1 || n % FAILURE_SUMMARY_EVERY == 0) {
+                    log.warn("search unavailable ({} in a row): {}", n, e.getMessage());
+                } else {
+                    log.debug("search unavailable ({} in a row): {}", n, e.getMessage());
+                }
+            }
+        }
+
+        void succeeded() {
+            int n = outages.getAndSet(0) + rejections.getAndSet(0);
+            if (n > 0) {
+                log.info("search recovered after {} failures", n);
+            }
+        }
+    }
+
+    /** 연속 실패 중 요약 로그 간격. */
+    static final int FAILURE_SUMMARY_EVERY = 100;
+
+    private final FailureLog failures = new FailureLog();
 
     /** 의미 문장이 없는 질의(8.4): 필터에 맞는 이벤트를 접어서 최신순. 임계 없음. 인덱서 상태와 무관(Postgres). */
     private List<Item> filterOnly(long ownerId, Set<String> cameras, ParsedQuery parsed) {

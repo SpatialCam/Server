@@ -67,8 +67,14 @@ public class QueryParser {
     /** 아침밥·점심식사 등은 식사 이야기 — 시간대로 잡지 않고 문장에 남긴다. */
     private static final String NOT_A_MEAL = "(?!밥|식사)";
 
-    /** 시간 표현 바로 뒤에 붙은 접속 조사("어제랑", "아침이나 저녁") — 그 뒤가 낱말 끝일 때만. 긴 것부터. */
+    /**
+     * 시간 표현 바로 뒤에 붙은 접속 조사("어제랑", "아침이나 저녁") — 그 뒤가 낱말 끝일 때만. 긴 것부터. 이름·낱말일 수 있는 것
+     * ("이나", "나", "하고" …)이라 떨어져 있으면 지우지 않는다.
+     */
     private static final Pattern GLUED_CONNECTIVE = Pattern.compile("(?:이랑|랑|하고|이나|나|와|과)(?![\\p{L}\\p{N}])");
+
+    /** 이름·내용어가 될 수 없는 접속어 — 떨어진 낱말이어도 남은 문장에서 지운다("어제 그리고 오늘" → 필터만). */
+    private static final Set<String> STANDALONE_CONNECTIVES = Set.of("그리고", "또는", "및", "아니면", "혹은");
 
     /** 2월 29일을 찾으러 거슬러 올라갈 최대 해 — 직전 윤년은 최대 8년 전(1900·2100 같은 해 포함). */
     private static final int LEAP_SEARCH_YEARS = 8;
@@ -107,7 +113,8 @@ public class QueryParser {
         rule("엊그저께|엊그제", (m, today) -> days(today.minusDays(2), today));
         rule("그저께|그제(?!서?야)", (m, today) -> day(today.minusDays(2)));
         // 어젯밤·간밤·지난밤 = 어제 + 밤: 날짜만 여기서 잡고, 뒤의 "밤"(또는 "밤 1시")은 시간 규칙이 잡는다(앞말이 잡혀 있어 붙여 써도 된다)
-        rule("어젯(?=\\s?밤)|간(?=밤)|지난(?=\\s?밤(?![색나송톨]))", (m, today) -> day(today.minusDays(1)));
+        rule("어젯(?=\\s?밤(?![색나송톨]))|간(?=밤(?![색나송톨]))|지난(?=\\s?밤(?![색나송톨]))",
+                (m, today) -> day(today.minusDays(1)));
         rule("어제", (m, today) -> day(today.minusDays(1)));
         rule("오늘", (m, today) -> day(today));
         rule(THIS_WEEK, (m, today) -> days(monday(today), monday(today).plusWeeks(1)));
@@ -222,13 +229,19 @@ public class QueryParser {
         return b.toString().replaceAll("\\p{Z}", " ");
     }
 
-    /** 잡힌 글자를 빼고 공백 정리. */
+    /** 잡힌 글자를 빼고 공백 정리, 떨어진 기능어 접속어({@link #STANDALONE_CONNECTIVES}) 제거. */
     private static String rest(String q, boolean[] taken) {
         StringBuilder rest = new StringBuilder(q.length());
         for (int i = 0; i < q.length(); i++) {
             rest.append(taken[i] ? ' ' : q.charAt(i));
         }
-        return rest.toString().replaceAll("\\s+", " ").strip();
+        String text = rest.toString().replaceAll("\\s+", " ").strip();
+        if (text.isEmpty()) {
+            return text;
+        }
+        return java.util.Arrays.stream(text.split(" "))
+                .filter(w -> !STANDALONE_CONNECTIVES.contains(w))
+                .collect(Collectors.joining(" "));
     }
 
     // ---------------------------------------------------------------- 규칙 보조

@@ -2,6 +2,10 @@ package com.spatialcam.server.search;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
@@ -10,10 +14,13 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
@@ -60,6 +67,7 @@ import com.spatialcam.server.search.RagDependencyException.Reason;
 })
 @Import({TestcontainersConfiguration.class, SearchApiTests.FakeEmbedding.class})
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
 class SearchApiTests {
 
     static final String ADMIN_PASSWORD = "search-test-admin";
@@ -102,6 +110,9 @@ class SearchApiTests {
     RagStatus status;
 
     @Autowired
+    QdrantClient qdrantClient;
+
+    @Autowired
     FakeEmbedder embedder;
 
     RestClient http;
@@ -112,7 +123,10 @@ class SearchApiTests {
 
     @BeforeEach
     void setUp() throws Exception {
+        // JDK HttpClient: 기본(HttpURLConnection)은 Tomcat 이 503 뒤 연결을 끊으면 POST 를 조용히 다시 보낸다(retryPost) —
+        // 서버가 같은 요청을 두 번 처리해 실패 횟수·로그 검증이 틀어진다. 브라우저는 POST 를 다시 보내지 않는다.
         http = RestClient.builder().baseUrl("http://localhost:" + port)
+                .requestFactory(new org.springframework.http.client.JdkClientHttpRequestFactory())
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (!status.isReady() && System.nanoTime() < deadline) {   // 기동 직후 첫 사이클이 컬렉션을 만든다
@@ -291,6 +305,66 @@ class SearchApiTests {
         }
     }
 
+    /** Qdrant 404(alias·컬렉션 없음): 의미 검색만 그 요청 503 unavailable, 필터만은 200. */
+    @Test
+    void missingAliasFailsSemanticSearchOnly() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+        String collection = qdrantClient.aliasTarget().orElseThrow();
+        rawQdrant("""
+                {"actions":[{"delete_alias":{"alias_name":"search_api"}}]}
+                """);
+        try {
+            assertUnavailable(search(alice, Map.of("query", "넘어진 사람")), SearchController.UNAVAILABLE_TYPE.toString());
+            assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
+        } finally {
+            qdrantClient.pointAliasTo(collection);
+        }
+        assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);
+    }
+
+    /**
+     * 의존 실패 로그: 연속 실패의 첫 번째만 WARN(일시 장애)·ERROR(요청 거부, 질의 차원 포함), 회복 때 INFO 1회. 어느 로그에도
+     * 질의 원문이 없다.
+     */
+    @Test
+    void failureLogsAreOncePerStreakAndNeverContainTheQuery(CapturedOutput output) {
+        String secret = "엄마비밀 넘어진";
+        assertThat(search(alice, Map.of("query", secret)).getStatusCode().value()).isEqualTo(200);   // 다른 테스트가 남긴 연속 실패를 끝낸다
+        int before = output.getOut().length();
+
+        embedder.down = new RagDependencyException("embedding", "embed-text", Reason.IO, "ResourceAccessException");
+        try {
+            int calls = embedder.queryCalls.get();
+            for (int i = 0; i < 3; i++) {
+                assertThat(search(alice, Map.of("query", secret)).getStatusCode().value()).isEqualTo(503);
+            }
+            assertThat(embedder.queryCalls.get() - calls).as("server-side calls for 3 requests").isEqualTo(3);
+        } finally {
+            embedder.down = null;
+        }
+        assertThat(search(alice, Map.of("query", secret)).getStatusCode().value()).isEqualTo(200);
+
+        embedder.textDim = 8;                                                 // 질의 차원 ≠ 컬렉션 → Qdrant 400(거부)
+        try {
+            assertThat(search(alice, Map.of("query", secret)).getStatusCode().value()).isEqualTo(503);
+            assertThat(search(alice, Map.of("query", secret)).getStatusCode().value()).isEqualTo(503);
+        } finally {
+            embedder.textDim = 4;
+        }
+        assertThat(search(alice, Map.of("query", secret)).getStatusCode().value()).isEqualTo(200);
+
+        String logs = output.getOut().substring(before);
+        assertThat(logs.lines().filter(l -> l.contains("WARN") && l.contains("search unavailable"))).hasSize(1);
+        assertThat(logs).contains("search unavailable (1 in a row): embedding embed-text failed: ResourceAccessException");
+        assertThat(logs.lines().filter(l -> l.contains("ERROR") && l.contains("search request rejected"))).hasSize(1);
+        assertThat(logs).contains("search request rejected (1 in a row): qdrant query-batch failed: HTTP 400 (queryDim=8)"
+                + " — check query dim vs collection / filter");
+        assertThat(logs).contains("search recovered after 3 failures").contains("search recovered after 2 failures");
+        assertThat(logs).contains("indexer=READY");
+        assertThat(logs).doesNotContain("엄마비밀");
+    }
+
     /** reviewer #1: 접기·자르기 전에 소유 재확인 — 표시 단계에서 빠진 후보가 있어도 10건을 채운다. */
     @Test
     @SuppressWarnings("unchecked")
@@ -367,6 +441,16 @@ class SearchApiTests {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /** 클라이언트에 없는 조작(alias 삭제)을 Qdrant REST 로 직접. */
+    private static void rawQdrant(String actionsJson) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create("http://" + QDRANT.getHost() + ":" + QDRANT.getMappedPort(6333)
+                        + "/collections/aliases"))
+                .header("api-key", QdrantClientTests.KEY).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(actionsJson)).build();
+        HttpResponse<String> res = HttpClient.newHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+        assertThat(res.statusCode()).isEqualTo(200);
+    }
 
     private ResponseEntity<Map> search(String token, Map<String, Object> body) {
         return http.post().uri("/api/search").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
