@@ -25,9 +25,16 @@ final class RagHttp {
     private RagHttp() {
     }
 
-    /** connect / read timeout 을 둘 다 건 RestClient 빌더. 기본 timeout(무한 대기)을 쓰지 않는다. */
+    /**
+     * connect / read timeout 을 둘 다 건 RestClient 빌더. 기본 timeout(무한 대기)을 쓰지 않는다.
+     *
+     * <p><b>HTTP/1.1 고정</b>: JDK HttpClient 의 기본은 HTTP/2 라 평문 http:// 요청마다 {@code Upgrade: h2c} 를 붙인다. 임베딩
+     * 서비스(uvicorn)는 h2c 를 지원하지 않아 업그레이드 요청의 본문을 버리고 FastAPI 가 422(body Field required)를 낸다 —
+     * 실서버 연결에서 인덱싱이 전부 막혔던 원인. 두 의존 서비스 모두 compose 내부망·평문이라 HTTP/2 로 얻는 것이 없다.
+     */
     static RestClient.Builder builder(URI baseUrl, Duration connectTimeout, Duration readTimeout) {
         HttpClient http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
