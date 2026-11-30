@@ -633,6 +633,68 @@ class IndexingWorkerTests {
         assertThat(tracker.threads).containsExactly(IndexingWorker.THREAD_NAME);
     }
 
+    /**
+     * 실서버에서 발견: 백로그가 sweep 주기에 묶여 배치 하나/30 s 로만 줄었다. 배치를 꽉 채워 처리하면 바로 다음 사이클을 맡겨
+     * sweep(여기선 1시간)을 기다리지 않고 다 비운다.
+     */
+    @Test
+    void fullBatchesChainUntilTheBacklogIsEmpty() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            save(i % 2 == 0 ? fall("unknown-" + i) : transit());
+        }
+        worker = newWorker(Duration.ofHours(1), 2);
+        worker.start();
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (indexedCount() < 10 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        worker.stop();
+
+        assertThat(indexedCount()).isEqualTo(10);                    // 첫 sweep 1번 + 이어 붙인 사이클들
+        assertThat(embedder.passageCalls.get()).isEqualTo(5);
+    }
+
+    /** 장애로 쉬는 사이클은 이어 붙이지 않는다 — 다음 sweep(backoff)까지 기다린다. */
+    @Test
+    void outagesDoNotChainCycles() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            save(transit());
+        }
+        embedder.failWhen.put("다.", http("embedding", 503));
+        worker = newWorker(Duration.ofHours(1), 2);
+        worker.start();
+        awaitCondition(() -> embedder.passageCalls.get() >= 1);   // 첫 사이클(초기화 포함)이 임베딩까지 감
+        Thread.sleep(500);                                         // 그 뒤로 이어 붙는 사이클이 없어야 한다
+        worker.stop();
+
+        assertThat(embedder.passageCalls.get()).isEqualTo(1);
+        assertThat(maxAttempts()).isZero();
+    }
+
+    private static void awaitCondition(java.util.function.BooleanSupplier done) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!done.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(done.getAsBoolean()).as("condition within 20 s").isTrue();
+    }
+
+    /** 배치가 이벤트 고유 실패뿐이어도 바쁘게 돌지 않는다 — 실패한 이벤트는 backoff 로 due 에서 빠진다. */
+    @Test
+    void eventFailuresDoNotSpinTheChain() throws Exception {
+        String poison = save(fall("unknown-1"));
+        embedder.failWhen.put("넘어졌다", http("embedding", 422));
+        worker = newWorker(Duration.ofHours(1), 1);                   // 배치 1 = 꽉 참 → 한 번 이어 붙임
+        worker.start();
+        awaitCondition(() -> !ledgerRows(poison).isEmpty());          // 첫 실패가 기록됨
+        Thread.sleep(500);                                             // 이어 붙은 사이클은 due 가 비어 멈춘다
+        worker.stop();
+
+        assertThat(embedder.passageCalls.get()).isEqualTo(1);
+        assertThat(ledgerRow(poison)).containsEntry("attempts", 1);
+    }
+
     /** reviewer N1: stop 이 큐의 wake 를 버려도 재시작 후 wake 가 무시되지 않는다(합치기 표시가 남지 않게). */
     @Test
     void stoppedAndRestartedWorkerStillWakes() throws Exception {

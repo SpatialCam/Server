@@ -104,6 +104,8 @@ public class IndexingWorker implements SmartLifecycle {
     // ---- 아래는 워커 스레드만 읽고 쓴다 (테스트는 cycle() 을 직접 부르고 executor 를 띄우지 않는다)
     private int dependencyFailures;
     private int dimensionMismatches;
+    /** 마지막 사이클이 due 로 배치를 꽉 채워 가져왔는가 — 그러면 다음 사이클을 바로 이어 붙인다(runCycle). */
+    private boolean lastBatchFull;
     private Instant pausedUntil = Instant.MIN;
     /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
@@ -190,10 +192,20 @@ public class IndexingWorker implements SmartLifecycle {
         return executor != null;
     }
 
-    /** 예외가 새어 나가면 scheduleWithFixedDelay 가 이후 실행을 멈춘다 → 여기서 막는다. */
+    /**
+     * 예외가 새어 나가면 scheduleWithFixedDelay 가 이후 실행을 멈춘다 → 여기서 막는다.
+     *
+     * <p>배치를 꽉 채워 처리했으면(남은 일이 더 있을 가능성) 다음 sweep 을 기다리지 않고 같은 executor 에 바로 다음 사이클을
+     * 맡긴다(wake — 합치기 경로 그대로, 단일 스레드 유지). 이게 없으면 백로그가 sweep 주기에 묶여 배치 32건/30 s ≈ 1 건/s 로만
+     * 줄었다(실측: 배치 하나는 ≈ 1 s). 장애로 쉬는 중(PAUSED·DEPENDENCY_DOWN·NOT_READY)·STOPPED·다 비웠으면(IDLE)·배치가
+     * 덜 찼으면 이어 붙이지 않는다 — 평소처럼 sweep. backoff 중이거나 포기한 이벤트는 due 가 가져오지 않으므로, 이벤트 고유
+     * 실패만 남아도 같은 이벤트로 바쁘게 돌지 않는다(실패한 이벤트는 next_attempt_at 이 미래로 밀려 다음 due 에서 빠진다).
+     */
     private void runCycle() {
         try {
-            cycle();
+            if (cycle() == Cycle.WORKED && lastBatchFull) {
+                wake();
+            }
         } catch (RuntimeException e) {
             // 메시지는 남기지 않는다 — 어떤 값이 섞일지 보장할 수 없다. (종료 중 interrupt 로 1회 날 수 있다)
             log.error("RAG indexing cycle failed unexpectedly: {}", e.getClass().getName());
@@ -231,8 +243,10 @@ public class IndexingWorker implements SmartLifecycle {
             }
         }
 
+        lastBatchFull = false;
         try {
             List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(), WITH_IMAGE);
+            lastBatchFull = tasks.size() >= properties.indexing().batchSize();
             if (tasks.isEmpty()) {
                 healthy();
                 return Cycle.IDLE;
