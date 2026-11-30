@@ -1,0 +1,151 @@
+package com.spatialcam.server.search;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+import lombok.RequiredArgsConstructor;
+
+/**
+ * Postgres 구현. 쓰기는 모두 한 문장(auto-commit) — {@code insert … select … where exists(events) on conflict do update}.
+ * 이벤트가 사라졌으면(삭제 → 장부 행도 cascade) 아무 행도 넣지 않아 FK 오류 없이 false 를 돌려준다.
+ */
+@Repository
+@RequiredArgsConstructor
+public class JdbcEventIndexStore implements EventIndexStore {
+
+    /** last_error 최대 길이 — 스택 트레이스·응답 본문 전체가 장부에 쌓이지 않게. */
+    static final int MAX_ERROR_LENGTH = 500;
+
+    /**
+     * events 에서 출발한다: 장부 행이 없는 이벤트(x.event_id is null)도 대상이어야 하기 때문이다(V10 주석 — backfill 없음).
+     * 클립(대표 프레임)은 메타보다 먼저 와도 되므로 clips 와는 left join — 이미지 작업은 keyframe_key 가 있을 때만.
+     * 숫자 1·2·3 = proto EventType LOITERING / FALL / TRANSIT (UNKNOWN_DETECTED·모르는 값은 렌더링할 의미가 없다, 4절).
+     */
+    private static final String DUE = """
+            select e.event_id, e.camera_id, e.type, e.wall_time,
+                   (x.text_indexed_at is null) as needs_text,
+                   (c.keyframe_key is not null and x.image_indexed_at is null) as needs_image,
+                   (x.text_hash is not null) as point_exists,
+                   x.text_hash, c.keyframe_key,
+                   coalesce(x.attempts, 0) as attempts
+            from events e
+            left join event_index x on x.event_id = e.event_id
+            left join clips c on c.event_id = e.event_id
+            where e.type in (1, 2, 3)
+              and (x.text_indexed_at is null
+                   or (c.keyframe_key is not null and x.image_indexed_at is null))
+              and (x.next_attempt_at is null or x.next_attempt_at <= :now)
+            order by e.wall_time desc, e.event_id desc
+            limit :limit
+            """;
+
+    private static final String MARK_TEXT = """
+            insert into event_index (event_id, text_hash, text_profile_version, text_model, text_indexed_at)
+            select :eventId, :hash, :version, :model, :at
+            where exists (select 1 from events where event_id = :eventId)
+            on conflict (event_id) do update set
+                text_hash            = excluded.text_hash,
+                text_profile_version = excluded.text_profile_version,
+                text_model           = excluded.text_model,
+                text_indexed_at      = excluded.text_indexed_at,
+                attempts             = 0,
+                next_attempt_at      = null,
+                last_error           = null
+            """;
+
+    private static final String MARK_IMAGE = """
+            insert into event_index (event_id, image_model, image_indexed_at)
+            select :eventId, :model, :at
+            where exists (select 1 from events where event_id = :eventId)
+            on conflict (event_id) do update set
+                image_model      = excluded.image_model,
+                image_indexed_at = excluded.image_indexed_at,
+                attempts         = 0,
+                next_attempt_at  = null,
+                last_error       = null
+            """;
+
+    private static final String FAILURE = """
+            insert into event_index (event_id, attempts, next_attempt_at, last_error)
+            select :eventId, 1, :next, :error
+            where exists (select 1 from events where event_id = :eventId)
+            on conflict (event_id) do update set
+                attempts        = event_index.attempts + 1,
+                next_attempt_at = excluded.next_attempt_at,
+                last_error      = excluded.last_error
+            """;
+
+    private final JdbcClient jdbc;
+
+    @Override
+    public List<Task> due(Instant now, int limit) {
+        return jdbc.sql(DUE)
+                .param("now", timestamp(now), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("limit", limit)
+                .query((rs, n) -> new Task(
+                        rs.getString("event_id"),
+                        rs.getString("camera_id"),
+                        rs.getInt("type"),
+                        instant(rs, "wall_time"),
+                        rs.getBoolean("needs_text"),
+                        rs.getBoolean("needs_image"),
+                        rs.getBoolean("point_exists"),
+                        rs.getString("text_hash"),
+                        rs.getString("keyframe_key"),
+                        rs.getInt("attempts")))
+                .list();
+    }
+
+    @Override
+    public boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel, Instant at) {
+        return jdbc.sql(MARK_TEXT)
+                .param("eventId", eventId)
+                .param("hash", textHash)
+                .param("version", profileVersion)
+                .param("model", textModel)
+                .param("at", timestamp(at), Types.TIMESTAMP_WITH_TIMEZONE)
+                .update() == 1;
+    }
+
+    @Override
+    public boolean markImageIndexed(String eventId, String imageModel, Instant at) {
+        return jdbc.sql(MARK_IMAGE)
+                .param("eventId", eventId)
+                .param("model", imageModel)
+                .param("at", timestamp(at), Types.TIMESTAMP_WITH_TIMEZONE)
+                .update() == 1;
+    }
+
+    @Override
+    public boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
+        return jdbc.sql(FAILURE)
+                .param("eventId", eventId)
+                .param("next", timestamp(nextAttemptAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("error", truncate(error), Types.VARCHAR)
+                .update() == 1;
+    }
+
+    static String truncate(String error) {
+        if (error == null || error.length() <= MAX_ERROR_LENGTH) {
+            return error;
+        }
+        return error.substring(0, MAX_ERROR_LENGTH);
+    }
+
+    private static OffsetDateTime timestamp(Instant t) {
+        return t == null ? null : OffsetDateTime.ofInstant(t, ZoneOffset.UTC);
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime t = rs.getObject(column, OffsetDateTime.class);
+        return t == null ? null : t.toInstant();
+    }
+}
