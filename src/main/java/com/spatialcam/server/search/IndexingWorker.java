@@ -104,8 +104,12 @@ public class IndexingWorker implements SmartLifecycle {
     // ---- 아래는 워커 스레드만 읽고 쓴다 (테스트는 cycle() 을 직접 부르고 executor 를 띄우지 않는다)
     private int dependencyFailures;
     private int dimensionMismatches;
-    /** 마지막 사이클이 due 로 배치를 꽉 채워 가져왔는가 — 그러면 다음 사이클을 바로 이어 붙인다(runCycle). */
+    /** 마지막 사이클이 due 로 배치를 꽉 채워 가져왔는가 — 이어 붙이기 조건 하나(runCycle). */
     private boolean lastBatchFull;
+    /** 마지막 사이클이 장부를 바꾼 건수(인덱싱 기록·실패 기록) — 0 이면 이어 붙여도 같은 일을 또 가져오므로 이어 붙이지 않는다. */
+    private int ledgerChanges;
+    /** 실행한 사이클 수(sweep·wake·이어 붙이기 모두) — 테스트·진단용. 워커 스레드만 쓴다. */
+    private final java.util.concurrent.atomic.AtomicInteger cyclesRun = new java.util.concurrent.atomic.AtomicInteger();
     private Instant pausedUntil = Instant.MIN;
     /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
@@ -144,15 +148,25 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 워커 스레드에 한 사이클을 맡긴다. 이미 맡겨 둔 사이클이 있으면 합친다(알림 폭주가 큐를 쌓지 않게). */
     public void wake() {
+        wakeAfter(0);
+    }
+
+    /** {@link #wake()} 와 같되 delayMillis 뒤에 — 이어 붙이기가 쓴다. 맡겨 둔 것이 있으면 합친다(그것이 먼저 돈다). */
+    private void wakeAfter(long delayMillis) {
         ScheduledExecutorService ex = executor;
         if (ex == null || !wakePending.compareAndSet(false, true)) {
             return;
         }
+        Runnable run = () -> {
+            wakePending.set(false);
+            runCycle();
+        };
         try {
-            ex.execute(() -> {
-                wakePending.set(false);
-                runCycle();
-            });
+            if (delayMillis <= 0) {
+                ex.execute(run);
+            } else {
+                ex.schedule(run, delayMillis, TimeUnit.MILLISECONDS);
+            }
         } catch (RejectedExecutionException stopping) {
             wakePending.set(false);
         }
@@ -195,16 +209,24 @@ public class IndexingWorker implements SmartLifecycle {
     /**
      * 예외가 새어 나가면 scheduleWithFixedDelay 가 이후 실행을 멈춘다 → 여기서 막는다.
      *
-     * <p>배치를 꽉 채워 처리했으면(남은 일이 더 있을 가능성) 다음 sweep 을 기다리지 않고 같은 executor 에 바로 다음 사이클을
-     * 맡긴다(wake — 합치기 경로 그대로, 단일 스레드 유지). 이게 없으면 백로그가 sweep 주기에 묶여 배치 32건/30 s ≈ 1 건/s 로만
-     * 줄었다(실측: 배치 하나는 ≈ 1 s). 장애로 쉬는 중(PAUSED·DEPENDENCY_DOWN·NOT_READY)·STOPPED·다 비웠으면(IDLE)·배치가
-     * 덜 찼으면 이어 붙이지 않는다 — 평소처럼 sweep. backoff 중이거나 포기한 이벤트는 due 가 가져오지 않으므로, 이벤트 고유
-     * 실패만 남아도 같은 이벤트로 바쁘게 돌지 않는다(실패한 이벤트는 next_attempt_at 이 미래로 밀려 다음 due 에서 빠진다).
+     * <p><b>이어 붙이기</b>: 사이클이 정상으로 끝났고(WORKED) 배치를 꽉 채워 가져왔고 장부를 한 건 이상 바꿨으면, 다음 sweep 을
+     * 기다리지 않고 chain-delay(기본 150 ms) 뒤 같은 executor 에 다음 사이클을 맡긴다(wake 합치기 경로, 단일 스레드 유지). 이게
+     * 없으면 백로그가 sweep 주기에 묶여 배치 32건/30 s ≈ 1 건/s 로만 줄었다(실측: 배치 하나는 ≈ 1 s). 간격을 두는 이유는
+     * 임베딩 서비스가 질의·문장 임베딩을 같은 잠금으로 처리해서, 쉬지 않고 이어 붙이면 백필 동안 검색 질의가 줄을 서기 때문.
+     * <p>바쁜 루프가 없다는 근거(전제를 함께 적는다):
+     * <ul>
+     *   <li>장애로 쉬는 중(PAUSED·DEPENDENCY_DOWN·NOT_READY)·STOPPED·다 비움(IDLE)·배치가 덜 참 → 이어 붙이지 않는다.</li>
+     *   <li>장부를 바꾼 건수가 0 이면 이어 붙이지 않는다 — 다음 due 가 같은 일을 또 가져올 것이기 때문(예: 세대 불일치로 기록이
+     *       모두 거부됨, 6-2 에서 WITH_IMAGE=true 일 때 아직 처리하지 않는 종류의 할 일만 남음).</li>
+     *   <li>실패한 이벤트는 next_attempt_at 이 미래로 밀려 다음 due 에서 빠진다 — <b>retry-base &gt; 0 이 전제</b>
+     *       (RagProperties 가 기동 시 검증). 포기한 이벤트도 due 에서 빠진다.</li>
+     * </ul>
      */
     private void runCycle() {
         try {
-            if (cycle() == Cycle.WORKED && lastBatchFull) {
-                wake();
+            cyclesRun.incrementAndGet();
+            if (cycle() == Cycle.WORKED && lastBatchFull && ledgerChanges > 0) {
+                wakeAfter(properties.indexing().chainDelay().toMillis());
             }
         } catch (RuntimeException e) {
             // 메시지는 남기지 않는다 — 어떤 값이 섞일지 보장할 수 없다. (종료 중 interrupt 로 1회 날 수 있다)
@@ -244,6 +266,7 @@ public class IndexingWorker implements SmartLifecycle {
         }
 
         lastBatchFull = false;
+        ledgerChanges = 0;
         try {
             List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(), WITH_IMAGE);
             lastBatchFull = tasks.size() >= properties.indexing().batchSize();
@@ -333,8 +356,10 @@ public class IndexingWorker implements SmartLifecycle {
             if (task.pointExists() && rendered.hash().equals(task.textHash())
                     && Objects.equals(task.textModel(), textModel)) {
                 // 같은 문장·같은 모델의 벡터가 이미 그 포인트에 있다 → 재임베딩 생략
-                ledger.markTextIndexed(task.eventId(), rendered.hash(), version, textModel, task.textGeneration(),
-                        clock.instant());
+                if (ledger.markTextIndexed(task.eventId(), rendered.hash(), version, textModel, task.textGeneration(),
+                        clock.instant())) {
+                    ledgerChanges++;
+                }
                 continue;
             }
             toEmbed.add(new Prepared(task, rendered, version));
@@ -406,7 +431,9 @@ public class IndexingWorker implements SmartLifecycle {
                 outcomes.succeeded();
                 boolean recorded = ledger.markTextIndexed(p.task.eventId(), p.rendered.hash(), p.profileVersion,
                         textModel, p.task.textGeneration(), clock.instant());
-                if (!recorded) {
+                if (recorded) {
+                    ledgerChanges++;
+                } else {
                     log.debug("RAG index: event {} changed while indexing, will be redone", p.task.eventId());
                 }
             } catch (RagDependencyException e) {
@@ -447,7 +474,9 @@ public class IndexingWorker implements SmartLifecycle {
     /** 그 이벤트 고유의 실패: attempts + 1, 이벤트별 backoff. 상한에 닿으면 WARN 1회(이후 due 에서 빠진다). */
     private void eventFailed(Task task, String error) {
         int attempts = task.attempts() + 1;
-        ledger.recordFailure(task.eventId(), error, clock.instant().plus(backoff(attempts)));
+        if (ledger.recordFailure(task.eventId(), error, clock.instant().plus(backoff(attempts)))) {
+            ledgerChanges++;
+        }
         if (attempts >= properties.maxAttempts()) {
             log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
         }
@@ -505,6 +534,11 @@ public class IndexingWorker implements SmartLifecycle {
     /** 테스트·진단용. */
     Instant pausedUntil() {
         return pausedUntil;
+    }
+
+    /** 실행한 사이클 수 — 테스트·진단용. */
+    int cyclesRun() {
+        return cyclesRun.get();
     }
 
     // ---------------------------------------------------------------- 보조 타입

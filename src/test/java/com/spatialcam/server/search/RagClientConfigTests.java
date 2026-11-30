@@ -73,6 +73,31 @@ class RagClientConfigTests {
             assertThat(p.indexing().sweepInterval()).isEqualTo(Duration.ofSeconds(30));
             assertThat(p.indexing().batchSize()).isEqualTo(32);
             assertThat(p.indexing().retryMax()).isEqualTo(Duration.ofMinutes(10));
+            assertThat(p.indexing().chainDelay()).isEqualTo(Duration.ofMillis(150));
         });
+    }
+
+    /**
+     * reviewer S3: 잘못된 설정 값은 기동을 막는다 — 의존 서비스 상태(기동을 막지 않음, 결정 21번)와 달리 기다려서 고쳐지는 것이
+     * 아니고, 그대로 뜨면 바쁜 루프(retry-base=0)나 처리 불능(batch-size=0)이 조용히 생긴다.
+     */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "spatialcam.rag.indexing.retry-base=0s",
+            "spatialcam.rag.indexing.retry-base=-1s",
+            "spatialcam.rag.indexing.batch-size=0",
+            "spatialcam.rag.indexing.retry-max=1s",          // 기본 retry-base 5s 보다 작음
+            "spatialcam.rag.indexing.sweep-interval=0s",
+            "spatialcam.rag.indexing.chain-delay=-1ms",
+            "spatialcam.rag.indexing.max-dimension-mismatches=0",
+            "spatialcam.rag.max-attempts=0"
+    })
+    void invalidSettingsFailTheStartup(String setting) {
+        runner.withPropertyValues(setting).run(ctx -> assertThat(ctx).hasFailed());
+    }
+
+    @Test
+    void zeroChainDelayIsAllowed() {
+        runner.withPropertyValues("spatialcam.rag.indexing.chain-delay=0ms").run(ctx -> assertThat(ctx).hasNotFailed());
     }
 }

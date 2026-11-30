@@ -645,14 +645,52 @@ class IndexingWorkerTests {
         worker = newWorker(Duration.ofHours(1), 2);
         worker.start();
 
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        while (indexedCount() < 10 && System.nanoTime() < deadline) {
-            Thread.sleep(20);
-        }
+        awaitCondition(() -> indexedCount() == 10 && dueCalls().size() >= 6);
+        Thread.sleep(300);                                            // 그 뒤로 더 도는 사이클이 없어야 한다
         worker.stop();
 
         assertThat(indexedCount()).isEqualTo(10);                    // 첫 sweep 1번 + 이어 붙인 사이클들
         assertThat(embedder.passageCalls.get()).isEqualTo(5);
+        // 배치 5번 + 빈 due 1번(IDLE) — 그 뒤로는 sweep(1h)까지 아무것도 돌지 않는다
+        assertThat(dueCalls()).hasSize(6);
+        assertThat(worker.cyclesRun()).isEqualTo(6);
+    }
+
+    /** 이어 붙일 때는 chain-delay 만큼 쉰다 — 백필 동안 검색 질의가 임베딩 서비스에 끼어들 자리. */
+    @Test
+    void chainedCyclesAreSpacedByTheChainDelay() throws Exception {
+        for (int i = 0; i < 6; i++) {
+            save(transit());
+        }
+        worker = newWorker(Duration.ofHours(1), 2, Duration.ofMillis(120));
+        worker.start();
+        awaitCondition(() -> indexedCount() == 6 && dueCalls().size() == 4);
+        worker.stop();
+
+        List<Long> at = dueCalls();
+        for (int i = 1; i < at.size(); i++) {
+            assertThat(TimeUnit.NANOSECONDS.toMillis(at.get(i) - at.get(i - 1))).as("gap %d", i).isGreaterThanOrEqualTo(110);
+        }
+    }
+
+    /**
+     * reviewer S3: 배치가 꽉 찼어도 장부를 하나도 바꾸지 못했으면 이어 붙이지 않는다(다음 due 가 같은 일을 또 가져오므로 —
+     * 예: 기록이 모두 세대 불일치로 거부됨, 6-2 에서 아직 처리하지 않는 종류의 할 일만 남음).
+     */
+    @Test
+    void fullBatchWithoutLedgerChangesDoesNotChain() throws Exception {
+        save(fall("unknown-1"));
+        save(transit());
+        qdrant.beforeWrite = this::tagEdited;                         // 기록 직전마다 태그 수정 → 기록이 모두 거부됨
+        worker = newWorker(Duration.ofHours(1), 2);
+        worker.start();
+        awaitCondition(() -> embedder.passageCalls.get() >= 1);
+        Thread.sleep(500);
+        worker.stop();
+
+        assertThat(indexedCount()).isZero();
+        assertThat(dueCalls()).hasSize(1);
+        assertThat(worker.cyclesRun()).isEqualTo(1);
     }
 
     /** 장애로 쉬는 사이클은 이어 붙이지 않는다 — 다음 sweep(backoff)까지 기다린다. */
@@ -670,6 +708,8 @@ class IndexingWorkerTests {
 
         assertThat(embedder.passageCalls.get()).isEqualTo(1);
         assertThat(maxAttempts()).isZero();
+        assertThat(dueCalls()).hasSize(1);                            // reviewer S1: 사이클 수로 증명
+        assertThat(worker.cyclesRun()).isEqualTo(1);
     }
 
     private static void awaitCondition(java.util.function.BooleanSupplier done) throws InterruptedException {
@@ -693,6 +733,8 @@ class IndexingWorkerTests {
 
         assertThat(embedder.passageCalls.get()).isEqualTo(1);
         assertThat(ledgerRow(poison)).containsEntry("attempts", 1);
+        assertThat(dueCalls()).hasSize(2);                            // 실패 기록(장부 변경 1) → 한 번 이어 붙임 → 빈 due
+        assertThat(worker.cyclesRun()).isEqualTo(2);
     }
 
     /** reviewer N1: stop 이 큐의 wake 를 버려도 재시작 후 wake 가 무시되지 않는다(합치기 표시가 남지 않게). */
@@ -732,17 +774,31 @@ class IndexingWorkerTests {
     // ---------------------------------------------------------------- helpers
 
     private IndexingWorker newWorker(Duration sweep, int batch) {
-        return newWorker(sweep, batch, inputs, renderer);
+        return newWorker(sweep, batch, inputs, renderer, Duration.ZERO);
+    }
+
+    private IndexingWorker newWorker(Duration sweep, int batch, Duration chainDelay) {
+        return newWorker(sweep, batch, inputs, renderer, chainDelay);
     }
 
     private IndexingWorker newWorker(Duration sweep, int batch, RenderInputStore in, KoreanSentenceRenderer r) {
+        return newWorker(sweep, batch, in, r, Duration.ZERO);
+    }
+
+    private IndexingWorker newWorker(Duration sweep, int batch, RenderInputStore in, KoreanSentenceRenderer r,
+                                     Duration chainDelay) {
         RagProperties props = new RagProperties(true, false, 5,
                 new RagProperties.Embedding(URI.create("http://unused"), Duration.ofSeconds(1), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
                 new RagProperties.Qdrant(URI.create("http://unused"), null, qdrant.alias(), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
-                new RagProperties.Indexing(Duration.ZERO, sweep, batch, RETRY_BASE, RETRY_MAX, 5));
+                new RagProperties.Indexing(Duration.ZERO, sweep, batch, RETRY_BASE, RETRY_MAX, 5, chainDelay));
         return new IndexingWorker(ledger, in, r, embedder, qdrant, props, status, clock);
+    }
+
+    /** 장부 due() 를 부른 시각들(nanoTime) — 사이클이 실제로 일을 가져간 횟수. */
+    private List<Long> dueCalls() {
+        return ((TrackedLedger) ledger).dueAt;
     }
 
     private String collection() {
@@ -873,6 +929,7 @@ class IndexingWorkerTests {
 
         private final EventIndexStore d;
         private final Tracker t;
+        final List<Long> dueAt = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         TrackedLedger(EventIndexStore delegate, Tracker tracker) {
             this.d = delegate;
@@ -881,6 +938,7 @@ class IndexingWorkerTests {
 
         @Override
         public List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage) {
+            dueAt.add(System.nanoTime());
             return t.around(() -> d.due(now, limit, maxAttempts, withImage));
         }
 

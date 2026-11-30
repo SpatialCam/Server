@@ -26,16 +26,31 @@ public record RagProperties(
         @DefaultValue Indexing indexing) {
 
     /**
+     * 설정 값 검증 — 어기면 바인딩이 실패해 서버가 기동하지 않는다. 결정 A·21번의 "기동은 막지 않는다"는 <b>의존 서비스 상태</b>
+     * (임베딩·Qdrant 가 없거나 차원이 다름) 이야기이고, 이것은 운영자가 넣은 <b>설정 값 자체가 잘못된</b> 경우다: 고쳐질 때까지
+     * 기다릴 대상이 없고, 그대로 뜨면 0 backoff 로 바쁜 루프(retryBase=0)나 처리 불능(batchSize=0)이 조용히 생긴다.
+     */
+    public RagProperties {
+        if (maxAttempts < 1) {
+            throw new IllegalArgumentException("spatialcam.rag.max-attempts must be >= 1");
+        }
+    }
+
+    /**
      * 인덱싱 워커(rag_design 9.3).
      *
      * @param startDelay    기동 후 첫 sweep 까지 — 서버 기동을 늦추지 않게
      * @param sweepInterval 정확성을 보장하는 주기 sweep (알림이 유실돼도 이 주기 안에 수렴)
      * @param batchSize     한 번에 처리할 이벤트 수 (임베딩 서비스 요청 1건의 문장 수 — 서비스 상한 64 이하)
-     * @param retryBase     실패 backoff 의 첫 대기. n 번째 실패 = retryBase × 2^(n−1)
-     * @param retryMax      backoff 상한 (이벤트별 · 워커 전체 공통)
-     * @param maxDimensionMismatches 임베딩 차원 ≠ Qdrant 컬렉션 차원이 <b>연속</b> 이만큼 나오면 RAG 를 끈다. 그 전까지는 의존
+     * @param retryBase     실패 backoff 의 첫 대기. n 번째 실패 = retryBase × 2^(n−1). 0 보다 커야 한다(0 이면 실패한
+     *                      이벤트가 곧바로 다시 due 에 나와 연속 사이클이 바쁜 루프가 된다)
+     * @param retryMax      backoff 상한 (이벤트별 · 워커 전체 공통), retryBase 이상
+     * @param maxDimensionMismatches 임베딩 차원 ≠ Qdrant 컬렉션 차원이 <b>연속</b> 이만큼 나오면 인덱싱만 멈춘다. 그 전까지는 의존
      *                      장애처럼 워커 전체 backoff 로 재시도 — 그 사이 임베딩 서비스를 맞는 모델로 되돌리면 자동 복구.
      *                      max-attempts(이벤트 고유 실패)와 따로 둔다: 같은 숫자여도 대상(이벤트 vs 서비스 설정)이 다르다
+     * @param chainDelay    백로그를 비울 때 연속 사이클 사이 간격. 임베딩 서비스는 질의·문장 임베딩이 같은 잠금을 쓰므로
+     *                      (embedding/app/service.py) 쉬지 않고 이어 붙이면 그동안 검색 질의가 줄을 선다 — 이 간격만큼 질의에
+     *                      자리를 내준다(처리량 ↔ 검색 지연 트레이드오프, rag_design 9.3). 0 이면 쉬지 않음
      */
     public record Indexing(
             @DefaultValue("3s") Duration startDelay,
@@ -43,7 +58,29 @@ public record RagProperties(
             @DefaultValue("32") int batchSize,
             @DefaultValue("5s") Duration retryBase,
             @DefaultValue("10m") Duration retryMax,
-            @DefaultValue("5") int maxDimensionMismatches) {
+            @DefaultValue("5") int maxDimensionMismatches,
+            @DefaultValue("150ms") Duration chainDelay) {
+
+        public Indexing {
+            if (batchSize < 1) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.batch-size must be >= 1");
+            }
+            if (retryBase == null || retryBase.isNegative() || retryBase.isZero()) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.retry-base must be > 0");
+            }
+            if (retryMax == null || retryMax.compareTo(retryBase) < 0) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.retry-max must be >= retry-base");
+            }
+            if (sweepInterval == null || sweepInterval.isNegative() || sweepInterval.isZero()) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.sweep-interval must be > 0");
+            }
+            if (maxDimensionMismatches < 1) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.max-dimension-mismatches must be >= 1");
+            }
+            if (chainDelay == null || chainDelay.isNegative()) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.chain-delay must be >= 0");
+            }
+        }
     }
 
     /**

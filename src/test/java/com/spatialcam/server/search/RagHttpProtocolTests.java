@@ -24,6 +24,10 @@ import com.sun.net.httpserver.HttpServer;
  *
  * <p>회귀: JDK HttpClient 기본(HTTP/2)은 평문 요청에 {@code Upgrade: h2c} 를 붙이고, 임베딩 서비스(uvicorn)는 그 요청의
  * 본문을 버려 422 를 냈다(실서버에서 인덱싱 0건). 여기서는 업그레이드 헤더가 없고 본문이 그대로 도착하는지를 고정한다.
+ *
+ * <p>클라이언트의 JDK HttpClient 는 닫지 않는다(reviewer N2): 툴체인이 Java 17 이라 {@code HttpClient.close()} 가 없고(21 부터),
+ * 클라이언트는 운영 코드와 같은 경로({@code RagHttp})로 만들어 RestClient 안에 있어 손잡이도 없다. 그 셀렉터 스레드는 daemon 이라
+ * JVM 종료를 막지 않고, 연결은 각 테스트 뒤 {@code server.stop(0)} 이 서버 쪽에서 끊는다 — 테스트 두 개 규모에선 새는 자원이 없다.
  */
 class RagHttpProtocolTests {
 
