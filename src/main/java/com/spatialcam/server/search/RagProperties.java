@@ -9,15 +9,38 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 /**
  * RAG 설정 ({@code spatialcam.rag.*}, application.properties 의 RAG 절).
  *
- * @param enabled  자연어 검색·인덱싱. false(기본)면 임베딩·Qdrant 클라이언트 bean 을 만들지 않는다 — 의존 서비스 없이 기동
- * @param evalMode 평가 서버 전용: /api/search 의 referenceTime 허용(rag_design 2절 18번)
+ * @param enabled     자연어 검색·인덱싱. false(기본)면 임베딩·Qdrant 클라이언트와 인덱싱 워커 bean 을 만들지 않는다 —
+ *                    의존 서비스 없이 기동
+ * @param evalMode    평가 서버 전용: /api/search 의 referenceTime 허용(rag_design 2절 18번)
+ * @param maxAttempts 한 이벤트의 <b>그 이벤트 고유 실패</b> 허용 횟수. 이만큼 실패하면 자동 재시도에서 빠진다(사용자 결정 5).
+ *                    의존 서비스 장애는 세지 않는다({@link IndexingFailures})
+ * @param indexing    인덱싱 워커 주기·배치·backoff
  */
 @ConfigurationProperties("spatialcam.rag")
 public record RagProperties(
         @DefaultValue("false") boolean enabled,
         @DefaultValue("false") boolean evalMode,
+        @DefaultValue("5") int maxAttempts,
         @DefaultValue Embedding embedding,
-        @DefaultValue Qdrant qdrant) {
+        @DefaultValue Qdrant qdrant,
+        @DefaultValue Indexing indexing) {
+
+    /**
+     * 인덱싱 워커(rag_design 9.3).
+     *
+     * @param startDelay    기동 후 첫 sweep 까지 — 서버 기동을 늦추지 않게
+     * @param sweepInterval 정확성을 보장하는 주기 sweep (알림이 유실돼도 이 주기 안에 수렴)
+     * @param batchSize     한 번에 처리할 이벤트 수 (임베딩 서비스 요청 1건의 문장 수 — 서비스 상한 64 이하)
+     * @param retryBase     실패 backoff 의 첫 대기. n 번째 실패 = retryBase × 2^(n−1)
+     * @param retryMax      backoff 상한 (이벤트별 · 워커 전체 공통)
+     */
+    public record Indexing(
+            @DefaultValue("3s") Duration startDelay,
+            @DefaultValue("30s") Duration sweepInterval,
+            @DefaultValue("32") int batchSize,
+            @DefaultValue("5s") Duration retryBase,
+            @DefaultValue("10m") Duration retryMax) {
+    }
 
     /**
      * 임베딩 서비스(embedding/, 10절). read timeout 은 경로별로 따로 — 질의는 3초 예산 안(1.5 s), 인덱싱은 배치·이미지라 넉넉히.

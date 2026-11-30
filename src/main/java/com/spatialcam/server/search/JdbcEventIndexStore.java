@@ -34,7 +34,9 @@ public class JdbcEventIndexStore implements EventIndexStore {
      *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
      */
     private static final String DUE = """
-            select e.event_id, e.camera_id, e.type, e.wall_time,
+            select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
+                   case when e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> ''
+                        then e.payload ->> 'episode_id' else e.event_id end as episode_key,
                    (x.text_indexed_at is null) as needs_text,
                    (c.keyframe_key is not null and x.image_indexed_at is null) as needs_image,
                    (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
@@ -45,8 +47,9 @@ public class JdbcEventIndexStore implements EventIndexStore {
             left join clips c on c.event_id = e.event_id
             where e.type in (1, 2, 3)
               and (x.text_indexed_at is null
-                   or (c.keyframe_key is not null and x.image_indexed_at is null))
+                   or (:withImage and c.keyframe_key is not null and x.image_indexed_at is null))
               and (x.next_attempt_at is null or x.next_attempt_at <= :now)
+              and coalesce(x.attempts, 0) < :maxAttempts
             order by e.wall_time desc, e.event_id desc
             limit :limit
             """;
@@ -107,14 +110,18 @@ public class JdbcEventIndexStore implements EventIndexStore {
     private final JdbcClient jdbc;
 
     @Override
-    public List<Task> due(Instant now, int limit) {
+    public List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage) {
         return jdbc.sql(DUE)
                 .param("now", timestamp(Objects.requireNonNull(now, "now")), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("limit", limit)
+                .param("maxAttempts", maxAttempts)
+                .param("withImage", withImage)
                 .query((rs, n) -> new Task(
                         rs.getString("event_id"),
                         rs.getString("camera_id"),
                         rs.getInt("type"),
+                        rs.getInt("class_id"),
+                        rs.getString("episode_key"),
                         instant(rs, "wall_time"),
                         rs.getBoolean("needs_text"),
                         rs.getBoolean("needs_image"),

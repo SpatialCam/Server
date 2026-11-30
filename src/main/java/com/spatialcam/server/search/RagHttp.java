@@ -9,6 +9,7 @@ import java.util.function.Supplier;
 
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
@@ -45,14 +46,19 @@ final class RagHttp {
             return call.get();
         } catch (RagDependencyException e) {
             throw e;
+        } catch (ResourceAccessException e) {
+            // 연결 실패·timeout — 응답을 못 받았다
+            throw new RagDependencyException(service, operation, RagDependencyException.Reason.IO, rootName(e));
         } catch (RestClientException | IllegalStateException | ClassCastException e) {
-            throw new RagDependencyException(service, operation, null, rootName(e));
+            // 응답은 왔는데 읽을 수 없다(알 수 없는 content type, JSON 파싱 실패 등)
+            throw new RagDependencyException(service, operation, RagDependencyException.Reason.MALFORMED, rootName(e));
         }
     }
 
     /** 응답이 기대한 모양이 아닐 때. */
     static RagDependencyException malformed(String service, String operation) {
-        return new RagDependencyException(service, operation, null, "malformed response");
+        return new RagDependencyException(service, operation, RagDependencyException.Reason.MALFORMED,
+                "malformed response");
     }
 
     static float[] floats(Object value, String service, String operation) {

@@ -22,4 +22,9 @@ public class RagClientConfig {
     QdrantClient qdrantClient(RagProperties properties) {
         return QdrantClient.create(properties.qdrant());
     }
+
+    @Bean
+    RagStatus ragStatus() {
+        return new RagStatus();
+    }
 }

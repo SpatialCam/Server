@@ -21,7 +21,11 @@ import java.util.List;
  *       {@link #resetPoint} 후 다음 sweep 에서 upsert 로 다시 만든다. 그냥 실패로 두면 무한 backoff 가 된다.</li>
  *   <li><b>오류 기록</b>에는 상태 코드와 예외 클래스명만 넣는다. 응답 본문을 넣지 않는다 — 임베딩 서비스의 검증 오류(422)는
  *       입력 문장을 그대로 되돌려 주므로 이벤트 문장(이름 포함)이 장부에 남는다(rag_design 12절).</li>
- *   <li>영구 실패(깨진 대표 프레임 등)는 지금 상한 backoff 로 계속 재시도한다 — 최대 시도 횟수는 단위 5 에서 정한다.</li>
+ *   <li><b>무엇을 실패로 세는가</b>: {@link #recordFailure} 는 <b>그 이벤트 고유의 실패</b>(422 등 입력 거부, 렌더링 불가, 해석
+ *       불가 응답)에만 쓴다. 의존 서비스 장애(연결 실패·timeout·503 등)는 워커 전체가 쉬고 이벤트별 attempts 를 올리지
+ *       않는다 — 그렇지 않으면 장애 한 번에 대기 중인 이벤트가 전부 포기된다({@link IndexingFailures}).</li>
+ *   <li><b>포기</b>: attempts 가 상한(spatialcam.rag.max-attempts, 기본 5)에 닿으면 {@link #due} 에 더는 나오지 않는다.
+ *       attempts 를 0 으로 되돌리는 쓰기만 다시 살린다: {@link #resetPoint}, 그리고 6-3 태그 수정(아래).</li>
  * </ul>
  *
  * <h2>태그 수정과의 경합 (세대 번호)</h2>
@@ -29,6 +33,10 @@ import java.util.List;
  * "인덱싱됨" 으로 덮어 새 태그가 영영 임베딩되지 않는다(lost update). 그래서 태그 수정은 {@code text_generation} 을 +1 하고
  * (행이 없으면 세대 1 로 만든다), 워커는 {@link #due} 의 {@link Task#textGeneration()} 을 {@link #markTextIndexed} 에 그대로
  * 돌려준다. 세대가 다르면 기록하지 않고 false — 다음 sweep 이 새 태그로 다시 한다(Qdrant 쓰기는 멱등).
+ *
+ * <p><b>6-3 태그 수정이 할 일 (계약)</b>: 한 문장으로 {@code text_indexed_at = null, text_generation = text_generation + 1,
+ * attempts = 0, next_attempt_at = null}(행이 없으면 세대 1 로 insert). attempts 를 되돌리는 이유: 입력이 바뀌었으니 예전
+ * 실패(포기 포함)는 더 이상 근거가 아니다 — 사용자가 태그를 고치는 것이 포기된 이벤트의 복구 경로가 된다.
  */
 public interface EventIndexStore {
 
@@ -38,6 +46,8 @@ public interface EventIndexStore {
      * @param eventId        이벤트 id
      * @param cameraId       카메라 id (Qdrant payload)
      * @param type           proto EventType 숫자
+     * @param classId        주체 클래스 (Qdrant payload)
+     * @param episodeKey     접기 키 — Loitering 이면 payload 의 episode_id, 아니면(또는 비었으면) event_id (rag_design 4절)
      * @param wallTime       발생 시각
      * @param needsText      text 벡터를 (다시) 써야 함 — 장부 행이 없거나 text_indexed_at 이 null
      * @param needsImage     대표 프레임이 있는데 이미지 벡터를 아직 안 씀
@@ -48,19 +58,23 @@ public interface EventIndexStore {
      * @param keyframeKey    대표 프레임 오브젝트 키 (없으면 null)
      * @param attempts       지금까지 연속 실패 횟수 — 다음 backoff 계산용
      */
-    record Task(String eventId, String cameraId, int type, Instant wallTime,
+    record Task(String eventId, String cameraId, int type, int classId, String episodeKey, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
                 String textHash, long textGeneration, String keyframeKey, int attempts) {
     }
 
     /**
-     * 지금 처리할 이벤트들. 인덱싱 대상 type(LOITERING / FALL / TRANSIT, rag_design 4절)만, backoff 가 끝난 것만,
-     * 최근 발생 순(실시간 이벤트가 밀린 재구축 작업 뒤에서 기다리지 않게). 장부 행이 없는 이벤트도 포함한다(backfill 없음).
+     * 지금 처리할 이벤트들. 인덱싱 대상 type(LOITERING / FALL / TRANSIT, rag_design 4절)만, backoff 가 끝난 것만, 포기하지
+     * 않은 것만(attempts &lt; maxAttempts), 최근 발생 순(실시간 이벤트가 밀린 재구축 작업 뒤에서 기다리지 않게).
+     * 장부 행이 없는 이벤트도 포함한다(backfill 없음).
      *
-     * @param now   backoff 기준 시각
-     * @param limit 한 번에 가져올 최대 개수(배치)
+     * @param now         backoff 기준 시각
+     * @param limit       한 번에 가져올 최대 개수(배치)
+     * @param maxAttempts 이만큼 실패한 이벤트는 제외 (포기)
+     * @param withImage   false 면 text 할 일이 있는 이벤트만 — 이미지 벡터를 아직 쓰지 않는 단계(6-1)에서 image 만 남은
+     *                    이벤트가 매 sweep 배치 자리를 차지하지 않게. true 면 image 할 일도 포함(6-2)
      */
-    List<Task> due(Instant now, int limit);
+    List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage);
 
     /**
      * text 벡터를 Qdrant 에 쓴 뒤 호출. 장부 행이 없으면 만든다. 성공이므로 실패 상태(attempts 등)를 지운다.

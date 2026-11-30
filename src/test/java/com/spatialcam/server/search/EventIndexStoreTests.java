@@ -73,7 +73,7 @@ class EventIndexStoreTests {
         event("e-unknown", 4, T0.minusSeconds(5));     // UNKNOWN_DETECTED — 렌더링 대상 아님
         event("e-future-type", 9, T0.minusSeconds(1)); // 서버가 모르는 종류
 
-        List<Task> due = store.due(T0, 10);
+        List<Task> due = due(T0, 10);
 
         assertThat(due).extracting(Task::eventId).containsExactly("e-fall", "e-transit", "e-loiter");
         Task fall = due.get(0);
@@ -88,7 +88,7 @@ class EventIndexStoreTests {
         assertThat(fall.attempts()).isZero();
         assertThat(count()).isZero();                   // due 는 읽기만 한다
 
-        assertThat(store.due(T0, 2)).extracting(Task::eventId).containsExactly("e-fall", "e-transit");
+        assertThat(due(T0, 2)).extracting(Task::eventId).containsExactly("e-fall", "e-transit");
     }
 
     @Test
@@ -98,7 +98,7 @@ class EventIndexStoreTests {
         event("e-no-keyframe", 2, T0.minusSeconds(20));
         clip("e-no-keyframe", null);
 
-        List<Task> due = store.due(T0, 10);
+        List<Task> due = due(T0, 10);
 
         assertThat(due).extracting(Task::eventId).containsExactly("e-clip-first", "e-no-keyframe");
         assertThat(due.get(0).needsImage()).isTrue();
@@ -114,14 +114,14 @@ class EventIndexStoreTests {
 
         assertThat(store.markTextIndexed("e-1", "hash-1", 4, "e5-small", 0, T0)).isTrue();
 
-        Task left = store.due(T0, 10).get(0);
+        Task left = due(T0, 10).get(0);
         assertThat(left.needsText()).isFalse();
         assertThat(left.needsImage()).isTrue();
         assertThat(left.pointExists()).isTrue();        // 이후 쓰기는 update_vectors
         assertThat(left.textHash()).isEqualTo("hash-1");
 
         assertThat(store.markImageIndexed("e-1", "clip-ko", T0.plusSeconds(1))).isTrue();
-        assertThat(store.due(T0.plusSeconds(1), 10)).isEmpty();
+        assertThat(due(T0.plusSeconds(1), 10)).isEmpty();
 
         Map<String, Object> row = row("e-1");
         assertThat(row).containsEntry("text_hash", "hash-1").containsEntry("text_profile_version", 4L)
@@ -142,14 +142,14 @@ class EventIndexStoreTests {
 
         store.markImageIndexed("e-1", "clip-ko", T0);
 
-        Task left = store.due(T0, 10).get(0);
+        Task left = due(T0, 10).get(0);
         assertThat(left.needsText()).isTrue();
         assertThat(left.needsImage()).isFalse();
         assertThat(left.pointExists()).isTrue();        // image 가 만든 포인트 → text 는 update_vectors
         assertThat(left.textHash()).isNull();
 
         store.markTextIndexed("e-1", "hash-1", 0, "e5-small", left.textGeneration(), T0.plusSeconds(1));
-        assertThat(store.due(T0.plusSeconds(1), 10)).isEmpty();
+        assertThat(due(T0.plusSeconds(1), 10)).isEmpty();
         assertThat(row("e-1").get("image_indexed_at")).isNotNull();   // image 기록은 그대로
     }
 
@@ -160,7 +160,7 @@ class EventIndexStoreTests {
 
         tagEdited("e-1");                               // 6-3 태그 수정이 할 일 (지금은 SQL 로 흉내)
 
-        Task again = store.due(T0, 10).get(0);
+        Task again = due(T0, 10).get(0);
         assertThat(again.needsText()).isTrue();
         assertThat(again.pointExists()).isTrue();       // hash 는 남아 있다 → update_vectors
         assertThat(again.textHash()).isEqualTo("hash-1");
@@ -173,31 +173,31 @@ class EventIndexStoreTests {
         event("e-1", 2, T0.minusSeconds(10));
         store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
         tagEdited("e-1");
-        Task task = store.due(T0, 10).get(0);           // 세대 1 로 렌더링 시작
+        Task task = due(T0, 10).get(0);           // 세대 1 로 렌더링 시작
 
         tagEdited("e-1");                               // 그 사이 다시 수정 → 세대 2
 
         assertThat(store.markTextIndexed("e-1", "hash-old", 0, "e5-small", task.textGeneration(), T0)).isFalse();
-        Task again = store.due(T0, 10).get(0);
+        Task again = due(T0, 10).get(0);
         assertThat(again.needsText()).isTrue();
         assertThat(again.textGeneration()).isEqualTo(2);
         assertThat(row("e-1")).containsEntry("text_hash", "hash-1");    // 옛 결과로 바뀌지 않음
 
         assertThat(store.markTextIndexed("e-1", "hash-2", 0, "e5-small", again.textGeneration(), T0)).isTrue();
-        assertThat(store.due(T0, 10)).isEmpty();
+        assertThat(due(T0, 10)).isEmpty();
     }
 
     /** 장부 행이 생기기 전(첫 인덱싱 중)에 태그가 고쳐져도 같다 — 태그 수정은 행을 세대 1 로 만든다. */
     @Test
     void tagEditBeforeTheFirstRecordAlsoWins() {
         event("e-1", 2, T0.minusSeconds(10));
-        Task task = store.due(T0, 10).get(0);
+        Task task = due(T0, 10).get(0);
         assertThat(task.textGeneration()).isZero();
 
         tagEdited("e-1");
 
         assertThat(store.markTextIndexed("e-1", "hash-old", 0, "e5-small", task.textGeneration(), T0)).isFalse();
-        assertThat(store.due(T0, 10).get(0).textGeneration()).isEqualTo(1);
+        assertThat(due(T0, 10).get(0).textGeneration()).isEqualTo(1);
     }
 
     @Test
@@ -207,9 +207,9 @@ class EventIndexStoreTests {
 
         assertThat(store.recordFailure("e-1", "EmbeddingUnavailable 503", retry)).isTrue();   // 행이 없어도 만든다
 
-        assertThat(store.due(T0, 10)).isEmpty();                                   // backoff 중
-        assertThat(store.due(retry.minusMillis(1), 10)).isEmpty();
-        Task again = store.due(retry, 10).get(0);                                  // 경계 포함
+        assertThat(due(T0, 10)).isEmpty();                                   // backoff 중
+        assertThat(due(retry.minusMillis(1), 10)).isEmpty();
+        Task again = due(retry, 10).get(0);                                  // 경계 포함
         assertThat(again.attempts()).isEqualTo(1);
         assertThat(again.needsText()).isTrue();
 
@@ -229,7 +229,7 @@ class EventIndexStoreTests {
 
         store.recordFailure("e-1", "ImageDecode 422", T0.plusSeconds(30));         // 이미지 작업 실패
 
-        Task left = store.due(T0.plusSeconds(30), 10).get(0);
+        Task left = due(T0.plusSeconds(30), 10).get(0);
         assertThat(left.needsText()).isFalse();
         assertThat(left.pointExists()).isTrue();
         assertThat(left.textHash()).isEqualTo("hash-1");
@@ -248,7 +248,7 @@ class EventIndexStoreTests {
 
         assertThat(store.resetPoint("e-1")).isTrue();
 
-        Task fresh = store.due(T0, 10).get(0);                                     // backoff 도 풀림
+        Task fresh = due(T0, 10).get(0);                                     // backoff 도 풀림
         assertThat(fresh.needsText()).isTrue();
         assertThat(fresh.needsImage()).isTrue();
         assertThat(fresh.pointExists()).isFalse();
@@ -269,7 +269,7 @@ class EventIndexStoreTests {
         store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
 
         assertThat(count()).isEqualTo(1);
-        assertThat(store.due(T0, 10)).isEmpty();
+        assertThat(due(T0, 10)).isEmpty();
     }
 
     @Test
@@ -304,13 +304,77 @@ class EventIndexStoreTests {
         assertThat(count()).isZero();
     }
 
-    /** 6-3 태그 수정이 할 일: text 만 무효화 + 세대 +1, 행이 없으면 세대 1 로 만든다. */
+    /** 사용자 결정(최대 5번): 상한에 닿은 이벤트는 due 에서 빠지고, attempts 를 0 으로 되돌리는 쓰기만 다시 살린다. */
+    @Test
+    void eventsThatReachedTheAttemptCapAreGivenUpUntilReset() {
+        event("e-1", 2, T0.minusSeconds(10));
+        for (int i = 0; i < 4; i++) {
+            store.recordFailure("e-1", "embedding embed-text failed: HTTP 422", T0);
+        }
+        assertThat(store.due(T0, 10, 5, true)).extracting(Task::attempts).containsExactly(4);   // 아직 4번
+
+        store.recordFailure("e-1", "embedding embed-text failed: HTTP 422", T0);
+        assertThat(store.due(T0, 10, 5, true)).isEmpty();                                       // 5번 → 포기
+        assertThat(store.due(T0, 10, 6, true)).hasSize(1);                                      // 상한은 설정값
+
+        store.resetPoint("e-1");                                                                // 복구 경로 1
+        assertThat(store.due(T0, 10, 5, true)).extracting(Task::attempts).containsExactly(0);
+
+        for (int i = 0; i < 5; i++) {
+            store.recordFailure("e-1", "x", T0);
+        }
+        tagEdited("e-1");                                                                       // 복구 경로 2 (6-3 계약)
+        assertThat(store.due(T0, 10, 5, true)).extracting(Task::attempts).containsExactly(0);
+    }
+
+    /** 6-1 은 이미지 벡터를 쓰지 않는다 — image 만 남은 이벤트가 매 sweep 배치 자리를 차지하지 않게. */
+    @Test
+    void textOnlyModeSkipsEventsThatOnlyNeedImages() {
+        event("e-text-done", 2, T0.minusSeconds(10));
+        clip("e-text-done", "keyframes/e-text-done.jpg");
+        store.markTextIndexed("e-text-done", "h", 0, "m", 0, T0);
+        event("e-new", 2, T0.minusSeconds(20));
+        clip("e-new", "keyframes/e-new.jpg");
+
+        assertThat(store.due(T0, 10, 5, false)).extracting(Task::eventId).containsExactly("e-new");
+        assertThat(store.due(T0, 10, 5, true)).extracting(Task::eventId).containsExactly("e-text-done", "e-new");
+    }
+
+    @Test
+    void taskCarriesClassAndEpisodeKey() {
+        db.sql("""
+                        insert into events (event_id, camera_id, type, track_id, class_id, wall_time, raw, payload)
+                        values ('e-started', 'cam-1', 1, 1, 16, :w1, '\\x01', '{"phase":"LOITERING_PHASE_STARTED","episode_id":"cam-1-ep7"}'),
+                               ('e-old-edge', 'cam-1', 1, 1, 0, :w2, '\\x01', '{"phase":"LOITERING_PHASE_UNSPECIFIED","episode_id":""}'),
+                               ('e-fall', 'cam-1', 2, 1, 0, :w3, '\\x01', '{"episode_id":"not-loitering"}')
+                        """)
+                .param("w1", OffsetDateTime.ofInstant(T0.minusSeconds(1), ZoneOffset.UTC))
+                .param("w2", OffsetDateTime.ofInstant(T0.minusSeconds(2), ZoneOffset.UTC))
+                .param("w3", OffsetDateTime.ofInstant(T0.minusSeconds(3), ZoneOffset.UTC))
+                .update();
+
+        List<Task> due = due(T0, 10);
+
+        assertThat(due).extracting(Task::eventId, Task::classId, Task::episodeKey).containsExactly(
+                org.assertj.core.groups.Tuple.tuple("e-started", 16, "cam-1-ep7"),
+                org.assertj.core.groups.Tuple.tuple("e-old-edge", 0, "e-old-edge"),    // 구 엣지: episode 없음 → event_id
+                org.assertj.core.groups.Tuple.tuple("e-fall", 0, "e-fall"));           // Loitering 만 episode 로 접는다
+    }
+
+    /** text·image 둘 다 할 일로, 상한 5 — 기존 테스트의 기본 조회. */
+    private List<Task> due(Instant now, int limit) {
+        return store.due(now, limit, 5, true);
+    }
+
+    /** 6-3 태그 수정이 할 일(포트 계약): text 무효화 + 세대 +1 + 실패 초기화, 행이 없으면 세대 1 로 만든다. */
     private void tagEdited(String eventId) {
         db.sql("""
                         insert into event_index (event_id, text_generation) values (:id, 1)
                         on conflict (event_id) do update set
                             text_indexed_at = null,
-                            text_generation = event_index.text_generation + 1
+                            text_generation = event_index.text_generation + 1,
+                            attempts        = 0,
+                            next_attempt_at = null
                         """)
                 .param("id", eventId)
                 .update();

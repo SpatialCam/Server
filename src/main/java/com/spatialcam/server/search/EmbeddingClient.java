@@ -56,7 +56,7 @@ public class EmbeddingClient {
     public Health health() {
         Map<String, Object> body = RagHttp.call(SERVICE, "health", () -> queryClient.get().uri("/health")
                 .retrieve().onStatus(HttpStatusCode::isError, (req, res) -> {
-                    throw new RagDependencyException(SERVICE, "health", res.getStatusCode().value(), null);
+                    throw new RagDependencyException(SERVICE, "health", res.getStatusCode().value());
                 })
                 .body(RagHttp.JSON_OBJECT));
         if (body == null || !(body.get("ready") instanceof Boolean ready)) {
@@ -103,7 +103,7 @@ public class EmbeddingClient {
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(form.build())
                 .retrieve().onStatus(HttpStatusCode::isError, (req, res) -> {
-                    throw new RagDependencyException(SERVICE, "embed-image", res.getStatusCode().value(), null);
+                    throw new RagDependencyException(SERVICE, "embed-image", res.getStatusCode().value());
                 })
                 .body(RagHttp.JSON_OBJECT));
         if (body == null || !(body.get("dim") instanceof Number dim) || !(body.get("crops") instanceof List<?> crops)
@@ -123,7 +123,7 @@ public class EmbeddingClient {
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(request)
                 .retrieve().onStatus(HttpStatusCode::isError, (req, res) -> {
-                    throw new RagDependencyException(SERVICE, operation, res.getStatusCode().value(), null);
+                    throw new RagDependencyException(SERVICE, operation, res.getStatusCode().value());
                 })
                 .body(RagHttp.JSON_OBJECT));
         if (body == null || !(body.get("dim") instanceof Number dim) || !(body.get("vectors") instanceof List<?> list)

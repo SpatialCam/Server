@@ -27,9 +27,21 @@ class RagClientConfigTests {
     void disabledByDefaultMeansNoClients() {
         runner.run(ctx -> {
             assertThat(ctx).hasNotFailed();
-            assertThat(ctx).doesNotHaveBean(EmbeddingClient.class).doesNotHaveBean(QdrantClient.class);
+            assertThat(ctx).doesNotHaveBean(EmbeddingClient.class).doesNotHaveBean(QdrantClient.class)
+                    .doesNotHaveBean(RagStatus.class);
             assertThat(ctx.getBean(RagProperties.class).enabled()).isFalse();
         });
+    }
+
+    /** 워커는 저장소 bean 들이 있어도 rag.enabled=false 면 만들어지지 않는다(그래서 기존 테스트는 Qdrant 없이 돈다). */
+    @Test
+    void indexingWorkerExistsOnlyWhenEnabled() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(Props.class, RagClientConfig.class, IndexingWorker.class)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).doesNotHaveBean(IndexingWorker.class);
+                });
     }
 
     @Test
@@ -57,6 +69,10 @@ class RagClientConfigTests {
             assertThat(p.qdrant().readTimeout()).isEqualTo(Duration.ofSeconds(3));
             assertThat(p.qdrant().alias()).isEqualTo("events");
             assertThat(p.evalMode()).isFalse();
+            assertThat(p.maxAttempts()).isEqualTo(5);
+            assertThat(p.indexing().sweepInterval()).isEqualTo(Duration.ofSeconds(30));
+            assertThat(p.indexing().batchSize()).isEqualTo(32);
+            assertThat(p.indexing().retryMax()).isEqualTo(Duration.ofMinutes(10));
         });
     }
 }

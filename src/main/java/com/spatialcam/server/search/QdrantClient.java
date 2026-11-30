@@ -223,7 +223,7 @@ public class QdrantClient {
                         return null;
                     }
                     if (res.getStatusCode().isError()) {
-                        throw new RagDependencyException(SERVICE, "get-collection", res.getStatusCode().value(), null);
+                        throw new RagDependencyException(SERVICE, "get-collection", res.getStatusCode().value());
                     }
                     return res.bodyTo(RagHttp.JSON_OBJECT);
                 }));
@@ -305,7 +305,7 @@ public class QdrantClient {
                     if (status == HttpStatus.NOT_FOUND.value() && mentionsMissingPoint(res)) {
                         throw new RagDependencyException.PointNotFound("update-vectors");
                     }
-                    throw new RagDependencyException(SERVICE, "update-vectors", status, null);
+                    throw new RagDependencyException(SERVICE, "update-vectors", status);
                 })
                 .toBodilessEntity());
     }
@@ -405,7 +405,7 @@ public class QdrantClient {
             }
             return spec.retrieve()
                     .onStatus(HttpStatusCode::isError, (req, res) -> {
-                        throw new RagDependencyException(SERVICE, operation, res.getStatusCode().value(), null);
+                        throw new RagDependencyException(SERVICE, operation, res.getStatusCode().value());
                     })
                     .body(RagHttp.JSON_OBJECT);
         });

@@ -10,15 +10,37 @@ package com.spatialcam.server.search;
  */
 public class RagDependencyException extends RuntimeException {
 
+    /** 실패가 어디서 났는가 — 인덱싱 워커가 "서비스 장애" 와 "이 이벤트 탓" 을 가르는 입력({@link IndexingFailures}). */
+    public enum Reason {
+        /** 응답은 왔고 HTTP 오류 상태. {@link #status()} 에 값이 있다. */
+        HTTP_STATUS,
+        /** 연결 실패·timeout 등 응답을 못 받음. */
+        IO,
+        /** 응답은 왔는데 기대한 모양이 아님(JSON 아님, 벡터 수·차원 불일치 등). */
+        MALFORMED
+    }
+
     private final String service;
     private final String operation;
     private final Integer status;
+    private final Reason reason;
 
-    public RagDependencyException(String service, String operation, Integer status, String detail) {
+    /** HTTP 오류 상태. */
+    public RagDependencyException(String service, String operation, int status) {
+        this(service, operation, Reason.HTTP_STATUS, status, null);
+    }
+
+    /** 응답 없음(IO) 또는 해석 실패(MALFORMED). detail 은 예외 클래스명 등 — 본문 금지. */
+    public RagDependencyException(String service, String operation, Reason reason, String detail) {
+        this(service, operation, reason, null, detail);
+    }
+
+    private RagDependencyException(String service, String operation, Reason reason, Integer status, String detail) {
         super(service + " " + operation + " failed: " + (status != null ? "HTTP " + status : detail));
         this.service = service;
         this.operation = operation;
         this.status = status;
+        this.reason = reason;
     }
 
     /** "embedding" 또는 "qdrant". */
@@ -36,6 +58,10 @@ public class RagDependencyException extends RuntimeException {
         return status;
     }
 
+    public Reason reason() {
+        return reason;
+    }
+
     /**
      * Qdrant 에 그 포인트가 없다(update_vectors 등). 장부의 "포인트 있음" 이 Qdrant 와 어긋난 상황(볼륨 유실·재구축·숨김
      * 해제) — 인덱싱 워커는 {@link EventIndexStore#resetPoint} 후 upsert 로 다시 만든다. 그냥 실패로 두면 무한 backoff.
@@ -44,7 +70,7 @@ public class RagDependencyException extends RuntimeException {
     public static class PointNotFound extends RagDependencyException {
 
         public PointNotFound(String operation) {
-            super("qdrant", operation, 404, null);
+            super("qdrant", operation, 404);
         }
     }
 }
