@@ -1,0 +1,400 @@
+package com.spatialcam.server.search;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.client.RestClient;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.qdrant.QdrantContainer;
+
+import com.spatialcam.edge.event.v1.EventDTO;
+import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.edge.event.v1.FallData;
+import com.spatialcam.edge.event.v1.LoiteringData;
+import com.spatialcam.edge.event.v1.LoiteringPhase;
+import com.spatialcam.edge.event.v1.TransitData;
+import com.spatialcam.edge.event.v1.TransitEnd;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.auth.AuthCookies;
+import com.spatialcam.server.event.EventMapper;
+import com.spatialcam.server.event.EventStore;
+import com.spatialcam.server.search.IndexingWorkerTests.FakeEmbedder;
+import com.spatialcam.server.search.IndexingWorkerTests.Tracker;
+import com.spatialcam.server.search.RagDependencyException.Reason;
+
+/**
+ * POST /api/search 끝까지: 실제 Tomcat + Postgres + 실제 Qdrant + 실제 인덱싱 워커(가짜 임베더). 이벤트는 수신 경로의 저장
+ * 포트로 넣고 워커를 깨워 인덱싱을 기다린다(sweep 은 1시간이라 테스트가 부를 때만 돈다). 기준 시각은 평가 모드의
+ * referenceTime 으로 고정한다. 이름·문장은 예시.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spring.grpc.server.port=0",
+        "spatialcam.auth.admin-password=" + SearchApiTests.ADMIN_PASSWORD,
+        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY=",
+        "spatialcam.rag.enabled=true",
+        "spatialcam.rag.eval-mode=true",
+        "spatialcam.rag.indexing.start-delay=0s",
+        "spatialcam.rag.indexing.sweep-interval=1h"
+})
+@Import({TestcontainersConfiguration.class, SearchApiTests.FakeEmbedding.class})
+@Testcontainers
+class SearchApiTests {
+
+    static final String ADMIN_PASSWORD = "search-test-admin";
+    static final String PASSWORD = "quiet-search-river";
+    static final String REF = "2026-11-25T21:00:00+09:00";   // 수요일 21:00 KST
+
+    @Container
+    static final QdrantContainer QDRANT = new QdrantContainer(QdrantClientTests.IMAGE).withApiKey(QdrantClientTests.KEY);
+
+    @DynamicPropertySource
+    static void qdrant(DynamicPropertyRegistry r) {
+        r.add("spatialcam.rag.qdrant.url", () -> "http://" + QDRANT.getHost() + ":" + QDRANT.getMappedPort(6333));
+        r.add("spatialcam.rag.qdrant.api-key", () -> QdrantClientTests.KEY);
+        r.add("spatialcam.rag.qdrant.alias", () -> "search_api");
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class FakeEmbedding {
+
+        @Bean
+        @Primary
+        FakeEmbedder fakeEmbedder() {
+            return new FakeEmbedder(new Tracker());
+        }
+    }
+
+    @Value("${local.server.port}")
+    int port;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    EventStore events;
+
+    @Autowired
+    IndexingWorker worker;
+
+    @Autowired
+    RagStatus status;
+
+    @Autowired
+    FakeEmbedder embedder;
+
+    RestClient http;
+    String alice;
+    String bob;
+    String camA;
+    String camB;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        http = RestClient.builder().baseUrl("http://localhost:" + port)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (!status.isReady() && System.nanoTime() < deadline) {   // 기동 직후 첫 사이클이 컬렉션을 만든다
+            worker.wake();
+            Thread.sleep(50);
+        }
+        assertThat(status.isReady()).isTrue();
+        embedder.down = null;
+        String aliceName = newUser();
+        String bobName = newUser();
+        alice = login(aliceName);
+        bob = login(bobName);
+        camA = "cam-a-" + UUID.randomUUID();
+        camB = "cam-b-" + UUID.randomUUID();
+        own(aliceName, camA);
+        own(bobName, camB);
+        embedder.queryMeans.put("넘어진 사람", "사람이 넘어졌다.");   // 이 질의는 낙상 문장과 같은 뜻
+    }
+
+    // ---------------------------------------------------------------- 의미 검색
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void semanticSearchRanksMyEventsOnlyAndFoldsEpisodes() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String started = save(loitering(camA, "2026-11-24T20:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-a"));
+        String ended = save(loitering(camA, "2026-11-24T20:30:00+09:00", LoiteringPhase.LOITERING_PHASE_ENDED, "ep-a"));
+        String transit = save(transit(camA, "2026-11-25T10:00:00+09:00"));
+        String bobsFall = save(fall(camB, "2026-11-24T19:00:00+09:00"));
+        indexed(fall, started, ended, transit, bobsFall);
+
+        ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        Map<String, Object> body = res.getBody();
+        assertThat(body).containsEntry("query", "넘어진 사람").containsEntry("noMatch", false);
+        assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("from", null).containsEntry("to", null)
+                .containsEntry("hours", null).containsEntry("people", List.of()).containsEntry("text", "넘어진 사람");
+        List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
+        assertThat(ids(items)).doesNotContain(bobsFall).hasSize(3);          // 격리 + 체류 하나로 접힘
+        assertThat(items.get(0)).containsEntry("eventId", fall).containsEntry("matchedBy", List.of("text"))
+                .containsEntry("episodeKey", fall).containsEntry("type", "FALL").containsEntry("typeCode", 2)
+                .containsEntry("cameraId", camA).containsKeys("occurredAt", "unread", "companions", "clip", "personName");
+        assertThat(((Number) items.get(0).get("score")).doubleValue()).isEqualTo(1.0 / 61, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(items.stream().filter(i -> "ep-a".equals(i.get("episodeKey")))).hasSize(1);
+
+        List<Map<String, Object>> bobs = (List<Map<String, Object>>) search(bob, Map.of("query", "넘어진 사람"))
+                .getBody().get("items");
+        assertThat(ids(bobs)).containsExactly(bobsFall);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void timeConditionsFilterAndAreShownAsInterpreted() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String today = save(fall(camA, "2026-11-25T10:00:00+09:00"));
+        indexed(fall, today);
+
+        Map<String, Object> body = search(alice, Map.of("query", "어제 넘어진 사람", "referenceTime", REF)).getBody();
+
+        assertThat((Map<String, Object>) body.get("interpreted"))
+                .containsEntry("from", "2026-11-24T00:00:00+09:00").containsEntry("to", "2026-11-25T00:00:00+09:00")
+                .containsEntry("hours", null).containsEntry("text", "넘어진 사람");
+        assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactly(fall);
+
+        Map<String, Object> morning = search(alice, Map.of("query", "어제 아침 넘어진 사람", "referenceTime", REF)).getBody();
+        assertThat((Map<String, Object>) morning.get("interpreted")).containsEntry("hours", List.of(6, 7, 8, 9));
+        assertThat(morning).containsEntry("noMatch", true).containsEntry("items", List.of());
+    }
+
+    // ---------------------------------------------------------------- 필터만 질의 (8.4)
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void filterOnlyQueryListsNewestFirstFoldedWithoutEmbedding() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        save(loitering(camA, "2026-11-24T20:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-f"));
+        String ended = save(loitering(camA, "2026-11-24T20:30:00+09:00", LoiteringPhase.LOITERING_PHASE_ENDED, "ep-f"));
+        save(transit(camA, "2026-11-25T10:00:00+09:00"));
+        save(base(camA, "2026-11-24T21:00:00+09:00", EventType.EVENT_TYPE_UNKNOWN_DETECTED));   // 검색 대상 아님
+        save(fall(camB, "2026-11-24T22:00:00+09:00"));                                        // 남의 것
+        int queries = embedder.queryCalls.get();
+
+        Map<String, Object> body = search(alice, Map.of("query", "어제", "referenceTime", REF)).getBody();
+
+        assertThat(embedder.queryCalls.get()).isEqualTo(queries);            // 벡터 검색 안 함
+        assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("text", "");
+        List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
+        assertThat(ids(items)).containsExactly(ended, fall);                 // 최신순, 체류는 가장 최근 1건
+        assertThat(items.get(0)).containsEntry("score", null).containsEntry("matchedBy", List.of())
+                .containsEntry("episodeKey", "ep-f");
+
+        List<Map<String, Object>> seven = (List<Map<String, Object>>) search(alice,
+                Map.of("query", "어제 저녁 7시", "referenceTime", REF)).getBody().get("items");
+        assertThat(ids(seven)).containsExactly(fall);                        // 18–19시만
+    }
+
+    @Test
+    void userWithoutCamerasGetsNoMatchWithoutTouchingTheIndex() {
+        String carol = login(newUser());
+        int queries = embedder.queryCalls.get();
+
+        ResponseEntity<Map> res = search(carol, Map.of("query", "넘어진 사람"));
+
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        assertThat(res.getBody()).containsEntry("noMatch", true).containsEntry("items", List.of());
+        assertThat(embedder.queryCalls.get()).isEqualTo(queries);
+    }
+
+    // ---------------------------------------------------------------- 400 / 503
+
+    @Test
+    void invalidRequestsAre400WithoutEchoingTheQuery() {
+        String secret = "엄마비밀";
+        assertBadRequest(search(alice, Map.of("query", "   ")), "query is required");
+        assertBadRequest(search(alice, Map.of("query", secret.repeat(51))), "at most 200");   // 204자
+        assertBadRequest(search(alice, Map.of("query", secret, "referenceTime", "2026-11-25T21:00:00")), "UTC offset");
+        assertBadRequest(search(alice, Map.of("referenceTime", REF)), "query is required");
+        assertBadRequest(http.post().uri("/api/search").header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .contentType(MediaType.APPLICATION_JSON).retrieve().toEntity(Map.class), null);
+        assertThat(search(alice, Map.of("query", "가".repeat(200))).getStatusCode().value()).isEqualTo(200);   // 경계
+    }
+
+    @Test
+    void dependencyFailuresAndNotReadyAre503Unavailable() {
+        embedder.down = new RagDependencyException("embedding", "embed-text", Reason.IO, "ResourceAccessException");
+        try {
+            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+            assertUnavailable(res, SearchController.UNAVAILABLE_TYPE.toString());
+            assertThat((String) res.getBody().get("detail")).doesNotContain("넘어진");
+            // 필터만 질의는 임베딩을 부르지 않는다
+            assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
+        } finally {
+            embedder.down = null;
+        }
+
+        status.restart();                                                    // 인덱스 준비 중
+        try {
+            assertUnavailable(search(alice, Map.of("query", "어제", "referenceTime", REF)),
+                    SearchController.UNAVAILABLE_TYPE.toString());
+        } finally {
+            status.ready();
+        }
+    }
+
+    // ---------------------------------------------------------------- 인증·CSRF·권한
+
+    @Test
+    void cookieAuthenticatedSearchNeedsTheCsrfToken() {
+        String name = newUser();
+        String cookie = AuthCookies.NAME + "=" + cookieValue(http.post().uri("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("username", name, "password", PASSWORD))
+                .retrieve().toEntity(Map.class), AuthCookies.NAME);
+        String xsrf = cookieValue(http.get().uri("/api/auth/me").header(HttpHeaders.COOKIE, cookie)
+                .retrieve().toEntity(Map.class), "XSRF-TOKEN");
+
+        int without = http.post().uri("/api/search").header(HttpHeaders.COOKIE, cookie)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "넘어진 사람"))
+                .retrieve().toBodilessEntity().getStatusCode().value();
+        int with = http.post().uri("/api/search").header(HttpHeaders.COOKIE, cookie + "; XSRF-TOKEN=" + xsrf)
+                .header("X-XSRF-TOKEN", xsrf).contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "넘어진 사람"))
+                .retrieve().toBodilessEntity().getStatusCode().value();
+
+        assertThat(without).isEqualTo(403);
+        assertThat(with).isEqualTo(200);
+    }
+
+    @Test
+    void anonymousIs401AndAdminIs403() {
+        int anonymous = http.post().uri("/api/search").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("query", "넘어진 사람")).retrieve().toBodilessEntity().getStatusCode().value();
+        String admin = (String) http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", "admin", "password", ADMIN_PASSWORD)).retrieve().toEntity(Map.class)
+                .getBody().get("access_token");
+
+        assertThat(anonymous).isEqualTo(401);
+        assertThat(search(admin, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(403);
+    }
+
+    @Test
+    void fuseAndFoldKeepTheBestRankPerEpisode() {
+        List<SearchService.Ranked> fused = SearchService.fuse(List.of("text", "frame"), List.of(
+                List.of(new QdrantClient.ScoredPoint("a", 0.9, "ep"), new QdrantClient.ScoredPoint("b", 0.8, "b")),
+                List.of(new QdrantClient.ScoredPoint("b", 0.7, "b"), new QdrantClient.ScoredPoint("c", 0.6, "ep"))));
+        assertThat(fused).extracting(SearchService.Ranked::eventId).containsExactly("b", "a", "c");   // b 는 두 신호
+        assertThat(fused.get(0).score()).isEqualTo(1.0 / 62 + 1.0 / 61, org.assertj.core.data.Offset.offset(1e-12));
+        assertThat(fused.get(0).matchedBy()).containsExactly("text", "frame");
+        assertThat(SearchService.fold(fused)).extracting(SearchService.Ranked::eventId).containsExactly("b", "a");
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private ResponseEntity<Map> search(String token, Map<String, Object> body) {
+        return http.post().uri("/api/search").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toEntity(Map.class);
+    }
+
+    private static void assertBadRequest(ResponseEntity<Map> res, String detailPart) {
+        assertThat(res.getStatusCode().value()).isEqualTo(400);
+        if (detailPart != null) {
+            assertThat((String) res.getBody().get("detail")).contains(detailPart).doesNotContain("엄마비밀");
+        }
+    }
+
+    private static void assertUnavailable(ResponseEntity<Map> res, String type) {
+        assertThat(res.getStatusCode().value()).isEqualTo(503);
+        assertThat(res.getBody()).containsEntry("type", type).containsEntry("status", 503);
+    }
+
+    /** 워커를 깨워 이 이벤트들이 인덱싱될 때까지 기다린다. */
+    private void indexed(String... eventIds) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            int done = jdbc.sql("select count(*) from event_index where event_id in (:ids) and text_indexed_at is not null")
+                    .param("ids", List.of(eventIds)).query(Integer.class).single();
+            if (done == eventIds.length) {
+                return;
+            }
+            worker.wake();
+            Thread.sleep(50);
+        }
+        throw new AssertionError("events were not indexed in time");
+    }
+
+    private String save(EventDTO.Builder dto) {
+        EventDTO built = dto.build();
+        assertThat(events.saveIfAbsent(EventMapper.toRecord(built))).isTrue();
+        return built.getEventId();
+    }
+
+    private static EventDTO.Builder base(String camera, String at, EventType type) {
+        return EventDTO.newBuilder().setEventId("e-" + UUID.randomUUID()).setCameraId(camera).setType(type)
+                .setTrackId(3).setClassId(0).setWallTimeUnixMs(OffsetDateTime.parse(at).toInstant().toEpochMilli());
+    }
+
+    private static EventDTO.Builder fall(String camera, String at) {
+        return base(camera, at, EventType.EVENT_TYPE_FALL).setFall(FallData.newBuilder().setAspectAfter(0.5f));
+    }
+
+    private static EventDTO.Builder transit(String camera, String at) {
+        return base(camera, at, EventType.EVENT_TYPE_TRANSIT)
+                .setTransit(TransitData.newBuilder().setEnd(TransitEnd.TRANSIT_END_SETTLED));
+    }
+
+    private static EventDTO.Builder loitering(String camera, String at, LoiteringPhase phase, String episode) {
+        return base(camera, at, EventType.EVENT_TYPE_LOITERING).setLoitering(LoiteringData.newBuilder()
+                .setPhase(phase).setDwellSec(phase == LoiteringPhase.LOITERING_PHASE_ENDED ? 1800f : 60f)
+                .setEpisodeId(episode));
+    }
+
+    private static List<Object> ids(List<Map<String, Object>> items) {
+        return items.stream().map(i -> i.get("eventId")).toList();
+    }
+
+    private String newUser() {
+        String name = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        assertThat(http.post().uri("/api/auth/signup").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", name, "password", PASSWORD, "privacyConsent", true))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
+        return name;
+    }
+
+    private String login(String username) {
+        ResponseEntity<Map> res = http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", username, "password", PASSWORD)).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        return (String) res.getBody().get("access_token");
+    }
+
+    private void own(String username, String cameraId) {
+        jdbc.sql("""
+                        insert into cameras (camera_id, secret_hash, owner_id, claimed_at)
+                        values (:camera, '{noop}unused', (select id from users where username = :user), now())
+                        """)
+                .param("camera", cameraId).param("user", username).update();
+    }
+
+    private static String cookieValue(ResponseEntity<?> res, String name) {
+        String c = res.getHeaders().getOrEmpty(HttpHeaders.SET_COOKIE).stream()
+                .filter(s -> s.startsWith(name + "=")).findFirst()
+                .orElseThrow(() -> new AssertionError("no Set-Cookie " + name));
+        int semi = c.indexOf(';');
+        return c.substring(name.length() + 1, semi < 0 ? c.length() : semi);
+    }
+}

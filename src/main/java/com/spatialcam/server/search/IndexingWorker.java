@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.dao.DataAccessException;
@@ -107,6 +108,8 @@ public class IndexingWorker implements SmartLifecycle {
     private String textModel;
     private int textDim;
 
+    /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시해야 한다(없으면 rag.enabled=true 기동이 "No default constructor" 로 실패). */
+    @Autowired
     public IndexingWorker(EventIndexStore ledger, RenderInputStore inputs, KoreanSentenceRenderer renderer,
                           EmbeddingClient embedding, QdrantClient qdrant, RagProperties properties, RagStatus status) {
         this(ledger, inputs, renderer, embedding, qdrant, properties, status, Clock.systemUTC());

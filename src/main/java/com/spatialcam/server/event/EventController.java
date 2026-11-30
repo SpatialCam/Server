@@ -51,7 +51,7 @@ public class EventController {
                             String description, String localId, String personName, ClipView clip, boolean unread,
                             List<CompanionView> companions) {
 
-        static EventView from(EventFeedService.EventResult e) {
+        public static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
             return new EventView(e.eventId(), e.cameraId(), e.type(), e.typeCode(), e.occurredAt(), e.description(),
                     e.localId(), e.personName(),

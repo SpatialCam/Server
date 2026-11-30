@@ -86,7 +86,7 @@ public class SecurityConfig {
                         // 얼굴 데이터(후보·프로필)는 카메라 소유자만 — 운영자 계정으로는 볼 수 없다 (최소 권한)
                         .requestMatchers("/api/unknowns", "/api/unknowns/**",
                                 "/api/profiles", "/api/profiles/**", "/api/events", "/api/events/**",
-                                "/api/stream").hasRole("USER")
+                                "/api/stream", "/api/search", "/api/search/**").hasRole("USER")
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
                 // 토큰 없음, 위조, 만료 -> 401 + "WWW-Authenticate: Bearer ..." (RFC 6750) — 헤더든 쿠키든 같은 검증

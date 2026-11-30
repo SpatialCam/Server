@@ -57,9 +57,23 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 ? jdbc.sql(FEED.formatted(""))
                 : jdbc.sql(FEED.formatted("and e.wall_time < :before"))
                         .param("before", OffsetDateTime.ofInstant(before, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
-        return sql.param("owner", ownerId)
-                .param("limit", limit)
-                .query((rs, n) -> new FeedRow(
+        return rows(sql.param("owner", ownerId).param("limit", limit));
+    }
+
+    @Override
+    public List<FeedRow> byIds(long ownerId, Collection<String> eventIds) {
+        if (eventIds.isEmpty()) {
+            return List.of();
+        }
+        // 피드와 같은 문장(소유 범위·이름 규칙·클립 링크·unread)에 id 조건만 더한다
+        return rows(jdbc.sql(FEED.formatted("and e.event_id in (:ids)"))
+                .param("ids", eventIds)
+                .param("owner", ownerId)
+                .param("limit", eventIds.size()));
+    }
+
+    private List<FeedRow> rows(JdbcClient.StatementSpec sql) {
+        return sql.query((rs, n) -> new FeedRow(
                         rs.getString("event_id"),
                         rs.getString("camera_id"),
                         rs.getInt("type"),

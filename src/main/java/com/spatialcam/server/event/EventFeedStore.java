@@ -18,6 +18,12 @@ public interface EventFeedStore {
      */
     List<FeedRow> recent(long ownerId, Instant before, int limit);
 
+    /**
+     * 주어진 이벤트들의 피드 행(검색 결과 표시용 — 피드와 같은 모양·같은 이름 규칙). 내 카메라 것만, 순서는 보장하지 않는다
+     * (호출자가 검색 순위대로 다시 놓는다). 남의 이벤트 id·없는 id 는 결과에 없다.
+     */
+    List<FeedRow> byIds(long ownerId, Collection<String> eventIds);
+
     /** 읽음 지점 이후에 서버가 받은 내 카메라 이벤트 수 (읽음 지점이 없으면 전부). */
     long unreadCount(long ownerId);
 

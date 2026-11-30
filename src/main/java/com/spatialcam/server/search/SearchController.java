@@ -1,0 +1,102 @@
+package com.spatialcam.server.search;
+
+import java.net.URI;
+import java.time.OffsetDateTime;
+import java.util.List;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import com.fasterxml.jackson.annotation.JsonUnwrapped;
+import com.spatialcam.server.auth.CurrentUser;
+import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.event.EventController.EventView;
+
+import lombok.RequiredArgsConstructor;
+
+/**
+ * {@code POST /api/search} — 자연어 검색 (REQ-03, rag_design 11절). USER 만(운영자는 얼굴·이름 데이터에 접근하지 않는다),
+ * 쿠키 인증이면 CSRF 토큰 필요(기존 규칙).
+ *
+ * <p>RAG 가 꺼져 있어도 이 컨트롤러는 항상 있다(결정 B): 꺼짐·준비 안 됨·의존 장애는 503 ProblemDetail 이고, 대시보드가
+ * 검색 UI 를 숨길 수 있게 type 으로 구분한다({@link #DISABLED_TYPE} / {@link #UNAVAILABLE_TYPE}).
+ */
+@RestController
+@RequestMapping("/api/search")
+@RequiredArgsConstructor
+public class SearchController {
+
+    /** 꺼짐: rag.enabled=false 또는 인덱서가 RAG 를 끔(차원 불일치 포기) — 운영자가 고치기 전엔 그대로. */
+    public static final URI DISABLED_TYPE = URI.create("urn:spatialcam:problem:search-disabled");
+    /** 일시적: 인덱스 준비 중, 임베딩·Qdrant 장애 — 나중에 다시 될 수 있다. */
+    public static final URI UNAVAILABLE_TYPE = URI.create("urn:spatialcam:problem:search-unavailable");
+
+    private final SearchService search;
+
+    /**
+     * @param query         검색어 (1~200자)
+     * @param referenceTime 평가 전용 — spatialcam.rag.eval-mode=true 일 때만, offset 포함 ISO-8601. 대시보드는 보내지 않는다
+     */
+    public record SearchRequest(String query, String referenceTime) {
+    }
+
+    /**
+     * @param query       보낸 검색어 그대로
+     * @param interpreted 이렇게 해석했다 — 화면이 "어제 · 18–22시로 걸러서 검색함" 처럼 보여 준다
+     * @param noMatch     보여 줄 결과 없음 → 화면이 "관련 영상을 찾을 수 없습니다"(에러 아님)
+     * @param items       결과 (최대 10, 같은 체류는 하나로 접힘)
+     */
+    public record SearchResponse(String query, Interpreted interpreted, boolean noMatch, List<SearchItem> items) {
+    }
+
+    /**
+     * @param from   기간 시작(포함, +09:00), 날짜 조건이 없으면 null
+     * @param to     기간 끝(제외), 날짜 조건이 없으면 null
+     * @param hours  KST 시 목록(오름차순), 시간대 조건이 없으면 null
+     * @param people 사람 조건(6-3 에서 채움) — 지금은 항상 빈 배열
+     * @param text   시간 표현을 뺀 의미 문장. 비면 필터만으로 최신순 검색
+     */
+    public record Interpreted(OffsetDateTime from, OffsetDateTime to, List<Integer> hours, List<String> people,
+                              String text) {
+    }
+
+    /**
+     * 결과 하나 = 피드 항목(EventView, 같은 매퍼)의 필드 + 검색 정보. JSON 에서는 평평하게 합쳐진다.
+     *
+     * @param score      RRF 점수(높을수록 위). 필터만 검색이면 null
+     * @param matchedBy  이 결과를 낸 신호 ("text"; 6-2 부터 "frame", "person"). 필터만 검색이면 빈 배열
+     * @param episodeKey 접기 키 — 같은 체류의 STARTED·ENDED 는 하나로 접혀 대표 1건만 나온다
+     */
+    public record SearchItem(@JsonUnwrapped EventView event, Double score, List<String> matchedBy, String episodeKey) {
+    }
+
+    @PostMapping
+    public SearchResponse search(Authentication auth, @RequestBody(required = false) SearchRequest req) {
+        if (req == null) {
+            throw new InvalidRequestException("query is required");
+        }
+        SearchService.Result r = search.search(CurrentUser.id(auth), req.query(), req.referenceTime());
+        ParsedQuery p = r.parsed();
+        return new SearchResponse(req.query(),
+                new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), List.of(), p.text()),
+                r.noMatch(),
+                r.items().stream().map(i -> new SearchItem(EventView.from(i.event()), i.score(), i.matchedBy(),
+                        i.episodeKey())).toList());
+    }
+
+    @ExceptionHandler(SearchUnavailableException.class)
+    ResponseEntity<ProblemDetail> unavailable(SearchUnavailableException e) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage());
+        boolean disabled = e.kind() == SearchUnavailableException.Kind.DISABLED;
+        pd.setType(disabled ? DISABLED_TYPE : UNAVAILABLE_TYPE);
+        pd.setTitle(disabled ? "Search disabled" : "Search unavailable");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(pd);
+    }
+}

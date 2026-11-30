@@ -897,6 +897,21 @@ class IndexingWorkerTests {
             });
         }
 
+        /** 질의 → 그 질의가 "의미상 같은" 문장 — 검색 테스트가 순위를 결정적으로 만들려고(없으면 질의 자체의 해시 벡터). */
+        final Map<String, String> queryMeans = new ConcurrentHashMap<>();
+        final AtomicInteger queryCalls = new AtomicInteger();
+
+        @Override
+        public float[] embedQuery(String query) {
+            return tracker.around(() -> {
+                queryCalls.incrementAndGet();
+                if (down != null) {
+                    throw down;
+                }
+                return vector(queryMeans.getOrDefault(query, query), textDim);
+            });
+        }
+
         static float[] vector(String s, int dim) {
             try {
                 byte[] h = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));

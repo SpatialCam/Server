@@ -49,6 +49,24 @@ public class EventFeedService {
         return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()))).toList();
     }
 
+    /**
+     * 검색 결과 표시: 주어진 이벤트들을 피드와 같은 모양으로, <b>주어진 순서대로</b>(검색 순위). 내 카메라 것만 — 남의 id·없는 id 는
+     * 빠진다(검색 쪽 카메라 필터에 더한 두 번째 소유 확인). 같은 읽기 전용 트랜잭션에서 동반 대상까지.
+     */
+    @Transactional(readOnly = true)
+    public List<EventResult> byIds(long ownerId, List<String> eventIds) {
+        if (eventIds.isEmpty()) {
+            return List.of();
+        }
+        Map<String, EventFeedStore.FeedRow> rows = new java.util.HashMap<>();
+        store.byIds(ownerId, eventIds).forEach(r -> rows.put(r.eventId(), r));
+        Map<String, List<EventFeedStore.CompanionRow>> companions = rows.isEmpty()
+                ? Map.of()
+                : store.companions(ownerId, rows.keySet());
+        return eventIds.stream().filter(rows::containsKey).distinct()
+                .map(id -> toResult(rows.get(id), companions.getOrDefault(id, List.of()))).toList();
+    }
+
     @Transactional(readOnly = true)
     public long unreadCount(long ownerId) {
         return store.unreadCount(ownerId);

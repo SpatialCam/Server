@@ -33,10 +33,16 @@ public class JdbcEventIndexStore implements EventIndexStore {
      * point_exists: text 와 image 중 먼저 성공한 쪽이 upsert 로 포인트를 만든다 → 어느 쪽이든 기록이 있으면 포인트가 있다.
      *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
      */
+    /**
+     * 접기 키(rag_design 4절): Loitering 이면 payload 의 episode_id(STARTED·ENDED 를 묶음), 아니면(또는 구 엣지라 비었으면)
+     * event_id. 인덱싱 payload 와 필터만 질의(검색)가 같은 식을 쓴다. 별칭 e = events.
+     */
+    static final String EPISODE_KEY = "case when e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> ''"
+            + " then e.payload ->> 'episode_id' else e.event_id end";
+
     private static final String DUE = """
             select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
-                   case when e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> ''
-                        then e.payload ->> 'episode_id' else e.event_id end as episode_key,
+                   %s as episode_key,
                    (x.text_indexed_at is null) as needs_text,
                    (c.keyframe_key is not null and x.image_indexed_at is null) as needs_image,
                    (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
@@ -52,7 +58,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
               and coalesce(x.attempts, 0) < :maxAttempts
             order by e.wall_time desc, e.event_id desc
             limit :limit
-            """;
+            """.formatted(EPISODE_KEY);
 
     /** 세대가 같을 때만 갱신(on conflict … where) — 렌더링 중 태그가 바뀌었으면 0행 → false. */
     private static final String MARK_TEXT = """
