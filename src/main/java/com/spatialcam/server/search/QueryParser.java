@@ -1,6 +1,5 @@
 package com.spatialcam.server.search;
 
-import java.text.Normalizer;
 import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.DayOfWeek;
@@ -31,8 +30,11 @@ import org.springframework.stereotype.Component;
  *   <li><b>순수 함수</b>: 기준 시각을 인자로 받는다({@link #parse(String, Instant)}). 평가용 referenceTime 의 허용 여부
  *       (eval-mode)와 형식 오류(offset 없음 → 400)는 컨트롤러가 판단하고, 여기에는 이미 확정된 시각만 들어온다.
  *       {@link #parse(String)} 은 주입된 시계(운영: 현재 시각)를 쓴다.</li>
- *   <li><b>정규화</b>: 먼저 NFKC + 모든 공백 문자(NBSP·전각 공백 등)를 보통 공백으로 — 전각 숫자 "３시", NBSP 가 낀 "오후 3시"도
- *       같은 규칙으로 해석된다.</li>
+ *   <li><b>정규화</b>: 전각 ASCII(U+FF01–FF5E, "３시"·"１１／３")를 반각으로, 모든 공백 문자(\p{Z}: NBSP·전각 공백 등)를 보통
+ *       공백으로. NFKC 는 쓰지 않는다 — 호환 자모를 조합형으로 바꿔("ㅋㅋ", "ㄱㅏ방"→"가방") 문장과 앞말 검사를 망가뜨린다.
+ *       한글·자모는 그대로 둔다.</li>
+ *   <li><b>접속어</b>: 지운 시간 표현에 바로 붙은 접속 조사("어제랑", "아침이나")만 같이 지운다 — 따로 떨어진 낱말은 이름일 수
+ *       있다("이나").</li>
  *   <li><b>해석 못 하는 표현은 오류로 만들지 않는다</b>: 날짜로 성립하지 않는 것(2월 30일, 13/1, 25시)은 시간 조건이 아니라
  *       문장의 일부로 남는다 — 의미 검색에는 잡음 수준이고, 400 으로 거절하면 사용자가 무엇이 틀렸는지 알기 어렵다.
  *       해석한 결과는 응답의 interpreted 로 보여 주므로 사용자가 바로 확인한다(8.1).</li>
@@ -44,7 +46,9 @@ import org.springframework.stereotype.Component;
  *       여럿이면 합집합. 합집합이 하루 전체(0–23시)면 시간 조건이 없는 것으로 본다.</li>
  *   <li>정규식은 모두 길이가 정해진 반복만 쓴다(중첩 수량자 없음) — 긴 입력에서도 선형. 길이 상한(200자)은 컨트롤러가 건다.</li>
  *   <li>로그를 쓰지 않는다 — 검색어는 사생활 정보다(12절).</li>
- *   <li>지원하지 않음(한계): 시각 범위("7시부터 9시까지"의 두 번째 시각은 따로 해석), "7시반"·"3시 30분", "다음 주".</li>
+ *   <li>지원하지 않음(한계): 시각 범위("7시부터 9시까지"의 두 번째 시각은 따로 해석), "7시반"·"3시 30분", "다음 주".
+ *       "오늘 밤 1시" 는 항상 다음날 00–02시(밤 규칙). 여러 날 + 시각은 각 날 0시 기준 시 목록이라 자정을 넘는 시각(밤 1시 등)은
+ *       하루씩 밀린다(창은 하루짜리 날짜에만).</li>
  * </ul>
  *
  * 규칙은 위에서부터 적용하고, 이미 다른 규칙이 차지한 글자는 다시 쓰지 않는다 → 긴 표현이 먼저("지난주 월요일" 이 "지난주"
@@ -63,9 +67,8 @@ public class QueryParser {
     /** 아침밥·점심식사 등은 식사 이야기 — 시간대로 잡지 않고 문장에 남긴다. */
     private static final String NOT_A_MEAL = "(?!밥|식사)";
 
-    /** 시간 표현을 뺀 뒤 혼자 남으면 지우는 접속어("어제랑 오늘" 의 "랑") — 낱말 단위로만. */
-    private static final Set<String> CONNECTIVES = Set.of("랑", "이랑", "하고", "와", "과", "및", "그리고", "또는", "이나",
-            "나", "아니면");
+    /** 시간 표현 바로 뒤에 붙은 접속 조사("어제랑", "아침이나 저녁") — 그 뒤가 낱말 끝일 때만. 긴 것부터. */
+    private static final Pattern GLUED_CONNECTIVE = Pattern.compile("(?:이랑|랑|하고|이나|나|와|과)(?![\\p{L}\\p{N}])");
 
     /** 2월 29일을 찾으러 거슬러 올라갈 최대 해 — 직전 윤년은 최대 8년 전(1900·2100 같은 해 포함). */
     private static final int LEAP_SEARCH_YEARS = 8;
@@ -103,6 +106,8 @@ public class QueryParser {
         // 엊그제·엊그저께 = "어제와 그제" — 이틀 범위(그제 00:00 ~ 오늘 00:00)
         rule("엊그저께|엊그제", (m, today) -> days(today.minusDays(2), today));
         rule("그저께|그제(?!서?야)", (m, today) -> day(today.minusDays(2)));
+        // 어젯밤·간밤·지난밤 = 어제 + 밤: 날짜만 여기서 잡고, 뒤의 "밤"(또는 "밤 1시")은 시간 규칙이 잡는다(앞말이 잡혀 있어 붙여 써도 된다)
+        rule("어젯(?=\\s?밤)|간(?=밤)|지난(?=\\s?밤(?![색나송톨]))", (m, today) -> day(today.minusDays(1)));
         rule("어제", (m, today) -> day(today.minusDays(1)));
         rule("오늘", (m, today) -> day(today));
         rule(THIS_WEEK, (m, today) -> days(monday(today), monday(today).plusWeeks(1)));
@@ -153,7 +158,12 @@ public class QueryParser {
                 if (hit.isEmpty()) {
                     continue;   // 성립하지 않는 날짜·시각 → 문장으로 남긴다
                 }
-                for (int i = m.start(); i < m.end(); i++) {
+                int end = m.end();
+                Matcher glued = GLUED_CONNECTIVE.matcher(q).region(end, q.length());
+                if (glued.lookingAt()) {
+                    end = glued.end();   // "어제랑" 의 "랑" — 시간 표현에 붙은 접속 조사는 같이 지운다
+                }
+                for (int i = m.start(); i < end; i++) {
                     taken[i] = true;
                 }
                 Hit h = hit.get();
@@ -196,27 +206,29 @@ public class QueryParser {
 
     // ---------------------------------------------------------------- 정규화·나머지 문장
 
-    /** NFKC(전각 숫자·호환 문자) + 모든 Unicode 공백(\p{Z}: NBSP, 전각 공백 …)을 보통 공백으로. */
+    /**
+     * 전각 ASCII(U+FF01–FF5E)를 반각으로, Unicode 공백(\p{Z}: NBSP, 전각 공백 …)을 보통 공백으로. 한글·자모·그 밖의 문자는
+     * 그대로(NFKC 를 쓰지 않는 이유는 클래스 설명). 검색 서비스도 빈 질의 판정에 같은 정규화를 쓴다.
+     */
     static String normalize(String query) {
         if (query == null) {
             return "";
         }
-        return Normalizer.normalize(query, Normalizer.Form.NFKC).replaceAll("\\p{Z}", " ");
+        StringBuilder b = new StringBuilder(query.length());
+        for (int i = 0; i < query.length(); i++) {
+            char c = query.charAt(i);
+            b.append(c >= '！' && c <= '～' ? (char) (c - 0xFEE0) : c);
+        }
+        return b.toString().replaceAll("\\p{Z}", " ");
     }
 
-    /** 잡힌 글자를 빼고 공백 정리, 혼자 남은 접속어 낱말 제거. */
+    /** 잡힌 글자를 빼고 공백 정리. */
     private static String rest(String q, boolean[] taken) {
         StringBuilder rest = new StringBuilder(q.length());
         for (int i = 0; i < q.length(); i++) {
             rest.append(taken[i] ? ' ' : q.charAt(i));
         }
-        String text = rest.toString().replaceAll("\\s+", " ").strip();
-        if (text.isEmpty()) {
-            return text;
-        }
-        return java.util.Arrays.stream(text.split(" "))
-                .filter(w -> !CONNECTIVES.contains(w))
-                .collect(Collectors.joining(" "));
+        return rest.toString().replaceAll("\\s+", " ").strip();
     }
 
     // ---------------------------------------------------------------- 규칙 보조

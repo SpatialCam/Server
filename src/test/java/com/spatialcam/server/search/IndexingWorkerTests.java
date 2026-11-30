@@ -544,7 +544,7 @@ class IndexingWorkerTests {
     }
 
     @Test
-    void fiveConsecutiveDimensionMismatchesDisableRag() {
+    void fiveConsecutiveDimensionMismatchesStopIndexing() {
         save(fall("unknown-1"));
         createCollectionWithTextDim(8);
 
@@ -552,13 +552,13 @@ class IndexingWorkerTests {
             assertThat(worker.cycle()).as("mismatch %d", i).isEqualTo(Cycle.NOT_READY);
             clock.advance(RETRY_MAX);
         }
-        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);        // 5번째
+        assertThat(worker.cycle()).isEqualTo(Cycle.STOPPED);        // 5번째
 
-        assertThat(status.state()).isEqualTo(RagStatus.State.DISABLED);
-        assertThat(status.disabledReason()).contains("5 consecutive dimension mismatches");
+        assertThat(status.state()).isEqualTo(RagStatus.State.INDEXING_STOPPED);
+        assertThat(status.stoppedReason()).contains("5 consecutive dimension mismatches");
         assertThat(ledgerCount()).isZero();                          // 미처리로 남는다 → 설정 수정 후 인덱싱
         clock.advance(RETRY_MAX);
-        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);
+        assertThat(worker.cycle()).isEqualTo(Cycle.STOPPED);
         assertThat(embedder.passageCalls.get()).isZero();
     }
 
@@ -585,7 +585,7 @@ class IndexingWorkerTests {
             assertThat(worker.cycle()).as("mismatch %d", i).isIn(Cycle.DEPENDENCY_DOWN, Cycle.NOT_READY);
         }
         clock.advance(RETRY_MAX);
-        assertThat(worker.cycle()).isEqualTo(Cycle.DISABLED);
+        assertThat(worker.cycle()).isEqualTo(Cycle.STOPPED);
         assertThat(maxAttempts()).isZero();                          // 이벤트 탓으로 세지 않는다
     }
 

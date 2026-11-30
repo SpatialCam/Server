@@ -279,7 +279,7 @@ class QueryParserTests {
             오늘도
             오늘의
             어제랑 오늘
-            어제 하고 오늘
+            어제하고 오늘
             """)
     void particlesAndPunctuationAloneMeanFilterOnly(String query) {
         ParsedQuery p = parser.parse(query, REF);
@@ -349,6 +349,58 @@ class QueryParserTests {
         assertThat(parser.parse("2월 29일", in2031).fromKst()).isEqualTo(kst("2028-02-29"));
         Instant beforeLeapDay = OffsetDateTime.parse("2028-02-28T12:00:00+09:00").toInstant();
         assertThat(parser.parse("2/29", beforeLeapDay).fromKst()).isEqualTo(kst("2024-02-29"));   // 올해 것은 아직 미래
+    }
+
+    // ---------------------------------------------------------------- 리뷰(edbbafd·ef595ce) 반영
+
+    /** "어젯밤"·"간밤"·"지난밤" = 어제 + 밤. 시각이 붙으면 하루 ∧ 시각 창 규칙(밤 1시 = 다음날 새벽). */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            어젯밤 넘어진 사람      | 넘어진 사람
+            어젯 밤 넘어진 사람     | 넘어진 사람
+            간밤에 넘어진 사람      | 넘어진 사람
+            지난밤 넘어진 사람      | 넘어진 사람
+            지난 밤에 넘어진 사람   | 넘어진 사람
+            """)
+    void lastNightIsYesterdayEvening(String query, String rest) {
+        ParsedQuery p = parser.parse(query, REF);
+        assertThat(p.fromKst()).isEqualTo(kst("2026-11-24"));
+        assertThat(p.toKst()).isEqualTo(kst("2026-11-25"));
+        assertThat(p.hoursList()).containsExactly(20, 21, 22, 23);
+        assertThat(p.text()).isEqualTo(rest);
+    }
+
+    @Test
+    void lastNightWithAClockUsesTheWindow() {
+        ParsedQuery p = parser.parse("어젯밤 1시", REF);
+        assertThat(p.fromKst()).isEqualTo(OffsetDateTime.parse("2026-11-25T00:00:00+09:00"));
+        assertThat(p.toKst()).isEqualTo(OffsetDateTime.parse("2026-11-25T02:00:00+09:00"));
+        assertThat(p.hoursKst()).isNull();
+        assertThat(parser.parse("지난 밤색 옷", REF).hasTimeCondition()).isFalse();   // 밤색은 시간이 아니다
+        assertThat(parser.parse("시간밤", REF).hasDateRange()).isFalse();            // "간" 이 다른 낱말에 붙음
+    }
+
+    /** NFKC 를 쓰지 않는다 — 호환 자모는 그대로, 자모가 붙은 시간 단어는 시간 표현이 아니다. */
+    @Test
+    void compatibilityJamoStayAsTheyAre() {
+        assertThat(parser.parse("ㅋㅋ 넘어진", REF).text()).isEqualTo("ㅋㅋ 넘어진");
+        assertThat(parser.parse("ㄱㅏ방 든 사람", REF).text()).isEqualTo("ㄱㅏ방 든 사람");
+        ParsedQuery glued = parser.parse("ㅎ어제 넘어진", REF);
+        assertThat(glued.hasDateRange()).isFalse();
+        assertThat(glued.text()).isEqualTo("ㅎ어제 넘어진");
+    }
+
+    /** 접속어는 지운 시간 표현에 바로 붙은 것만 — 따로 떨어진 낱말은 이름일 수 있다. */
+    @Test
+    void onlyConnectivesGluedToATimeExpressionAreRemoved() {
+        assertThat(parser.parse("아침이나 저녁", REF).text()).isEmpty();
+        assertThat(parser.parse("어제랑 오늘 넘어진", REF).text()).isEqualTo("넘어진");
+        ParsedQuery name = parser.parse("어제 이나 넘어진 영상", REF);   // "이나" 는 사람 이름
+        assertThat(name.text()).isEqualTo("이나 넘어진 영상");
+        assertThat(parser.parse("이나", REF).filterOnly()).isFalse();
+        assertThat(parser.parse("어제 하고 오늘", REF).text()).isEqualTo("하고");
+        assertThat(parser.parse("어제나간 사람", REF).hasDateRange()).isTrue();      // "나간" 의 나는 접속어가 아님
+        assertThat(parser.parse("어제나간 사람", REF).text()).isEqualTo("나간 사람");
     }
 
     private static OffsetDateTime kst(String day) {

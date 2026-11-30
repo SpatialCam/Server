@@ -25,17 +25,23 @@ import lombok.RequiredArgsConstructor;
  * {@code POST /api/search} — 자연어 검색 (REQ-03, rag_design 11절). USER 만(운영자는 얼굴·이름 데이터에 접근하지 않는다),
  * 쿠키 인증이면 CSRF 토큰 필요(기존 규칙).
  *
- * <p>RAG 가 꺼져 있어도 이 컨트롤러는 항상 있다(결정 B): 꺼짐·준비 안 됨·의존 장애는 503 ProblemDetail 이고, 대시보드가
- * 검색 UI 를 숨길 수 있게 type 으로 구분한다({@link #DISABLED_TYPE} / {@link #UNAVAILABLE_TYPE}).
+ * <p>RAG 가 꺼져 있어도 이 컨트롤러는 항상 있다(결정 B): 꺼짐(rag.enabled=false)과 그 요청의 임베딩·Qdrant 실패는 503
+ * ProblemDetail 이고, 대시보드가 검색 UI 를 숨길 수 있게 type 으로 구분한다({@link #DISABLED_TYPE} / {@link #UNAVAILABLE_TYPE}).
+ * detail 은 고정 문구(내부 서비스 이름·원인은 서버 WARN 로그에만).
+ *
+ * <p>한계: 요청 본문 크기 제한은 6-4(nginx).
  */
 @RestController
 @RequestMapping("/api/search")
 @RequiredArgsConstructor
 public class SearchController {
 
-    /** 꺼짐: rag.enabled=false 또는 인덱서가 RAG 를 끔(차원 불일치 포기) — 운영자가 고치기 전엔 그대로. */
+    /** 꺼짐: rag.enabled=false 일 때만 — 설정을 바꾸기 전엔 그대로. */
     public static final URI DISABLED_TYPE = URI.create("urn:spatialcam:problem:search-disabled");
-    /** 일시적: 인덱스 준비 중, 임베딩·Qdrant 장애 — 나중에 다시 될 수 있다. */
+    /**
+     * 이 요청만 실패: 의미 검색의 임베딩·Qdrant 호출이 실패(장애, 컬렉션 준비 전, 질의 벡터 차원 불일치). 인덱서 상태로는 내지 않는다
+     * — 필터만 질의는 Postgres 라 계속 되고, 다음 요청은 다시 시도한다.
+     */
     public static final URI UNAVAILABLE_TYPE = URI.create("urn:spatialcam:problem:search-unavailable");
 
     private final SearchService search;

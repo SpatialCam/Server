@@ -48,7 +48,8 @@ import com.spatialcam.server.search.QdrantClient.IndexPoint;
  *   <li>payload 인덱스는 매 초기화에서 멱등으로 다시 건다 — 컬렉션 생성 후 인덱스 생성이 실패했어도 채워진다.</li>
  *   <li><b>차원 불일치</b>(기존 컬렉션 ≠ 임베딩, 실행 중 응답 차원 변경)는 의존 장애처럼 워커 전체 backoff 로 재시도하고 매번
  *       ERROR. 그 사이 맞는 모델로 되돌리면 자동 복구. <b>연속</b> max-dimension-mismatches(기본 5)번이면 RAG 를 끈다
- *       ({@link RagStatus.State#DISABLED}). 이벤트는 실패로 기록하지 않는다 — 장부에 미처리로 남아 설정을 고친 뒤 인덱싱된다.</li>
+ *       인덱싱만 멈춘다({@link RagStatus.State#INDEXING_STOPPED}) — 검색은 막지 않는다(요청마다 시도). 이벤트는 실패로
+ *       기록하지 않는다 — 장부에 미처리로 남아 설정을 고친 뒤 인덱싱된다.</li>
  *   <li>서버 기동·이벤트 수신(REQ-01)은 어떤 경우에도 영향 없음.</li>
  * </ul>
  *
@@ -84,7 +85,7 @@ public class IndexingWorker implements SmartLifecycle {
     static final String THREAD_NAME = "rag-indexer";
 
     /** 사이클 결과 (테스트·진단용). */
-    enum Cycle { DISABLED, PAUSED, NOT_READY, IDLE, WORKED, DEPENDENCY_DOWN }
+    enum Cycle { STOPPED, PAUSED, NOT_READY, IDLE, WORKED, DEPENDENCY_DOWN }
 
     private enum Init { READY, NOT_READY, MISMATCH }
 
@@ -203,8 +204,8 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 한 사이클(동기). 워커 스레드에서만 — 테스트는 executor 없이 직접 부른다. */
     Cycle cycle() {
-        if (status.state() == RagStatus.State.DISABLED) {
-            return Cycle.DISABLED;
+        if (status.state() == RagStatus.State.INDEXING_STOPPED) {
+            return Cycle.STOPPED;
         }
         Instant now = clock.instant();
         if (now.isBefore(pausedUntil)) {
@@ -226,7 +227,7 @@ public class IndexingWorker implements SmartLifecycle {
                 return Cycle.NOT_READY;
             }
             if (init == Init.MISMATCH) {
-                return status.state() == RagStatus.State.DISABLED ? Cycle.DISABLED : Cycle.NOT_READY;
+                return status.state() == RagStatus.State.INDEXING_STOPPED ? Cycle.STOPPED : Cycle.NOT_READY;
             }
         }
 
@@ -247,7 +248,7 @@ public class IndexingWorker implements SmartLifecycle {
                 }
                 pause(e.getMessage(), true);
             }
-            return status.state() == RagStatus.State.DISABLED ? Cycle.DISABLED : Cycle.DEPENDENCY_DOWN;
+            return status.state() == RagStatus.State.INDEXING_STOPPED ? Cycle.STOPPED : Cycle.DEPENDENCY_DOWN;
         } catch (DataAccessException e) {
             pause("postgres " + e.getClass().getSimpleName(), true);
             return Cycle.DEPENDENCY_DOWN;
@@ -461,9 +462,9 @@ public class IndexingWorker implements SmartLifecycle {
         log.error("RAG embedding dimension mismatch ({}/{}): {} — fix the embedding model or rebuild the index"
                 + " (rag_design 9.5)", dimensionMismatches, max, reason);
         if (dimensionMismatches >= max) {
-            status.disable("gave up after " + dimensionMismatches + " consecutive dimension mismatches: " + reason);
-            log.error("RAG disabled (server keeps running, events are still received and stay unindexed): {}",
-                    status.disabledReason());
+            status.stopIndexing("gave up after " + dimensionMismatches + " consecutive dimension mismatches: " + reason);
+            log.error("RAG indexing stopped (server and search keep running, new events stay unindexed): {}",
+                    status.stoppedReason());
             return;
         }
         pause(reason, false);

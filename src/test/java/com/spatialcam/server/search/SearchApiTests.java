@@ -208,6 +208,12 @@ class SearchApiTests {
         List<Map<String, Object>> seven = (List<Map<String, Object>>) search(alice,
                 Map.of("query", "어제 저녁 7시", "referenceTime", REF)).getBody().get("items");
         assertThat(ids(seven)).containsExactly(fall);                        // 18–19시만
+
+        // 격리 양방향: 같은 질의로 bob 은 자기 것만
+        List<Map<String, Object>> bobs = (List<Map<String, Object>>) search(bob,
+                Map.of("query", "어제", "referenceTime", REF)).getBody().get("items");
+        assertThat(ids(bobs)).hasSize(1).doesNotContain(fall, ended);
+        assertThat(bobs.get(0)).containsEntry("cameraId", camB);
     }
 
     @Test
@@ -236,26 +242,83 @@ class SearchApiTests {
         assertThat(search(alice, Map.of("query", "가".repeat(200))).getStatusCode().value()).isEqualTo(200);   // 경계
     }
 
+    /** 의존 장애는 그 요청만 503 unavailable(고정 문구 — 내부 서비스 이름 없음), 필터만 질의는 Postgres 라 그대로 200. */
     @Test
-    void dependencyFailuresAndNotReadyAre503Unavailable() {
+    void dependencyFailureFailsOnlyThatSemanticRequest() {
         embedder.down = new RagDependencyException("embedding", "embed-text", Reason.IO, "ResourceAccessException");
         try {
             ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
             assertUnavailable(res, SearchController.UNAVAILABLE_TYPE.toString());
-            assertThat((String) res.getBody().get("detail")).doesNotContain("넘어진");
-            // 필터만 질의는 임베딩을 부르지 않는다
+            assertThat(res.getBody()).containsEntry("detail", "search is temporarily unavailable");
             assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
         } finally {
             embedder.down = null;
         }
+        assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);   // 다음 요청은 다시
+    }
 
-        status.restart();                                                    // 인덱스 준비 중
+    /**
+     * 사용자 결정: 인덱서 상태는 검색을 막지 않는다. 준비 중(STARTING)·인덱싱 중단(INDEXING_STOPPED)에도 필터만 질의는 200,
+     * 의미 검색도 시도해서 되면 200. 그 요청에서 질의 벡터 차원이 컬렉션과 다르면(Qdrant 400) 그 요청만 503 unavailable.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void indexerStateNeverBlocksSearch() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+
+        status.restart();                                                    // 준비 중
         try {
-            assertUnavailable(search(alice, Map.of("query", "어제", "referenceTime", REF)),
-                    SearchController.UNAVAILABLE_TYPE.toString());
+            assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
+            assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);
         } finally {
             status.ready();
         }
+
+        status.stopIndexing("test: 5 consecutive dimension mismatches");     // 인덱싱만 멈춤
+        try {
+            ResponseEntity<Map> filterOnly = search(alice, Map.of("query", "어제", "referenceTime", REF));
+            assertThat(filterOnly.getStatusCode().value()).isEqualTo(200);
+            assertThat(ids((List<Map<String, Object>>) filterOnly.getBody().get("items"))).containsExactly(fall);
+            assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);   // 색인된 것은 검색됨
+
+            embedder.textDim = 8;                                            // 질의 모델의 차원이 컬렉션(4d)과 다름
+            assertUnavailable(search(alice, Map.of("query", "넘어진 사람")), SearchController.UNAVAILABLE_TYPE.toString());
+            assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
+        } finally {
+            embedder.textDim = 4;
+            status.resume();                                                 // 다음 테스트를 위해 처음부터(재시작과 같음)
+        }
+    }
+
+    /** reviewer #1: 접기·자르기 전에 소유 재확인 — 표시 단계에서 빠진 후보가 있어도 10건을 채운다. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void topTenIsCountedAfterVanishedEventsAreDropped() throws Exception {
+        String[] all = new String[14];
+        for (int i = 0; i < all.length; i++) {
+            all[i] = save(fall(camA, OffsetDateTime.parse("2026-11-24T19:00:00+09:00").plusMinutes(i).toString()));
+        }
+        indexed(all);
+        List<Object> first = ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items"));
+        assertThat(first).hasSize(10);
+        jdbc.sql("delete from events where event_id in (:ids)").param("ids", first.subList(0, 4)).update();   // 색인엔 남음
+
+        List<Object> again = ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items"));
+
+        assertThat(again).hasSize(10).doesNotContainAnyElementsOf(first.subList(0, 4));
+    }
+
+    /** reviewer #4: 의미 문장도 시간 조건도 없는 질의는 결과 없음 — 최신 10건(피드)을 주지 않는다. */
+    @Test
+    void queryWithNeitherMeaningNorTimeMatchesNothing() throws Exception {
+        save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        for (String q : List.of("?", "!!", "...")) {
+            ResponseEntity<Map> res = search(alice, Map.of("query", q));
+            assertThat(res.getStatusCode().value()).as(q).isEqualTo(200);
+            assertThat(res.getBody()).as(q).containsEntry("noMatch", true).containsEntry("items", List.of());
+        }
+        assertBadRequest(search(alice, Map.of("query", "  ")), "query is required");   // NBSP 만 = 빈 질의
     }
 
     // ---------------------------------------------------------------- 인증·CSRF·권한

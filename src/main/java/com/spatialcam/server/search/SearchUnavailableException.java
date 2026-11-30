@@ -7,9 +7,9 @@ package com.spatialcam.server.search;
 public class SearchUnavailableException extends RuntimeException {
 
     public enum Kind {
-        /** 꺼져 있음 — 설정(rag.enabled=false) 또는 RAG 비활성(차원 불일치 포기). 운영자가 고치기 전엔 그대로. */
+        /** 꺼져 있음 — rag.enabled=false 일 때만. */
         DISABLED,
-        /** 일시적 — 인덱스 준비 중, 임베딩·Qdrant 장애. 나중에 다시 될 수 있다. */
+        /** 이 요청만 실패 — 의미 검색의 임베딩·Qdrant 호출 실패(장애, 컬렉션 준비 전, 차원 불일치). 다음 요청은 다시 시도한다. */
         UNAVAILABLE
     }
 
