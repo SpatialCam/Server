@@ -82,6 +82,12 @@ public record RagProperties(
             if (chainDelay == null || chainDelay.isNegative()) {
                 throw new IllegalArgumentException("spatialcam.rag.indexing.chain-delay must be >= 0");
             }
+            // 간격 동안은 sweep·알림 wake 도 미뤄진다 → 큰 값이면 백필 중 새 이벤트 인덱싱이 그만큼 늦어진다. sweep 주기(정확성
+            // 보장 주기)를 넘지 않게 묶는다. 극단 값(toNanos() overflow)도 여기서 걸러 이어 붙이기가 조용히 꺼지지 않게 한다
+            if (chainDelay.compareTo(sweepInterval) > 0) {
+                throw new IllegalArgumentException(
+                        "spatialcam.rag.indexing.chain-delay must be <= spatialcam.rag.indexing.sweep-interval");
+            }
         }
     }
 

@@ -715,6 +715,31 @@ class IndexingWorkerTests {
     }
 
     /**
+     * 9cc4c2b reviewer S1: 주기 sweep 도 간격 안에서는 사이클을 돌리지 않는다(간격 뒤 wake 가 맡겨져 있으므로 건너뛴다).
+     * chain-delay ≤ sweep-interval(기동 검증)이라 sweep 을 간격보다 조금 길게 둔다 — sweep 은 자기 실행이 끝난 때부터 세므로
+     * 첫 sweep 사이클 뒤 250 ms 에 오고, 그때는 이어 붙인 둘째 사이클(200 ms 에 시작)의 간격 안이다. 건너뛰지 않으면 그
+     * sweep 이 수십 ms 만에 사이클을 돌려 간격이 깨진다.
+     */
+    @Test
+    void sweepsDuringTheGapDoNotShortenTheChainDelay() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            save(transit());
+        }
+        Duration chain = Duration.ofMillis(200);
+        worker = newWorker(Duration.ofMillis(250), 2, chain);
+        worker.start();
+        awaitCondition(() -> indexedCount() == 10 && dueCalls().size() >= 6);
+        worker.stop();
+
+        // 일한 사이클 5번(첫 sweep + 이어 붙인 4번) + 이어 붙인 빈 사이클 1번. 그 뒤는 평시 sweep 이라 대상이 아니다
+        List<Long> at = dueCalls().subList(0, 6);
+        for (int i = 1; i < at.size(); i++) {
+            long gap = at.get(i) - at.get(i - 1);
+            assertThat(gap).as("gap %d = %d ms", i, TimeUnit.NANOSECONDS.toMillis(gap)).isGreaterThanOrEqualTo(chain.toNanos());
+        }
+    }
+
+    /**
      * 간격은 이어 붙인 직후에만 생긴다 — 백로그를 다 비운 뒤 들어온 알림은 chain-delay 를 기다리지 않고 바로 돈다
      * (평시 인덱싱 지연이 늘지 않는다).
      */

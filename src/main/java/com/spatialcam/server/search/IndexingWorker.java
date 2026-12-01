@@ -102,8 +102,8 @@ public class IndexingWorker implements SmartLifecycle {
     private volatile ScheduledExecutorService executor;
     /**
      * 이어 붙인 다음 사이클이 이 시각(nanoTime) 전에는 돌지 않는다 — 이어 붙일 때만 now + chain-delay 로 기록한다(runCycle).
-     * 워커 스레드만 쓰고, wake 를 부르는 스레드(gRPC AFTER_COMMIT 등)가 읽는다. 평시(백로그 없음)에는 이미 지난 시각이라 wake 는
-     * 바로 돈다.
+     * 쓰는 곳은 워커 스레드(이어 붙일 때)와 {@link #start()}(executor 를 만들기 전 — 워커 스레드가 아직 없어 경합 없음) 뿐이고,
+     * wake 를 부르는 스레드(gRPC AFTER_COMMIT 등)가 읽는다. 평시(백로그 없음)에는 이미 지난 시각이라 wake 는 바로 돈다.
      */
     private volatile long gapUntilNanos = System.nanoTime();
 
@@ -592,6 +592,8 @@ public class IndexingWorker implements SmartLifecycle {
     /**
      * 테스트·진단용: 워커 스레드에서 확인한다 — 지금 도는 사이클이 없고(단일 스레드라 이 확인이 도는 동안은 없다) 맡겨 둔 wake 도
      * 없는가. true 면 다음 sweep 전까지 더 도는 사이클이 없다(이어 붙이기·간격 뒤 wake 모두 wakePending 으로 드러난다).
+     * <p><b>워커 스레드에서 부르지 말 것</b> — 단일 스레드라 자기가 넣은 확인 작업을 자기가 기다리게 되어 10 s 뒤
+     * TimeoutException 으로 끝난다.
      */
     boolean settled() throws Exception {
         ScheduledExecutorService ex = executor;

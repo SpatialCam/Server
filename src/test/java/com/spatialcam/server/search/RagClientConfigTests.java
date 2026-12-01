@@ -95,6 +95,8 @@ class RagClientConfigTests {
             "spatialcam.rag.indexing.sweep-interval=0s",
             "spatialcam.rag.indexing.sweep-interval=1ns",    // 스케줄러가 0 ms 로 내린다
             "spatialcam.rag.indexing.chain-delay=-1ms",
+            "spatialcam.rag.indexing.chain-delay=31s",       // 기본 sweep-interval 30s 보다 큼 — 간격 동안 sweep·알림이 미뤄진다
+            "spatialcam.rag.indexing.chain-delay=300000000d", // toNanos() overflow 값 — 이어 붙이기가 조용히 꺼지지 않게 기동에서 거른다
             "spatialcam.rag.indexing.max-dimension-mismatches=0",
             "spatialcam.rag.max-attempts=0"
     })
@@ -108,7 +110,14 @@ class RagClientConfigTests {
 
     @Test
     void oneMillisecondIsTheSmallestInterval() {
-        runner.withPropertyValues("spatialcam.rag.indexing.retry-base=1ms", "spatialcam.rag.indexing.sweep-interval=1ms")
+        runner.withPropertyValues("spatialcam.rag.indexing.retry-base=1ms", "spatialcam.rag.indexing.sweep-interval=1ms",
+                        "spatialcam.rag.indexing.chain-delay=1ms")
+                .run(ctx -> assertThat(ctx).hasNotFailed());
+    }
+
+    @Test
+    void chainDelayEqualToTheSweepIntervalIsAllowed() {
+        runner.withPropertyValues("spatialcam.rag.indexing.sweep-interval=2s", "spatialcam.rag.indexing.chain-delay=2s")
                 .run(ctx -> assertThat(ctx).hasNotFailed());
     }
 
