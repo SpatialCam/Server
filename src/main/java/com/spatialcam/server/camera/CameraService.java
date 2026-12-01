@@ -109,10 +109,10 @@ public class CameraService {
             Instant now = clock.instant();
             store.assignOwner(cameraId, user.id(), now);
             log.info("camera claimed camera='{}' by '{}'", cameraId, username);
-            return new Claimed(new CameraResult(cameraId, now), true);
+            return new Claimed(new CameraResult(cameraId, now, row.get().lastSeenAt()), true);
         }
         if (owner == user.id()) {
-            return new Claimed(new CameraResult(cameraId, row.get().claimedAt()), false);
+            return new Claimed(new CameraResult(cameraId, row.get().claimedAt(), row.get().lastSeenAt()), false);
         }
         // 기기 비밀번호는 맞지만 다른 사람 것 — 비밀번호를 아는 사람에게도 "주인이 있다" 는 사실 외엔 알려 줄 게 없다
         log.info("camera claim refused (owned by another user) camera='{}' by '{}'", cameraId, username);
@@ -123,7 +123,7 @@ public class CameraService {
     public List<CameraResult> list(String username) {
         return users.findByUserName(username)
                 .map(u -> store.listByOwner(u.id()).stream()
-                        .map(c -> new CameraResult(c.cameraId(), c.claimedAt())).toList())
+                        .map(c -> new CameraResult(c.cameraId(), c.claimedAt(), c.lastSeenAt())).toList())
                 .orElse(List.of());
     }
 
@@ -139,8 +139,13 @@ public class CameraService {
     public record Provisioned(String cameraId, String deviceSecret) {
     }
 
-    /** 서비스 결과 (저장 모델 CameraStore.Camera 와 분리 — 컨트롤러는 저장 계층 타입을 모른다). */
-    public record CameraResult(String cameraId, Instant claimedAt) {
+    /**
+     * 서비스 결과 (저장 모델 CameraStore.Camera 와 분리 — 컨트롤러는 저장 계층 타입을 모른다).
+     *
+     * @param lastSeenAt 기기가 마지막으로 gRPC 인증에 성공한 시각(기기마다 1분에 한 번 갱신). null = 한 번도 안 옴. 마지막 "활동"
+     *                   이지 생존 신호가 아니다 — 엣지는 사건이 있을 때만 호출한다
+     */
+    public record CameraResult(String cameraId, Instant claimedAt, Instant lastSeenAt) {
     }
 
     /** @param newlyClaimed false = 이미 내 카메라였음 */

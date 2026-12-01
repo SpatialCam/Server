@@ -42,13 +42,13 @@ public class JdbcCameraStore implements CameraStore, CameraCredentials, DeviceCr
     @Override
     public Optional<CameraRow> lockForClaim(String cameraId) {
         return jdbc.sql("""
-                        select camera_id, secret_hash, owner_id, claimed_at from cameras
+                        select camera_id, secret_hash, owner_id, claimed_at, last_seen_at from cameras
                         where camera_id = :cameraId
                         for update
                         """)
                 .param("cameraId", cameraId)
                 .query((rs, n) -> new CameraRow(rs.getString("camera_id"), rs.getString("secret_hash"),
-                        rs.getObject("owner_id", Long.class), instant(rs, "claimed_at")))
+                        rs.getObject("owner_id", Long.class), instant(rs, "claimed_at"), instant(rs, "last_seen_at")))
                 .optional();
     }
 
@@ -71,9 +71,13 @@ public class JdbcCameraStore implements CameraStore, CameraCredentials, DeviceCr
 
     @Override
     public List<Camera> listByOwner(long ownerId) {
-        return jdbc.sql("select camera_id, claimed_at from cameras where owner_id = :ownerId order by claimed_at, camera_id")
+        return jdbc.sql("""
+                        select camera_id, claimed_at, last_seen_at from cameras where owner_id = :ownerId
+                        order by claimed_at, camera_id
+                        """)
                 .param("ownerId", ownerId)
-                .query((rs, n) -> new Camera(rs.getString("camera_id"), instant(rs, "claimed_at")))
+                .query((rs, n) -> new Camera(rs.getString("camera_id"), instant(rs, "claimed_at"),
+                        instant(rs, "last_seen_at")))
                 .list();
     }
 

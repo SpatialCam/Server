@@ -23,10 +23,14 @@ public interface CameraStore {
     /** 그 사용자의 카메라, 등록 순. */
     List<Camera> listByOwner(long ownerId);
 
-    /** @param ownerId null = 주인 없음 */
-    record CameraRow(String cameraId, String secretHash, Long ownerId, Instant claimedAt) {
+    /**
+     * @param ownerId    null = 주인 없음
+     * @param lastSeenAt 기기가 마지막으로 gRPC 인증에 성공한 시각(V11). null = 한 번도 안 옴
+     */
+    record CameraRow(String cameraId, String secretHash, Long ownerId, Instant claimedAt, Instant lastSeenAt) {
     }
 
-    record Camera(String cameraId, Instant claimedAt) {
+    /** @param lastSeenAt null = 한 번도 안 옴 */
+    record Camera(String cameraId, Instant claimedAt, Instant lastSeenAt) {
     }
 }

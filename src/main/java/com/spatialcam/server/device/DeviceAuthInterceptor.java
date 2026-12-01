@@ -60,15 +60,18 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
     };
 
     private final DeviceAuthenticator authenticator;
+    private final LastSeenRecorder lastSeen;
     private final boolean enabled;
     private final DeviceAuthLog log;
 
-    public DeviceAuthInterceptor(DeviceAuthenticator authenticator, boolean enabled) {
-        this(authenticator, enabled, new DeviceAuthLog(Duration.ofSeconds(60), System::nanoTime));
+    public DeviceAuthInterceptor(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled) {
+        this(authenticator, lastSeen, enabled, new DeviceAuthLog(Duration.ofSeconds(60), System::nanoTime));
     }
 
-    DeviceAuthInterceptor(DeviceAuthenticator authenticator, boolean enabled, DeviceAuthLog log) {
+    DeviceAuthInterceptor(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled,
+                          DeviceAuthLog log) {
         this.authenticator = authenticator;
+        this.lastSeen = lastSeen;
         this.enabled = enabled;
         this.log = log;
     }
@@ -98,6 +101,7 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
         switch (outcome) {
             case AUTHENTICATED -> {
                 log.authenticated(cameraId);
+                lastSeen.seen(cameraId);   // 기기마다 간격에 한 번만 DB 에 쓴다, 실패는 삼킨다
                 Context ctx = Context.current().withValue(DeviceContext.KEY, new AuthenticatedDevice(cameraId));
                 return Contexts.interceptCall(ctx, call, headers, next);
             }

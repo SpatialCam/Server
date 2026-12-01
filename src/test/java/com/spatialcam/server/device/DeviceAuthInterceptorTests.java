@@ -232,7 +232,8 @@ class DeviceAuthInterceptorTests {
                 return verdict.apply(cameraId, secret);
             }
         };
-        DeviceAuthInterceptor interceptor = new DeviceAuthInterceptor(authenticator, enabled);
+        DeviceAuthInterceptor interceptor = new DeviceAuthInterceptor(authenticator,
+                new LastSeenRecorder(new DeviceAuthenticatorTests.FakeStore(), Duration.ofSeconds(60)), enabled);
         server = ServerBuilder.forPort(0).addService(ServerInterceptors.intercept(new RecordingService(), interceptor))
                 .build().start();
         channel = ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();

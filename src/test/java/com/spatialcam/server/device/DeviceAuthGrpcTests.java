@@ -212,6 +212,38 @@ class DeviceAuthGrpcTests {
                 .noneMatch(name -> name.startsWith("grpc.reflection"));
     }
 
+    // ---------------------------------------------------------------- 연결 상태 (last_seen_at)
+
+    /** 인증에 성공하면 last_seen_at 이 기록되고, 주인은 GET /api/cameras 의 lastSeenAt 으로 본다. 간격 안의 호출은 다시 쓰지 않는다. */
+    @Test
+    void lastSeenIsRecordedOnAuthenticationAndShownToTheOwner() {
+        String jwt = signUpAndLogIn();
+        assertThat(http.post().uri("/api/cameras").contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + jwt)
+                .body(Map.of("cameraId", camera, "deviceSecret", secret))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
+        assertThat(myCamera(jwt)).containsEntry("lastSeenAt", null);                 // 아직 한 번도 안 옴
+
+        send(attach(camera, secret), event("e-" + UUID.randomUUID(), camera));
+        Object first = myCamera(jwt).get("lastSeenAt");
+        assertThat(first).isNotNull();
+
+        send(attach(camera, secret), event("e-" + UUID.randomUUID(), camera));     // 간격(60 s) 안 — 다시 쓰지 않는다
+        assertThat(myCamera(jwt).get("lastSeenAt")).isEqualTo(first);
+
+        assertUnauthenticated(() -> send(attach(camera, "d3JvbmctZGV2aWNlLXNlY3Jl"), event("e-x", camera)));
+        assertThat(myCamera(jwt).get("lastSeenAt")).isEqualTo(first);              // 실패는 연결로 치지 않는다
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> myCamera(String jwt) {
+        ResponseEntity<List> res = http.get().uri("/api/cameras").header(HttpHeaders.AUTHORIZATION, "Bearer " + jwt)
+                .retrieve().toEntity(List.class);
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        return ((List<Map<String, Object>>) res.getBody()).stream().filter(m -> camera.equals(m.get("cameraId")))
+                .findFirst().orElseThrow();
+    }
+
     // ---------------------------------------------------------------- 사람 경로와 분리 (교차)
 
     /** (a) 기기 자격 증명은 REST 에서 아무 효력이 없다 — 기기 비밀번호로 사용자 API 를 쓸 수 없다. */

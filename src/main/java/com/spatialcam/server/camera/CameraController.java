@@ -17,7 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
  * 사용자(USER) 의 카메라. 이 클래스는 {@link CameraService} 만 안다.
  *
  * <pre>
- *   GET  /api/cameras   내 카메라 목록
+ *   GET  /api/cameras   내 카메라 목록 [{cameraId, claimedAt, lastSeenAt}]
  *   POST /api/cameras   {cameraId, deviceSecret} — 기기에 인쇄된 값으로 내 계정에 등록 (201 새로 / 200 이미 내 것)
  * </pre>
  */
@@ -31,9 +31,10 @@ public class CameraController {
     public record ClaimRequest(String cameraId, String deviceSecret) {
     }
 
-    public record CameraView(String cameraId, Instant claimedAt) {
+    /** @param lastSeenAt 기기의 마지막 연결(인증 성공) 시각, null = 한 번도 안 옴. 필드 추가 — 기존 클라이언트는 무시하면 된다 */
+    public record CameraView(String cameraId, Instant claimedAt, Instant lastSeenAt) {
         static CameraView from(CameraService.CameraResult c) {
-            return new CameraView(c.cameraId(), c.claimedAt());
+            return new CameraView(c.cameraId(), c.claimedAt(), c.lastSeenAt());
         }
     }
 

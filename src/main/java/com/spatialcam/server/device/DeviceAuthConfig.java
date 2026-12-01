@@ -27,8 +27,8 @@ public class DeviceAuthConfig {
 
     @Bean
     @GlobalServerInterceptor
-    DeviceAuthInterceptor deviceAuthInterceptor(DeviceAuthenticator authenticator, DeviceAuthProperties properties,
-                                                Environment environment) {
+    DeviceAuthInterceptor deviceAuthInterceptor(DeviceAuthenticator authenticator, DeviceCredentialStore store,
+                                                DeviceAuthProperties properties, Environment environment) {
         if (!properties.enabled()) {
             String address = environment.getProperty(ADDRESS_PROPERTY, "");
             if (!isLoopback(address)) {
@@ -39,7 +39,8 @@ public class DeviceAuthConfig {
             log.warn("EDGE DEVICE AUTHENTICATION IS DISABLED (development only) — gRPC accepts any camera_id on {}",
                     address);
         }
-        return new DeviceAuthInterceptor(authenticator, properties.enabled());
+        return new DeviceAuthInterceptor(authenticator, new LastSeenRecorder(store, properties.lastSeenInterval()),
+                properties.enabled());
     }
 
     /** 리터럴 주소·localhost 만 판단한다. 비었으면 전체 인터페이스라 false. 해석할 수 없는 이름도 false(안전한 쪽). */

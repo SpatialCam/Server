@@ -22,9 +22,13 @@ class DeviceAuthConfigTests {
     static class Beans {
 
         @Bean
-        DeviceAuthenticator deviceAuthenticator(DeviceAuthProperties properties) {
-            return new DeviceAuthenticator(new DeviceAuthenticatorTests.FakeStore(),
-                    PasswordEncoderFactories.createDelegatingPasswordEncoder(), properties);
+        DeviceCredentialStore deviceCredentialStore() {
+            return new DeviceAuthenticatorTests.FakeStore();
+        }
+
+        @Bean
+        DeviceAuthenticator deviceAuthenticator(DeviceCredentialStore store, DeviceAuthProperties properties) {
+            return new DeviceAuthenticator(store, PasswordEncoderFactories.createDelegatingPasswordEncoder(), properties);
         }
     }
 
