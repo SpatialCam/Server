@@ -370,6 +370,19 @@ class ProfileApiTests {
         assertThat(renamed.getBody()).containsEntry("name", "아버지");
         assertThat(version(renamed)).isEqualTo(2);
 
+        // 같은 이름(정규화 뒤)으로 다시 바꾸면 no-op — version·카메라 version 그대로(엣지 재동기화·전체 재렌더링을 부르지 않는다)
+        String cameraVersion = """
+                select version from camera_profile_versions
+                where camera_id = (select camera_id from profiles where profile_id = ?)""";
+        long before = jdbc.sql(cameraVersion).param(id).query(Long.class).single();
+        ResponseEntity<Map> same = http.patch().uri("/api/profiles/" + id)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("name", " 아버지 "))
+                .retrieve().toEntity(Map.class);
+        assertThat(same.getStatusCode().value()).isEqualTo(200);
+        assertThat(same.getBody()).containsEntry("name", "아버지");
+        assertThat(version(same)).isEqualTo(2);
+        assertThat(jdbc.sql(cameraVersion).param(id).query(Long.class).single()).isEqualTo(before);
+
         ResponseEntity<Map> attached = post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(b)));
         assertThat((List<String>) attached.getBody().get("localIds")).containsExactly("unknown-5", "unknown-9");
         assertThat(version(attached)).isEqualTo(3);

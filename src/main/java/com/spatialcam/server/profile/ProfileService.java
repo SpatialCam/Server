@@ -132,11 +132,21 @@ public class ProfileService {
         return reload(profileId);
     }
 
+    /**
+     * 이름 변경. 정규화 뒤 지금 이름과 같으면 아무것도 바꾸지 않고 지금 상태를 돌려준다(중복 요청 계획 B2): version 을 올리면 엣지가
+     * 변경분을 다시 받고, 카메라 profile version 이 바뀌어 그 카메라 이벤트 <b>전체</b>가 재렌더링 대상(6-3 C sweep)이 된다 — 연타
+     * 한 번이 수천 건의 렌더링·비교를 부른다. 비교는 행 잠금 안에서 하므로 동시에 온 다른 이름 변경과 섞이지 않는다.
+     * 대소문자만 다른 이름("Jisu" → "jisu")은 표기가 바뀌므로 변경이다.
+     */
     @Transactional
     public ProfileResult rename(long ownerId, String profileId, String name) {
         String cleanName = validName(name);
         String cameraId = store.lockProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        ProfileResult current = reload(profileId);
+        if (cleanName.equals(current.name())) {
+            return current;
+        }
         long version = store.nextVersion(cameraId);
         store.updateName(profileId, cleanName, version);
         log.info("profile {} renamed v{}", profileId, version);
