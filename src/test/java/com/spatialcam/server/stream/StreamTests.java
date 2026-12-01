@@ -181,12 +181,16 @@ class StreamTests {
     void snapshotStoredSignalReachesTheOwner() throws Exception {
         // 실제 업로드 경로(SnapshotMaterializer → 스토리지)는 UnknownIngestTests 가 검증한다. 여기서는 그 경로가 발행하는
         // 이벤트가 주인의 스트림까지 가는지만 본다 (스토리지 컨테이너 없이).
-        try (SseTestClient a = SseTestClient.open(port, alice)) {
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
             String eventId = "test-" + UUID.randomUUID();
             publisher.publishEvent(new UnknownEvents.SnapshotStored(eventId, cameraA));
 
             assertThat(a.awaitEvent(StreamBroadcaster.UNKNOWN_UPDATED, ARRIVES))
                     .contains("\"eventId\":\"" + eventId + "\"");
+            // 피드의 UNKNOWN_DETECTED 항목에 snapshotUrl 이 생겼다 — event.* 만 듣는 피드도 갱신되게 (클립 도착과 같은 신호)
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES))
+                    .contains("\"eventId\":\"" + eventId + "\"");
+            assertThat(b.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
         }
     }
 

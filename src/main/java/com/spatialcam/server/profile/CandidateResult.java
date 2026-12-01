@@ -25,7 +25,9 @@ public record CandidateResult(
      * @param localId   엣지가 로컬 id 로 보냈으면 그 id(풀렸든 아니든). 서버 프로필 id 로 직접 보냈으면 null
      * @param targetEventId 로컬 id 일 때 그 id 가 가리키는 감지(UnknownDetected 이벤트) — 같은 카메라·같은 로컬 id 중 이 후보의
      *                      감지 시각 + 5 s 이전의 최신 행({@link LocalIdResolution} as-of, 이름을 푸는 것과 같은 행). 이름이 없어도 정해진다.
-     *                      서버 프로필 id 로 직접 보냈거나, 그런 행이 없거나, 그 행이 이 후보 자신이면 null
+     *                      서버 프로필 id 로 직접 보냈거나, 그런 행이 없거나, 그 행이 이 후보 자신이면 null.
+     *                      대상 행이 후보 목록(/api/unknowns)에 없을 수 있다 — 이미 이름이 붙음·삭제된 사람에 묶임·목록 limit 밖·
+     *                      감지 시각 + 5 s 여유 안의 나중 감지. 화면은 목록에서 찾아 있으면 함께 선택하고 없으면 버튼을 숨긴다
      */
     public record Suggestion(String profileId, String name, String localId, float score, String targetEventId) {
     }

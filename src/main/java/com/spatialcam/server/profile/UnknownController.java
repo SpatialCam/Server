@@ -31,7 +31,9 @@ public class UnknownController {
      * @param localId   엣지가 보낸 로컬 id (unknown-N) — 같은 카메라의 다른 후보를 찾을 때 쓴다. 엣지가 서버 프로필 id 로
      *                  직접 보냈으면 null
      * @param targetEventId 그 로컬 id 가 가리키는 감지 이벤트 id (서버 as-of 규칙 — 이름을 푸는 것과 같은 행). 이름이 없는 다른 후보를
-     *                  고를 때 localId 대신 이것을 쓴다(엣지 재시작으로 같은 로컬 id 가 여러 사람에게 있을 수 있음). 직접 id·행 없음·자기 자신이면 null
+     *                  고를 때 localId 대신 이것을 쓴다(엣지 재시작으로 같은 로컬 id 가 여러 사람에게 있을 수 있음). 직접 id·행 없음·자기 자신이면 null.
+     *                  대상 행이 이 목록에 없을 수 있다(이미 이름이 붙음·삭제된 사람에 묶임·limit 밖·감지 시각 + 5 s 여유 안의 나중 감지)
+     *                  — 목록에서 찾아 있으면 함께 선택하고 없으면 버튼을 숨긴다
      */
     public record SuggestionView(String profileId, String name, String localId, float score, String targetEventId) {
     }

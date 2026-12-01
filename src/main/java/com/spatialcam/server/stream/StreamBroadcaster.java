@@ -60,9 +60,14 @@ public class StreamBroadcaster {
         toOwnerOf(e.cameraId(), UNKNOWN_CREATED, new UnknownSignal(e.eventId(), e.cameraId()));
     }
 
+    /**
+     * 스냅샷 저장 → 후보 화면(unknown.updated)과 피드(event.updated) 둘 다. UNKNOWN_DETECTED 피드 항목의 snapshotUrl 이 이때
+     * 생기므로 피드가 event.* 만 듣고도 사진을 새로고침 없이 받게 한다(클립 도착과 같은 신호). 주인 조회 1번으로 순서대로 보낸다.
+     */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(UnknownEvents.SnapshotStored e) {
-        toOwnerOf(e.cameraId(), UNKNOWN_UPDATED, new UnknownSignal(e.eventId(), e.cameraId()));
+        toOwnerOf(e.cameraId(), new Named(UNKNOWN_UPDATED, new UnknownSignal(e.eventId(), e.cameraId())),
+                new Named(EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId())));
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
@@ -84,13 +89,25 @@ public class StreamBroadcaster {
     }
 
     private void toOwnerOf(String cameraId, String name, Object signal) {
+        toOwnerOf(cameraId, new Named(name, signal));
+    }
+
+    /** 신호 여러 개를 같은 주인에게 순서대로 (주인 조회 1번). */
+    private void toOwnerOf(String cameraId, Named... signals) {
         registry.execute(() -> {
             try {
-                cameras.ownerOf(cameraId).ifPresent(owner -> registry.sendTo(owner, name, signal));
+                cameras.ownerOf(cameraId).ifPresent(owner -> {
+                    for (Named s : signals) {
+                        registry.sendTo(owner, s.name(), s.signal());
+                    }
+                });
             } catch (RuntimeException ex) {
-                // DB 일시 장애 등 — 신호 하나를 잃을 뿐, 클라이언트는 재연결·재조회로 수렴한다
-                log.warn("sse signal {} for camera={} dropped: {}", name, cameraId, ex.toString());
+                // DB 일시 장애 등 — 신호를 잃을 뿐, 클라이언트는 재연결·재조회로 수렴한다
+                log.warn("sse signal {} for camera={} dropped: {}", signals[0].name(), cameraId, ex.toString());
             }
         });
+    }
+
+    private record Named(String name, Object signal) {
     }
 }

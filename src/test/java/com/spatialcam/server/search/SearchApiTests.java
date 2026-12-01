@@ -169,7 +169,8 @@ class SearchApiTests {
         assertThat(ids(items)).doesNotContain(bobsFall).hasSize(3);          // 격리 + 체류 하나로 접힘
         assertThat(items.get(0)).containsEntry("eventId", fall).containsEntry("matchedBy", List.of("text"))
                 .containsEntry("episodeKey", fall).containsEntry("type", "FALL").containsEntry("typeCode", 2)
-                .containsEntry("cameraId", camA).containsKeys("occurredAt", "unread", "companions", "clip", "personName");
+                .containsEntry("cameraId", camA).containsKeys("occurredAt", "unread", "companions", "clip", "personName")
+                .containsEntry("classId", 0).containsEntry("snapshotUrl", null);   // 피드와 같은 매퍼(C1 필드)
         assertThat(((Number) items.get(0).get("score")).doubleValue()).isEqualTo(1.0 / 61, org.assertj.core.data.Offset.offset(1e-9));
         assertThat(items.stream().filter(i -> "ep-a".equals(i.get("episodeKey")))).hasSize(1);
 
@@ -415,6 +416,12 @@ class SearchApiTests {
 
         assertThat(without).isEqualTo(403);
         assertThat(with).isEqualTo(200);
+
+        // 상태 조회는 GET 이라 쿠키만으로(CSRF 토큰 없이) 된다 — 대시보드가 쓰는 방식
+        ResponseEntity<Map> status = http.get().uri("/api/search/status").header(HttpHeaders.COOKIE, cookie)
+                .retrieve().toEntity(Map.class);
+        assertThat(status.getStatusCode().value()).isEqualTo(200);
+        assertThat(status.getBody()).containsEntry("enabled", true);
     }
 
     @Test

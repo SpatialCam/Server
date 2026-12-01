@@ -21,7 +21,8 @@ import com.spatialcam.server.auth.CurrentUser;
  * 자동으로 싣고, API 클라이언트·테스트는 Bearer 헤더로도 열 수 있다.
  *
  * <p>이벤트(data 는 JSON, 식별자만): {@code unknown.created}, {@code unknown.updated}, {@code profile.changed},
- * {@code event.created}, {@code event.updated}.
+ * {@code event.created}, {@code event.updated}. {@code event.updated {eventId, cameraId}} 는 그 피드 항목이 바뀌었다는 뜻 —
+ * 클립 도착(clip 링크가 생김)과 스냅샷 저장(UNKNOWN_DETECTED 의 snapshotUrl 이 생김, 같은 때 unknown.updated 도 감) 때 보낸다.
  * 하트비트는 주석 줄(": ping") — EventSource 가 알아서 무시한다. 재연결 시 클라이언트는 목록 전체를 다시 받는다
  * (서버는 놓친 신호를 다시 보내지 않는다).
  *

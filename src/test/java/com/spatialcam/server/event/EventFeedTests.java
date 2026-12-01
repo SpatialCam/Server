@@ -325,6 +325,8 @@ class EventFeedTests {
         int unknownType = EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber();
         String stored = unknownEvent(cameraA, base, "unknown-60", true);
         String pending = unknownEvent(cameraA, base.minusSeconds(1), "unknown-61", false);   // 사진 업로드 전
+        String absent = unknownEvent(cameraA, base.minusSeconds(2), "unknown-63", false);    // 엣지가 사진을 안 보냄
+        jdbc.sql("update unknowns set snapshot_status = 'absent' where event_id = ?").param(absent).update();
         String bobs = unknownEvent(cameraB, base, "unknown-62", true);
 
         Map<String, Object> item = itemOf(alice, stored);
@@ -332,6 +334,16 @@ class EventFeedTests {
                 .containsEntry("clip", null);
         assertThat((String) item.get("snapshotUrl")).contains("snapshots/" + stored + ".jpg").contains("X-Amz-Signature");
         assertThat(itemOf(alice, pending)).containsEntry("snapshotUrl", null);
+        assertThat(itemOf(alice, absent)).containsEntry("snapshotUrl", null).containsEntry("clip", null);
+
+        // 심층 방어: 같은 event_id 의 감지 행이 다른 카메라 것이면 사진을 붙이지 않는다(event_id 는 엣지가 정하는 문자열)
+        String mismatched = save(cameraA, unknownType, 0, base.minusSeconds(3), null, "unknown-64");
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknowns.insertIfAbsent(new UnknownDetection(mismatched, cameraB, "unknown-64", base, embedding, -1f, null));
+        jdbc.sql("update unknowns set snapshot_status = 'stored', snapshot_key = ? where event_id = ?")
+                .params("snapshots/" + mismatched + ".jpg", mismatched).update();
+        assertThat(itemOf(alice, mismatched)).containsEntry("snapshotUrl", null);
         // 남의 사진 링크는 피드에 절대 없다
         assertThat(ids(feed(alice, ""))).doesNotContain(bobs);
         assertThat((String) itemOf(bob, bobs).get("snapshotUrl")).contains("snapshots/" + bobs + ".jpg");

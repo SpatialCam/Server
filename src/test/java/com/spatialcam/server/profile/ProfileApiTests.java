@@ -236,6 +236,38 @@ class ProfileApiTests {
     }
 
     @Test
+    void targetEventIdFollowsTheAsOfBoundaryAndTieBreak() {
+        // 서버 as-of 규칙(LocalIdResolution.latestDetection): 후보 감지 시각 + 5 s 이전의 최신, 같은 시각이면 event_id desc
+        Instant t = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+
+        // +5 s 안의 나중 감지는 고른다 (엣지는 감지마다 시각을 따로 찍는다 — 같은 프레임 여유)
+        seedCandidate(camera, "unknown-40", t.minusSeconds(60), null, -1f);
+        String withinTolerance = seedCandidate(camera, "unknown-40", t.plusSeconds(3), null, -1f);
+        String a = seedCandidate(camera, "unknown-41", t, "unknown-40", 0.6f);
+        assertThat(suggestionOf(a)).containsEntry("targetEventId", withinTolerance);
+
+        // +5 s 밖은 이 후보 이후의 사람 — 고르지 않는다
+        String older = seedCandidate(camera, "unknown-42", t.minusSeconds(60), null, -1f);
+        seedCandidate(camera, "unknown-42", t.plusSeconds(6), null, -1f);
+        String b = seedCandidate(camera, "unknown-43", t, "unknown-42", 0.6f);
+        assertThat(suggestionOf(b)).containsEntry("targetEventId", older);
+
+        // 같은 감지 시각이면 event_id 가 큰 쪽
+        String suffix = UUID.randomUUID().toString();
+        seedCandidate("tie-a-" + suffix, camera, "unknown-44", t.minusSeconds(60), null, -1f);
+        String tieWinner = seedCandidate("tie-b-" + suffix, camera, "unknown-44", t.minusSeconds(60), null, -1f);
+        String c = seedCandidate(camera, "unknown-45", t, "unknown-44", 0.6f);
+        assertThat(suggestionOf(c)).containsEntry("targetEventId", tieWinner);
+
+        // 이름을 푸는 행과 가리키는 행은 같다 — 예전 행(민수)이 아니라 최신 행(지수)의 이름과 그 행
+        register("민수", seedCandidate(camera, "unknown-46", t.minusSeconds(3600), null, -1f));
+        String jisusDetection = seedCandidate(camera, "unknown-46", t.minusSeconds(60), null, -1f);
+        register("지수", jisusDetection);
+        String d = seedCandidate(camera, "unknown-47", t, "unknown-46", 0.6f);
+        assertThat(suggestionOf(d)).containsEntry("name", "지수").containsEntry("targetEventId", jisusDetection);
+    }
+
+    @Test
     void suggestionPointingAtTheCandidateItselfHasNoTarget() {
         // 엣지가 자기 id 를 제안한 모양 — 규칙이 고르는 행이 후보 자신이면 다른 후보가 없다(더 오래된 행으로 안 내려감)
         Instant now = Instant.now();
@@ -394,7 +426,12 @@ class ProfileApiTests {
     /** 엣지가 "가장 비슷했지만 임계 미달" 후보(bestProfileId, bestScore)를 함께 보낸 감지. bestScore -1 = 비교 대상 없음. */
     private String seedCandidate(String cameraId, String localId, Instant detectedAt, String bestProfileId,
                                  float bestScore) {
-        String eventId = "test-" + UUID.randomUUID();
+        return seedCandidate("test-" + UUID.randomUUID(), cameraId, localId, detectedAt, bestProfileId, bestScore);
+    }
+
+    /** event_id 를 정해서 — 같은 감지 시각의 순서(event_id desc)를 시험할 때. */
+    private String seedCandidate(String eventId, String cameraId, String localId, Instant detectedAt,
+                                 String bestProfileId, float bestScore) {
         float[] embedding = new float[512];
         embedding[0] = 1f;
         unknownStore.insertIfAbsent(new UnknownDetection(eventId, cameraId, localId, detectedAt, embedding,

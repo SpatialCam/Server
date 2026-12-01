@@ -29,6 +29,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 소유 범위는 4d-1c 와 같은 서브쿼리 — 남의 카메라 이벤트는 결과에 없다.
      * unread: 읽음 지점(users.feed_seen_at)과 <b>서버 수신 시각</b>을 비교한다 (V7 주석 — 늦게 도착한 옛 이벤트도 안 읽음).
      * 지점은 클라이언트가 보여 준 항목들의 최대 수신 시각까지 간다 ({@link #markSeen}).
+     * 사진(snapshot_key): UNKNOWN_DETECTED(type 4)이고 같은 카메라의 감지 행이 사진을 저장했을 때만 — 카메라 조건은 심층 방어
+     * (event_id 는 엣지가 정하는 문자열이라 다른 카메라 행과 겹쳐도 남의 사진이 붙지 않게).
      */
     private static final String FEED = """
             select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time, e.semantic_tag,
@@ -41,7 +43,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
             join users me on me.id = :owner
             %2$s
             left join clips c on c.event_id = e.event_id
-            left join unknowns u on u.event_id = e.event_id and u.snapshot_status = 'stored'
+            left join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
+                                 and e.type = 4 and u.snapshot_status = 'stored'
             where e.camera_id in (select camera_id from cameras where owner_id = :owner)
             %%s
             order by e.wall_time desc, e.event_id desc
