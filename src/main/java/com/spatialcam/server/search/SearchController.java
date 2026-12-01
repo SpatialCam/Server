@@ -83,7 +83,7 @@ public class SearchController {
      * @param from   기간 시작(포함, +09:00), 날짜 조건이 없으면 null
      * @param to     기간 끝(제외), 날짜 조건이 없으면 null
      * @param hours  KST 시 목록(오름차순), 시간대 조건이 없으면 null
-     * @param people 사람 조건(6-3 에서 채움) — 지금은 항상 빈 배열
+     * @param people 사람 조건 — 검색어에서 찾은 등록 이름(질의 순서, OR 로 거름). 없으면 빈 배열
      * @param text   시간 표현을 뺀 의미 문장. 비면 필터만으로 최신순 검색
      */
     public record Interpreted(OffsetDateTime from, OffsetDateTime to, List<Integer> hours, List<String> people,
@@ -108,7 +108,7 @@ public class SearchController {
         SearchService.Result r = search.search(CurrentUser.id(auth), req.query(), req.referenceTime());
         ParsedQuery p = r.parsed();
         return new SearchResponse(req.query(),
-                new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), List.of(), p.text()),
+                new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), p.people(), p.text()),
                 r.noMatch(),
                 r.items().stream().map(i -> new SearchItem(EventView.from(i.event()), i.score(), i.matchedBy(),
                         i.episodeKey())).toList());

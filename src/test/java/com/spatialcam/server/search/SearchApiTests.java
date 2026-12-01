@@ -41,6 +41,7 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.FallData;
 import com.spatialcam.edge.event.v1.LoiteringData;
 import com.spatialcam.edge.event.v1.LoiteringPhase;
+import com.spatialcam.edge.event.v1.SceneObject;
 import com.spatialcam.edge.event.v1.TransitData;
 import com.spatialcam.edge.event.v1.TransitEnd;
 import com.spatialcam.server.TestcontainersConfiguration;
@@ -114,6 +115,12 @@ class SearchApiTests {
 
     @Autowired
     FakeEmbedder embedder;
+
+    @Autowired
+    SearchService searchService;
+
+    @Autowired
+    SearchStore searchStore;
 
     RestClient http;
     String alice;
@@ -436,6 +443,114 @@ class SearchApiTests {
         assertThat(search(admin, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(403);
     }
 
+    // ---------------------------------------------------------------- 6-3 A 사람 필터
+
+    /** 직접 id·로컬 id(as-of)·동반 대상 모두 그 사람으로 잡고, 다른 사람·해석 전 이벤트는 거른다. 여러 이름은 OR. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void thePeopleFilterKeepsThatPersonsEventsWhereverTheyAppear(CapturedOutput output) throws Exception {
+        String mom = profile(camA, "엄마");
+        String dad = profile(camA, "아빠");
+        String before = save(fall(camA, "2026-11-23T09:00:00+09:00").setProfileId("unknown-7"));   // 연결 전: 못 풂
+        detection(camA, "unknown-7", "2026-11-23T10:00:00+09:00", mom);
+        String direct = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(mom));
+        String alias = save(fall(camA, "2026-11-24T19:00:00+09:00").setProfileId("unknown-7"));
+        String companion = save(fall(camA, "2026-11-24T20:00:00+09:00")
+                .addPresent(SceneObject.newBuilder().setTrackId(9).setClassId(0).setProfileId(mom)));
+        String dads = save(fall(camA, "2026-11-24T21:00:00+09:00").setProfileId(dad));
+        indexed(before, direct, alias, companion, dads);
+
+        Map<String, Object> body = search(alice, Map.of("query", "엄마 넘어진 사람")).getBody();
+
+        assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("people", List.of("엄마"))
+                .containsEntry("text", "넘어진 사람");
+        assertThat(ids((List<Map<String, Object>>) body.get("items")))
+                .containsExactlyInAnyOrder(direct, alias, companion);
+
+        List<Map<String, Object>> both = (List<Map<String, Object>>) search(alice, Map.of("query", "엄마랑 아빠 넘어진 사람"))
+                .getBody().get("items");
+        assertThat(ids(both)).containsExactlyInAnyOrder(direct, alias, companion, dads);   // OR
+        assertThat(output).contains("people=1").contains("people=2").doesNotContain("엄마").doesNotContain("아빠");
+    }
+
+    /** 이름만(또는 이름 + 시간) = 필터만 질의 — Postgres 에서 그 사람의 최신 이벤트. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aNameAloneListsThatPersonsNewestEvents() throws Exception {
+        String mom = profile(camA, "엄마");
+        String older = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(mom));
+        String newer = save(transit(camA, "2026-11-24T19:00:00+09:00").setProfileId(mom));
+        save(fall(camA, "2026-11-24T20:00:00+09:00"));                                   // 다른 사람
+
+        Map<String, Object> body = search(alice, Map.of("query", "엄마")).getBody();
+        assertThat(body).containsEntry("noMatch", false);
+        assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactly(newer, older);
+
+        List<Map<String, Object>> yesterday = (List<Map<String, Object>>) search(alice,
+                Map.of("query", "어제 저녁 엄마", "referenceTime", REF)).getBody().get("items");
+        assertThat(ids(yesterday)).containsExactly(newer, older);                         // 11-24 18–22시
+    }
+
+    /** 그 사람의 이벤트가 없으면 임베딩·Qdrant 를 부르지 않고 결과 없음. */
+    @Test
+    void aPersonWithoutEventsIsANoMatchWithoutCallingTheIndex() {
+        profile(camA, "할머니");
+        save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        int queries = embedder.queryCalls.get();
+
+        Map<String, Object> body = search(alice, Map.of("query", "할머니 넘어진 사람")).getBody();
+
+        assertThat(body).containsEntry("noMatch", true).containsEntry("items", List.of());
+        assertThat(embedder.queryCalls.get()).isEqualTo(queries);
+    }
+
+    /** 격리: 남의 카메라 프로필 이름은 내 질의의 이름이 아니고, 같은 이름이어도 남의 이벤트는 안 나온다(양방향). 삭제된 프로필 이름도 아님. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void namesAndPeopleAreIsolatedByOwner() throws Exception {
+        String aliceMom = profile(camA, "엄마");
+        String bobMom = profile(camB, "엄마");
+        profile(camB, "삼촌");
+        jdbc.sql("insert into profiles (profile_id, camera_id, name, deleted) values (:id, :camera, '이모', true)")
+                .param("id", "p-" + UUID.randomUUID()).param("camera", camA).update();
+        String mine = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(aliceMom));
+        String bobs = save(fall(camB, "2026-11-24T18:00:00+09:00").setProfileId(bobMom));
+        indexed(mine, bobs);
+
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마 넘어진 사람")).getBody().get("items")))
+                .containsExactly(mine);
+        assertThat(ids((List<Map<String, Object>>) search(bob, Map.of("query", "엄마 넘어진 사람")).getBody().get("items")))
+                .containsExactly(bobs);
+        assertThat((Map<String, Object>) search(alice, Map.of("query", "삼촌 넘어진 사람")).getBody().get("interpreted"))
+                .containsEntry("people", List.of());                                       // 남의 이름은 이름이 아니다
+        assertThat((Map<String, Object>) search(alice, Map.of("query", "이모 넘어진 사람")).getBody().get("interpreted"))
+                .containsEntry("people", List.of());                                       // 삭제된 프로필
+    }
+
+    /** 상한을 넘으면 최신 것만(WARN, 개수만). 저장소는 최신 순으로 limit 개. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void thePeopleCapKeepsTheNewestEvents(CapturedOutput output) throws Exception {
+        String mom = profile(camA, "엄마");
+        String e1 = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(mom));
+        String e2 = save(fall(camA, "2026-11-24T19:00:00+09:00").setProfileId(mom));
+        String e3 = save(fall(camA, "2026-11-24T20:00:00+09:00").setProfileId(mom));
+        indexed(e1, e2, e3);
+
+        assertThat(searchStore.eventsWithPeople(java.util.Set.of(camA), java.util.Set.of(mom), null, null, 2))
+                .containsExactly(e3, e2);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(searchService, "peopleMaxEvents", 2);
+        try {
+            List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice,
+                    Map.of("query", "엄마 넘어진 사람")).getBody().get("items");
+            assertThat(ids(items)).containsExactlyInAnyOrder(e3, e2);
+            assertThat(output).contains("people condition matched more than 2 events");
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(searchService, "peopleMaxEvents",
+                    SearchService.DEFAULT_PEOPLE_MAX_EVENTS);
+        }
+    }
+
     // ---------------------------------------------------------------- 6-2 이미지 신호
 
     @Test
@@ -660,6 +775,25 @@ class SearchApiTests {
         return base(camera, at, EventType.EVENT_TYPE_LOITERING).setLoitering(LoiteringData.newBuilder()
                 .setPhase(phase).setDwellSec(phase == LoiteringPhase.LOITERING_PHASE_ENDED ? 1800f : 60f)
                 .setEpisodeId(episode));
+    }
+
+    /** 등록 프로필(이름) — id 반환. */
+    private String profile(String camera, String name) {
+        String id = "p-" + UUID.randomUUID();
+        jdbc.sql("insert into profiles (profile_id, camera_id, name) values (:id, :camera, :name)")
+                .param("id", id).param("camera", camera).param("name", name).update();
+        return id;
+    }
+
+    /** 엣지 로컬 id 의 감지(UnknownDetected) — 그 시각부터 그 로컬 id 는 profileId 의 사람(as-of). */
+    private void detection(String camera, String localId, String at, String profileId) {
+        String eventId = save(base(camera, at, EventType.EVENT_TYPE_UNKNOWN_DETECTED).setProfileId(localId));
+        jdbc.sql("""
+                        insert into unknowns (event_id, camera_id, local_id, detected_at, profile_id, snapshot_status)
+                        values (:id, :camera, :local, :at, :profile, 'absent')
+                        """)
+                .param("id", eventId).param("camera", camera).param("local", localId)
+                .param("at", OffsetDateTime.parse(at)).param("profile", profileId).update();
     }
 
     private static List<Object> ids(List<Map<String, Object>> items) {

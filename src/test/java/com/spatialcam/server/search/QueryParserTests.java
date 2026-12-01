@@ -422,4 +422,57 @@ class QueryParserTests {
     private static OffsetDateTime kst(String day) {
         return OffsetDateTime.parse(day + "T00:00:00+09:00");
     }
+
+    // ---------------------------------------------------------------- 사람 이름 (6-3 A)
+
+    static final Instant NAME_REF = Instant.parse("2026-11-25T12:00:00Z");   // 수요일 21:00 KST
+
+    private static ParsedQuery withNames(String q, String... names) {
+        return new QueryParser().parse(q, NAME_REF, List.of(names));
+    }
+
+    @Test
+    void namesAreFoundAndRemovedFromTheSentence() {
+        ParsedQuery p = withNames("엄마 넘어진 사람", "엄마", "아빠");
+        assertThat(p.people()).containsExactly("엄마");
+        assertThat(p.text()).isEqualTo("넘어진 사람");
+    }
+
+    @Test
+    void anAttachedParticleGoesWithTheName() {
+        assertThat(withNames("엄마가 넘어짐", "엄마").text()).isEqualTo("넘어짐");
+        assertThat(withNames("아빠랑 민수한테 간 강아지", "아빠", "민수").people()).containsExactly("아빠", "민수");
+        assertThat(withNames("아빠랑 민수한테 간 강아지", "아빠", "민수").text()).isEqualTo("간 강아지");
+    }
+
+    @Test
+    void longerNamesWinAndNamesInsideOtherWordsAreNotNames() {
+        assertThat(withNames("엄마친구 넘어짐", "엄마", "엄마친구").people()).containsExactly("엄마친구");
+        assertThat(withNames("민트색 옷", "민").people()).isEmpty();               // 뒤가 다른 낱말
+        assertThat(withNames("할엄마 넘어짐", "엄마").people()).isEmpty();          // 앞이 다른 낱말
+        assertThat(withNames("할엄마 넘어짐", "엄마").text()).isEqualTo("할엄마 넘어짐");
+    }
+
+    @Test
+    void namesComeInQueryOrderOnceWithTimeExpressions() {
+        ParsedQuery p = withNames("어제 저녁 아빠랑 엄마 그리고 아빠", "엄마", "아빠");
+        assertThat(p.people()).containsExactly("아빠", "엄마");
+        assertThat(p.filterOnly()).isTrue();                                        // 이름·시간뿐 → 필터만 질의
+        assertThat(p.hasTimeCondition()).isTrue();
+        assertThat(p.toString()).doesNotContain("엄마").doesNotContain("아빠");
+    }
+
+    @Test
+    void timeExpressionsAreNotTakenByNames() {
+        // 시간 표현이 먼저 — 이름 "오늘" 이 있어도 "오늘" 은 날짜
+        ParsedQuery p = withNames("오늘 넘어진 사람", "오늘");
+        assertThat(p.people()).isEmpty();
+        assertThat(p.hasDateRange()).isTrue();
+    }
+
+    @Test
+    void withoutNamesNothingChanges() {
+        assertThat(new QueryParser().parse("엄마 넘어진 사람", NAME_REF).people()).isEmpty();
+        assertThat(new QueryParser().parse("엄마 넘어진 사람", NAME_REF).text()).isEqualTo("엄마 넘어진 사람");
+    }
 }

@@ -83,6 +83,9 @@ public class SearchService {
     /** 질의 신호 이름(Qdrant 벡터 이름과 같다) — fuse 의 matchedBy. */
     static final List<String> ALL_SIGNALS = List.of(QdrantClient.TEXT, QdrantClient.FRAME, QdrantClient.PERSON);
 
+    /** 사람 조건으로 거를 이벤트 상한 기본값(6-3 계획 ⑦ — has_id 5,000 UUID ≈ 200 KB [계산], 6-4 측정으로 조정). */
+    static final int DEFAULT_PEOPLE_MAX_EVENTS = 5000;
+
     static final String DISABLED_DETAIL = "search is disabled";
     static final String UNAVAILABLE_DETAIL = "search is temporarily unavailable";
 
@@ -114,6 +117,8 @@ public class SearchService {
     private final ObjectProvider<RagStatus> status;
     /** CLIP 질의 스레드(고정 {@value #CLIP_QUERY_THREADS}개, 대기열 {@value #CLIP_QUERY_QUEUE}). rag 가 꺼져 있으면 만들지 않는다(null). */
     private final ThreadPoolExecutor clipQueries;
+    /** 사람 조건 이벤트 상한(spatialcam.rag.people-max-events). 넘으면 최신 것만 — WARN(개수만). */
+    private int peopleMaxEvents = DEFAULT_PEOPLE_MAX_EVENTS;
     /** CLIP 질의의 연속 실패 수 — 첫 번째만 WARN, 회복 시 INFO 1회(degrade 는 응답에 드러나지 않으므로 로그로 남긴다). */
     private final AtomicInteger clipFailures = new AtomicInteger();
 
@@ -155,6 +160,14 @@ public class SearchService {
         }, new ThreadPoolExecutor.AbortPolicy());
     }
 
+    @org.springframework.beans.factory.annotation.Value("${spatialcam.rag.people-max-events:" + DEFAULT_PEOPLE_MAX_EVENTS + "}")
+    void peopleMaxEvents(int max) {
+        if (max < 1) {
+            throw new IllegalArgumentException("spatialcam.rag.people-max-events must be >= 1, got " + max);
+        }
+        this.peopleMaxEvents = max;
+    }
+
     @PreDestroy
     void shutdown() {
         if (clipQueries != null) {
@@ -180,22 +193,27 @@ public class SearchService {
             throw new SearchUnavailableException(SearchUnavailableException.Kind.DISABLED, DISABLED_DETAIL);
         }
 
-        ParsedQuery parsed = reference == null ? parser.parse(q) : parser.parse(q, reference);
         Set<String> cameras = store.ownedCameras(ownerId);
+        // 등록 이름(내 카메라 프로필, 삭제 제외)은 요청마다 — 이름 변경·삭제가 바로 반영된다. 카메라가 없으면 읽지 않는다
+        Map<String, Set<String>> names = cameras.isEmpty() ? Map.of() : store.profileNames(ownerId);
+        ParsedQuery parsed = reference == null ? parser.parse(q, names.keySet())
+                : parser.parse(q, reference, names.keySet());
+        Set<String> people = new java.util.LinkedHashSet<>();
+        parsed.people().forEach(n -> people.addAll(names.getOrDefault(n, Set.of())));   // 여러 이름 = OR (미결 9)
         List<Item> items;
-        if (cameras.isEmpty() || (parsed.filterOnly() && !parsed.hasTimeCondition())) {
+        if (cameras.isEmpty() || (parsed.filterOnly() && !parsed.hasTimeCondition() && !parsed.hasPeople())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
         } else if (parsed.filterOnly()) {
-            items = filterOnly(ownerId, cameras, parsed);
+            items = filterOnly(ownerId, cameras, parsed, people);
         } else {
-            items = semantic(ownerId, cameras, parsed, started);
+            items = semantic(ownerId, cameras, parsed, people, started);
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
-        log.info("search: length={} dateRange={} hours={} semantic={} cameras={} results={} indexer={} took={}ms",
+        log.info("search: length={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} took={}ms",
                 q.codePointCount(0, q.length()), parsed.hasDateRange(), parsed.hoursKst() != null,
-                !parsed.filterOnly(), cameras.size(), items.size(), indexer == null ? "none" : indexer.state(),
-                (System.nanoTime() - started) / 1_000_000);
+                parsed.people().size(), !parsed.filterOnly(), cameras.size(), items.size(),
+                indexer == null ? "none" : indexer.state(), (System.nanoTime() - started) / 1_000_000);
         return new Result(parsed, items.isEmpty(), items);
     }
 
@@ -230,13 +248,31 @@ public class SearchService {
      * 의미 문장이 있는 질의: text 질의 벡터 ∥ CLIP 질의 벡터 → Qdrant batch 1회(text·frame·person, 같은 필터) → RRF → 접기 →
      * 소유 재확인 → 상위 N. CLIP 질의가 실패·지연되거나 세 신호 batch 가 거부되면 text 신호만으로.
      *
+     * 사람 조건이 있으면 먼저 Postgres 에서 그 사람의 이벤트 id 를 풀어 세 신호 모두의 has_id 로 건다 — 0건이면 임베딩·Qdrant 를
+     * 부르지 않고 결과 없음(사람이 확실히 없는 질의).
+     *
+     * @param people  사람 조건의 프로필 id 들(OR), 없으면 빈 집합
      * @param started 요청 시작(nanoTime) — CLIP 대기 deadline 의 기준
      */
-    private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, long started) {
+    private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
+                                long started) {
+        Set<String> eventIds = null;
+        if (!people.isEmpty()) {
+            List<String> ids = store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
+            if (ids.isEmpty()) {
+                return List.of();
+            }
+            if (ids.size() > peopleMaxEvents) {
+                log.warn("search: people condition matched more than {} events, searching the newest {} only",
+                        peopleMaxEvents, peopleMaxEvents);
+                ids = ids.subList(0, peopleMaxEvents);
+            }
+            eventIds = Set.copyOf(ids);
+        }
         SearchFilter filter = new SearchFilter(cameras,
                 parsed.from() == null ? null : parsed.from().toEpochMilli(),
                 parsed.to() == null ? null : parsed.to().toEpochMilli(),
-                parsed.hoursKst(), null);
+                parsed.hoursKst(), eventIds);
         EmbeddingClient embedder = embedding.getObject();
         long deadline = started + TimeUnit.MILLISECONDS.toNanos(CLIP_QUERY_WAIT_MS);
         CompletableFuture<float[]> clip = startClip(embedder, parsed.text(), deadline);
@@ -417,8 +453,10 @@ public class SearchService {
     private final FailureLog failures = new FailureLog();
 
     /** 의미 문장이 없는 질의(8.4): 필터에 맞는 이벤트를 접어서 최신순. 임계 없음. 인덱서 상태와 무관(Postgres). */
-    private List<Item> filterOnly(long ownerId, Set<String> cameras, ParsedQuery parsed) {
-        List<Ranked> newest = store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(), RESULT_LIMIT).stream()
+    /** 필터만 질의 — 사람 조건이 있으면 같은 문장에서 그 사람의 이벤트만(Postgres, 상한 없음 — 최신 N 건만 읽는다). */
+    private List<Item> filterOnly(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people) {
+        List<Ranked> newest = store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(),
+                        people.isEmpty() ? null : people, RESULT_LIMIT).stream()
                 .map(f -> new Ranked(f.eventId(), f.episodeKey(), null, List.of()))
                 .toList();
         return present(ownerId, newest);

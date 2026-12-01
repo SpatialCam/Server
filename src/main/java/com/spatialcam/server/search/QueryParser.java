@@ -45,6 +45,11 @@ import org.springframework.stereotype.Component;
  *   <li>날짜 표현이 여럿이면 모두 덮는 범위(최소 시작 ~ 최대 끝 — "월요일이나 수요일" 은 화요일도 포함하는 한계), 시간 표현이
  *       여럿이면 합집합. 합집합이 하루 전체(0–23시)면 시간 조건이 없는 것으로 본다.</li>
  *   <li>정규식은 모두 길이가 정해진 반복만 쓴다(중첩 수량자 없음) — 긴 입력에서도 선형. 길이 상한(200자)은 컨트롤러가 건다.</li>
+ *   <li><b>사람 이름(6-3 A)</b>: 호출하는 쪽이 등록 이름 목록을 넘긴다(순수 함수 유지 — 이름은 사용자 데이터라 요청마다 읽는다).
+ *       시간 표현을 먼저 잡은 뒤, 남은 글자에서 <b>긴 이름부터</b> 찾는다(잡힌 글자는 다시 쓰지 않음 — "엄마" 와 "엄마친구"면
+ *       "엄마친구" 가 먼저). 다른 낱말의 일부는 이름이 아니다: 앞 글자가 한글·영문이면 건너뛰고, 뒤에는 낱말 끝 또는 붙은 조사
+ *       ("엄마가", "아빠랑", "민수한테")만 올 수 있다 — 조사도 같이 지운다(남은 문장이 "가 넘어짐" 처럼 의미 검색을 흐리지 않게).
+ *       찾은 이름은 남은 문장에서 빠진다 → 이름만 남은 질의("어제 엄마")는 필터만 질의가 된다.</li>
  *   <li>로그를 쓰지 않는다 — 검색어는 사생활 정보다(12절).</li>
  *   <li>지원하지 않음(한계): 시각 범위("7시부터 9시까지"의 두 번째 시각은 따로 해석), "7시반"·"3시 30분", "다음 주".
  *       "오늘 밤 1시" 는 항상 다음날 00–02시(밤 규칙). 여러 날 + 시각은 각 날 0시 기준 시 목록이라 자정을 넘는 시각(밤 1시 등)은
@@ -75,6 +80,13 @@ public class QueryParser {
 
     /** 이름·내용어가 될 수 없는 접속어 — 떨어진 낱말이어도 남은 문장에서 지운다("어제 그리고 오늘" → 필터만). */
     private static final Set<String> STANDALONE_CONNECTIVES = Set.of("그리고", "또는", "및", "아니면", "혹은");
+
+    /**
+     * 이름 바로 뒤에 붙을 수 있는 조사(선택) + 낱말 끝. 긴 것부터 — 정규식이 짧은 것에서 낱말 끝을 못 찾으면 다음 후보로 되돌아간다.
+     * 조사가 아닌 글자가 이어지면(다른 낱말의 일부) 이름으로 보지 않는다.
+     */
+    private static final Pattern NAME_TAIL = Pattern.compile(
+            "(?:이랑|하고|에게|한테|께서|이가|이는|이도|이를|이의|이와|랑|가|는|은|을|를|와|과|의|도|이)?(?![\\p{L}\\p{N}])");
 
     /** 2월 29일을 찾으러 거슬러 올라갈 최대 해 — 직전 윤년은 최대 8년 전(1900·2100 같은 해 포함). */
     private static final int LEAP_SEARCH_YEARS = 8;
@@ -148,6 +160,18 @@ public class QueryParser {
      * @param reference 상대 표현("어제", "최근")의 기준 시각 — 운영은 현재, 평가는 질의마다 고정한 referenceTime
      */
     public ParsedQuery parse(String query, Instant reference) {
+        return parse(query, reference, List.of());
+    }
+
+    /** 운영 경로 + 사람 이름. */
+    public ParsedQuery parse(String query, java.util.Collection<String> names) {
+        return parse(query, clock.instant(), names);
+    }
+
+    /**
+     * @param names 등록 이름들(이 사용자의 카메라 프로필 — 삭제 제외). 찾은 이름은 {@link ParsedQuery#people()} 로, 남은 문장에서는 뺀다
+     */
+    public ParsedQuery parse(String query, Instant reference, java.util.Collection<String> names) {
         String q = normalize(query);
         LocalDate today = reference.atZone(KST).toLocalDate();
         boolean[] taken = new boolean[q.length()];
@@ -208,7 +232,40 @@ public class QueryParser {
                 hours = null;   // 하루 전체 = 조건 없음 ("오전이나 오후")
             }
         }
-        return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), rest(q, taken));
+        List<String> people = people(q, taken, names);
+        return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), rest(q, taken), people);
+    }
+
+    /** 등록 이름 찾기(클래스 설명의 규칙). 찾은 글자(+ 붙은 조사)를 taken 으로 표시하고, 질의에 나온 순서대로 이름을 돌려준다. */
+    private static List<String> people(String q, boolean[] taken, java.util.Collection<String> names) {
+        if (names == null || names.isEmpty()) {
+            return List.of();
+        }
+        List<String> byLength = names.stream()
+                .filter(n -> n != null && !n.isBlank())
+                .distinct()
+                .sorted(java.util.Comparator.comparingInt((String n) -> normalize(n).strip().length()).reversed()
+                        .thenComparing(java.util.Comparator.naturalOrder()))
+                .toList();
+        java.util.TreeMap<Integer, String> found = new java.util.TreeMap<>();
+        for (String name : byLength) {
+            String n = normalize(name).strip();
+            for (int at = q.indexOf(n); at >= 0; at = q.indexOf(n, at + 1)) {
+                int end = at + n.length();
+                if (anyTaken(taken, at, end) || gluedToAWord(q, taken, at)) {
+                    continue;
+                }
+                Matcher tail = NAME_TAIL.matcher(q).region(end, q.length());
+                if (!tail.lookingAt()) {
+                    continue;   // 다른 낱말의 일부("민트" 속 "민")
+                }
+                for (int i = at; i < tail.end(); i++) {
+                    taken[i] = true;
+                }
+                found.put(at, name);
+            }
+        }
+        return found.values().stream().distinct().toList();
     }
 
     // ---------------------------------------------------------------- 정규화·나머지 문장

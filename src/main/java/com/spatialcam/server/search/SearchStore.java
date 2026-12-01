@@ -25,4 +25,26 @@ public interface SearchStore {
      * @param hoursKst  KST 시 목록, 없으면 null
      */
     List<Folded> newest(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst, int limit);
+
+    /**
+     * 필터만 질의 + 사람 조건: 그 사람(들) 중 누구라도 주체·동반으로 나온 이벤트만(OR). profileIds 가 null 이면 사람 조건 없음.
+     */
+    List<Folded> newest(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst, Set<String> profileIds,
+                        int limit);
+
+    /**
+     * 사용자의 카메라에 등록된 이름 → 그 이름의 프로필 id 들(같은 이름이 여러 카메라에 있으면 전부). 삭제된 프로필·이름 없는
+     * 프로필은 빠진다. 검색어의 이름 찾기 입력(6-3 A).
+     */
+    java.util.Map<String, Set<String>> profileNames(long ownerId);
+
+    /**
+     * 사람 조건 → 이벤트 id(인덱싱 대상 type 만, 최신 순, 최대 limit). 원본(Postgres)에서 푼다 — 엣지가 보낸 id 를 as-of 규칙
+     * ({@link com.spatialcam.server.profile.LocalIdResolution})으로 풀어 그 프로필인 참여 행(주체·동반 모두)이 있는 이벤트.
+     * 소유 범위는 cameraIds 로 건다.
+     *
+     * @param from 날짜 조건 하한(포함, null 이면 없음) — 상한을 줄이기 위해 같이 건다
+     * @param to   상한(제외)
+     */
+    List<String> eventsWithPeople(Set<String> cameraIds, Set<String> profileIds, Instant from, Instant to, int limit);
 }
