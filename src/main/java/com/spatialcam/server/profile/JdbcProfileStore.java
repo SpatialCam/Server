@@ -217,21 +217,26 @@ public class JdbcProfileStore implements ProfileStore {
             keys.add(new Object[] {i, r.cameraId(), r.id(), OffsetDateTime.ofInstant(r.asOf(), ZoneOffset.UTC)});
         }
         jdbc.sql("""
-                        select k.i, who.profile_id, who.name, who.direct
+                        select k.i, who.profile_id, who.name, coalesce(who.direct, false) as direct,
+                               tgt.event_id as target_event_id
                         from (values :keys) as k(i, camera_id, ref, as_of)
                         %s
+                        left join lateral (%s) tgt on true
                         where k.camera_id in %s
-                          and who.profile_id is not null
+                          and (who.profile_id is not null or tgt.event_id is not null)
                         """.formatted(
                                 LocalIdResolution.join("who", "k.camera_id", "k.ref",
                                         String.valueOf(LocalIdResolution.PERSON_CLASS_ID),
                                         "cast(k.as_of as timestamptz)"),
+                                LocalIdResolution.latestDetection("k.camera_id", "k.ref", "cast(k.as_of as timestamptz)"),
                                 OWNED_CAMERAS))
                 .param("keys", keys)
                 .param("owner", ownerId)
                 .query(rs -> {
+                    boolean direct = rs.getBoolean("direct");
                     targets.put(distinct.get(rs.getInt("i")), new SuggestionTarget(
-                            rs.getString("profile_id"), rs.getString("name"), rs.getBoolean("direct")));
+                            rs.getString("profile_id"), rs.getString("name"), direct,
+                            direct ? null : rs.getString("target_event_id")));
                 });
         return targets;
     }

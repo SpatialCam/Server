@@ -106,8 +106,9 @@ class EventFeedTests {
         List<Map<String, Object>> feed = feed(alice, "");
         Map<String, Object> fall = feed.get(0);
         assertThat(fall).containsEntry("eventId", id).containsEntry("cameraId", cameraA)
-                .containsEntry("type", "FALL").containsEntry("typeCode", FALL)
-                .containsEntry("description", "거실에서 사람이 넘어짐").containsEntry("localId", "unknown-1");
+                .containsEntry("type", "FALL").containsEntry("typeCode", FALL).containsEntry("classId", 0)
+                .containsEntry("description", "거실에서 사람이 넘어짐").containsEntry("localId", "unknown-1")
+                .containsEntry("snapshotUrl", null);
         assertThat(Instant.parse((String) fall.get("occurredAt"))).isEqualTo(base);
         assertThat(feed.get(1)).containsEntry("eventId", unknownType)
                 .containsEntry("type", "UNRECOGNIZED").containsEntry("typeCode", 99);
@@ -188,7 +189,8 @@ class EventFeedTests {
         register(alice, "엄마", detection(cameraA, "unknown-34", base.minusSeconds(100)));
         String dog = eventOfClass(cameraA, 16, base, "unknown-34");
 
-        assertThat(itemOf(alice, dog)).containsEntry("personName", null).containsEntry("localId", null);
+        assertThat(itemOf(alice, dog)).containsEntry("personName", null).containsEntry("localId", null)
+                .containsEntry("classId", 16);   // 주체 클래스는 그대로 — 화면이 개 아이콘·이름표를 고른다
         assertThat(jdbc.sql("select profile_id from events where event_id = ?").param(dog)
                 .query(String.class).single()).isEqualTo("unknown-34");
     }
@@ -316,6 +318,23 @@ class EventFeedTests {
         assertThat(clip).containsEntry("contentType", "video/mp4");
         assertThat(Instant.parse((String) clip.get("eventTime"))).isEqualTo(base);
         assertThat(feed.get(1)).containsEntry("eventId", withoutClip).containsEntry("clip", null);
+    }
+
+    @Test
+    void unknownDetectedEventCarriesItsSnapshotInsteadOfAClip() {
+        int unknownType = EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber();
+        String stored = unknownEvent(cameraA, base, "unknown-60", true);
+        String pending = unknownEvent(cameraA, base.minusSeconds(1), "unknown-61", false);   // 사진 업로드 전
+        String bobs = unknownEvent(cameraB, base, "unknown-62", true);
+
+        Map<String, Object> item = itemOf(alice, stored);
+        assertThat(item).containsEntry("type", "UNKNOWN_DETECTED").containsEntry("typeCode", unknownType)
+                .containsEntry("clip", null);
+        assertThat((String) item.get("snapshotUrl")).contains("snapshots/" + stored + ".jpg").contains("X-Amz-Signature");
+        assertThat(itemOf(alice, pending)).containsEntry("snapshotUrl", null);
+        // 남의 사진 링크는 피드에 절대 없다
+        assertThat(ids(feed(alice, ""))).doesNotContain(bobs);
+        assertThat((String) itemOf(bob, bobs).get("snapshotUrl")).contains("snapshots/" + bobs + ".jpg");
     }
 
     @Test
@@ -547,6 +566,19 @@ class EventFeedTests {
         String id = "test-" + UUID.randomUUID();
         assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, type, 1, classId, null, null, null, description,
                 localId, false, null, at, new byte[] {1}, List.of()))).isTrue();
+        return id;
+    }
+
+    /** UnknownDetected 이벤트 + 같은 id 의 후보 감지 행. stored 면 수신 경로가 사진을 올린 뒤의 상태(snapshots/<id>.jpg). */
+    private String unknownEvent(String cameraId, Instant at, String localId, boolean stored) {
+        String id = save(cameraId, EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber(), 0, at, null, localId);
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknowns.insertIfAbsent(new UnknownDetection(id, cameraId, localId, at, embedding, -1f, null));
+        if (stored) {
+            jdbc.sql("update unknowns set snapshot_status = 'stored', snapshot_key = ? where event_id = ?")
+                    .params("snapshots/" + id + ".jpg", id).update();
+        }
         return id;
     }
 

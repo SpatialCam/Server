@@ -31,15 +31,17 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 지점은 클라이언트가 보여 준 항목들의 최대 수신 시각까지 간다 ({@link #markSeen}).
      */
     private static final String FEED = """
-            select e.event_id, e.camera_id, e.type, e.wall_time, e.semantic_tag,
+            select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time, e.semantic_tag,
                    %1$s as local_id,
                    who.name as person_name,
                    c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key,
+                   u.snapshot_key,
                    (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread
             from events e
             join users me on me.id = :owner
             %2$s
             left join clips c on c.event_id = e.event_id
+            left join unknowns u on u.event_id = e.event_id and u.snapshot_status = 'stored'
             where e.camera_id in (select camera_id from cameras where owner_id = :owner)
             %%s
             order by e.wall_time desc, e.event_id desc
@@ -77,6 +79,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("event_id"),
                         rs.getString("camera_id"),
                         rs.getInt("type"),
+                        rs.getInt("class_id"),
                         instant(rs, "wall_time"),
                         rs.getString("semantic_tag"),
                         rs.getString("local_id"),
@@ -86,6 +89,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         instant(rs, "start_time"),
                         instant(rs, "event_time"),
                         rs.getString("keyframe_key"),
+                        rs.getString("snapshot_key"),
                         rs.getBoolean("unread")))
                 .list();
     }

@@ -140,8 +140,10 @@ class ProfileOwnershipTests {
         for (Map<String, Object> u : unknowns(alice)) {
             byEvent.put(u.get("eventId"), (Map<String, Object>) u.get("suggestion"));
         }
-        assertThat(byEvent.get(viaLocal)).containsEntry("profileId", "unknown-7").containsEntry("name", null);
-        assertThat(byEvent.get(viaForeignId)).containsEntry("name", null);   // 엣지가 보낸 문자열 이상은 아무것도 안 나감
+        assertThat(byEvent.get(viaLocal)).containsEntry("profileId", "unknown-7").containsEntry("name", null)
+                .containsEntry("targetEventId", null);   // bob 의 감지 행도 가리키지 않는다
+        assertThat(byEvent.get(viaForeignId)).containsEntry("name", null)   // 엣지가 보낸 문자열 이상은 아무것도 안 나감
+                .containsEntry("targetEventId", null);
     }
 
     @Test

@@ -58,9 +58,9 @@ public interface EventFeedStore {
      * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
      * @param unread     읽음 지점 이후에 서버가 받은 이벤트
      */
-    record FeedRow(String eventId, String cameraId, int type, Instant occurredAt, String semanticTag,
+    record FeedRow(String eventId, String cameraId, int type, int classId, Instant occurredAt, String semanticTag,
                    String localId, String personName,
                    String clipKey, String clipContentType, Instant clipStartTime, Instant clipEventTime,
-                   String keyframeKey, boolean unread) {
+                   String keyframeKey, String snapshotKey, boolean unread) {
     }
 }

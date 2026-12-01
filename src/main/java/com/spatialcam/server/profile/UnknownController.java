@@ -30,8 +30,10 @@ public class UnknownController {
      * @param name      등록된 사람 이름. 아직 이름 없는 로컬 id(다른 후보) 이거나 삭제된 프로필이면 null
      * @param localId   엣지가 보낸 로컬 id (unknown-N) — 같은 카메라의 다른 후보를 찾을 때 쓴다. 엣지가 서버 프로필 id 로
      *                  직접 보냈으면 null
+     * @param targetEventId 그 로컬 id 가 가리키는 감지 이벤트 id (서버 as-of 규칙 — 이름을 푸는 것과 같은 행). 이름이 없는 다른 후보를
+     *                  고를 때 localId 대신 이것을 쓴다(엣지 재시작으로 같은 로컬 id 가 여러 사람에게 있을 수 있음). 직접 id·행 없음·자기 자신이면 null
      */
-    public record SuggestionView(String profileId, String name, String localId, float score) {
+    public record SuggestionView(String profileId, String name, String localId, float score, String targetEventId) {
     }
 
     /** @param snapshotUrl presigned URL. 스냅샷이 아직 업로드 전이거나 없으면 null */
@@ -41,7 +43,8 @@ public class UnknownController {
         static UnknownView from(CandidateResult c) {
             CandidateResult.Suggestion s = c.suggestion();
             return new UnknownView(c.eventId(), c.cameraId(), c.localId(), c.detectedAt(), c.snapshotUrl(),
-                    s == null ? null : new SuggestionView(s.profileId(), s.name(), s.localId(), s.score()));
+                    s == null ? null : new SuggestionView(s.profileId(), s.name(), s.localId(), s.score(),
+                            s.targetEventId()));
         }
     }
 

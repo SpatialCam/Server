@@ -71,17 +71,28 @@ public final class LocalIdResolution {
                               where d.profile_id = %2$s and d.camera_id = %1$s
                               union all
                               select p.profile_id, p.name, false, false, 1
-                              from (select u.profile_id from unknowns u
-                                    where u.camera_id = %1$s and u.local_id = %2$s
-                                      and u.detected_at <= %4$s + interval '%7$d seconds'
-                                    order by u.detected_at desc, u.event_id desc
-                                    limit 1) lu
+                              from (%7$s) lu
                               join profiles p on p.profile_id = lu.profile_id and p.camera_id = %1$s and not p.deleted
                        ) r
                        where %3$s = %6$d
                        order by r.rank
                        limit 1) %5$s on true
-                """.formatted(camera, ref, classId, asOf, alias, PERSON_CLASS_ID, AS_OF_TOLERANCE_SECONDS);
+                """.formatted(camera, ref, classId, asOf, alias, PERSON_CLASS_ID, latestDetection(camera, ref, asOf));
+    }
+
+    /**
+     * alias 규칙이 고르는 감지 행 하나(규칙 3 — 기준 시각 + 여유 이전의 최신, 동시각은 event_id): 결과 컬럼
+     * {@code event_id}(그 UnknownDetected 이벤트), {@code profile_id}(할당 안 됐으면 null). {@link #join} 이 이 행으로 이름을
+     * 풀고, 후보 제안은 이 행의 event_id 를 "제안이 가리키는 후보" 로 내보낸다 — 행을 고르는 규칙이 한 곳에만 있게.
+     * 할당·삭제 여부와 무관하게 행을 고른다(이름을 풀지 않는 경우에도 "어느 감지인가" 는 정해진다).
+     */
+    public static String latestDetection(String camera, String ref, String asOf) {
+        return """
+                select u.event_id, u.profile_id from unknowns u
+                where u.camera_id = %1$s and u.local_id = %2$s
+                  and u.detected_at <= %3$s + interval '%4$d seconds'
+                order by u.detected_at desc, u.event_id desc
+                limit 1""".formatted(camera, ref, asOf, AS_OF_TOLERANCE_SECONDS);
     }
 
     /** 표시용 로컬 id: 사람이 아니면 엣지가 보낸 profile 을 내보내지 않는다 (위 규칙 1 과 같은 이유). */

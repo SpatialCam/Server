@@ -256,10 +256,15 @@ public class ProfileService {
      */
     private static CandidateResult.Suggestion suggestionOf(UnknownCandidate u, ProfileStore.SuggestionTarget target) {
         if (target == null) {
-            return new CandidateResult.Suggestion(u.bestProfileId(), null, u.bestProfileId(), u.bestScore());
+            return new CandidateResult.Suggestion(u.bestProfileId(), null, u.bestProfileId(), u.bestScore(), null);
+        }
+        // 대상 감지가 이 후보 자신이면 "다른 후보" 가 아니다 → null (규칙상 더 오래된 행으로 내려가지 않는다)
+        String targetEventId = u.eventId().equals(target.targetEventId()) ? null : target.targetEventId();
+        if (target.profileId() == null) {   // 로컬 id 가 아직 사람에 안 묶임(또는 삭제된 사람) — 이름 없이 그 감지 행만
+            return new CandidateResult.Suggestion(u.bestProfileId(), null, u.bestProfileId(), u.bestScore(), targetEventId);
         }
         return new CandidateResult.Suggestion(target.profileId(), target.name(),
-                target.direct() ? null : u.bestProfileId(), u.bestScore());
+                target.direct() ? null : u.bestProfileId(), u.bestScore(), targetEventId);
     }
 
     /** 저장소 key → 시간 제한 링크. 로컬 서명 계산이라 스토리지에 접속하지 않는다. */

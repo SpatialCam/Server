@@ -117,12 +117,13 @@ class ProfileApiTests {
 
     @Test
     void suggestedLocalIdResolvesToTheRegisteredPerson() {
-        String mom = register("엄마", seedUnknown("unknown-3", randomBytes(100)));
+        String momsDetection = seedUnknown("unknown-3", randomBytes(100));
+        String mom = register("엄마", momsDetection);
         String candidate = seedCandidate(camera, "unknown-8", Instant.now(), "unknown-3", 0.71f);
 
         Map<String, Object> s = suggestionOf(candidate);
         assertThat(s).containsEntry("profileId", mom).containsEntry("name", "엄마")
-                .containsEntry("localId", "unknown-3");
+                .containsEntry("localId", "unknown-3").containsEntry("targetEventId", momsDetection);
         assertThat(((Number) s.get("score")).doubleValue()).isCloseTo(0.71, within(1e-6));
 
         // 이름을 바꾸면 다음 조회에 바로 반영된다 (이름은 저장해 두지 않고 매번 원본에서 푼다)
@@ -133,12 +134,13 @@ class ProfileApiTests {
 
     @Test
     void unresolvedLocalIdIsReturnedAsTheEdgeSentIt() {
-        seedUnknown("unknown-4", randomBytes(100));                       // 아직 이름 없는 다른 후보
+        String other = seedUnknown("unknown-4", randomBytes(100));        // 아직 이름 없는 다른 후보
         String candidate = seedCandidate(camera, "unknown-9", Instant.now(), "unknown-4", 0.6f);
         String noSuggestion = seedUnknown("unknown-10", randomBytes(100));   // 엣지 갤러리가 비어 있었음
 
+        // 이름은 못 풀어도 비슷한 후보가 어느 감지인지는 서버가 정한다 — 화면이 localId 로 다시 찾지 않게
         assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-4").containsEntry("name", null)
-                .containsEntry("localId", "unknown-4");
+                .containsEntry("localId", "unknown-4").containsEntry("targetEventId", other);
         assertThat(unknowns().stream().filter(u -> noSuggestion.equals(u.get("eventId"))).findFirst().orElseThrow())
                 .containsEntry("suggestion", null);
     }
@@ -164,7 +166,7 @@ class ProfileApiTests {
         String candidate = seedCandidate(camera, "unknown-14", Instant.now(), mom, 0.8f);   // 5단계 동기화 이후의 모양
 
         assertThat(suggestionOf(candidate)).containsEntry("profileId", mom).containsEntry("name", "엄마")
-                .containsEntry("localId", null);
+                .containsEntry("localId", null).containsEntry("targetEventId", null);
     }
 
     @Test
@@ -186,7 +188,8 @@ class ProfileApiTests {
         register("엄마", seedUnknownOn(otherCameraId, "unknown-16", randomBytes(100)));
         String candidate = seedCandidate(camera, "unknown-17", Instant.now(), "unknown-16", 0.6f);
 
-        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-16").containsEntry("name", null);
+        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-16").containsEntry("name", null)
+                .containsEntry("targetEventId", null);   // 다른 카메라의 감지는 가리키지 않는다
     }
 
     @Test
@@ -205,26 +208,41 @@ class ProfileApiTests {
     void candidateDetectedBeforeTheReuseIsSuggestedTheEarlierPerson() {
         // as-of: 엣지는 후보를 감지한 그때의 갤러리와 비교했다 — 그 뒤에 번호가 재사용돼도 그 후보의 제안은 엄마
         Instant now = Instant.now();
-        String mom = register("엄마", seedCandidate(camera, "unknown-26", now.minusSeconds(3600), null, -1f));
+        String momsDetection = seedCandidate(camera, "unknown-26", now.minusSeconds(3600), null, -1f);
+        String mom = register("엄마", momsDetection);
         String early = seedCandidate(camera, "unknown-27", now.minusSeconds(1800), "unknown-26", 0.6f);
-        seedCandidate(camera, "unknown-26", now.minusSeconds(60), null, -1f);   // 재사용: 새 사람 X
+        String x = seedCandidate(camera, "unknown-26", now.minusSeconds(60), null, -1f);   // 재사용: 새 사람 X
         String late = seedCandidate(camera, "unknown-28", now, "unknown-26", 0.6f);
 
         assertThat(suggestionOf(early)).containsEntry("profileId", mom).containsEntry("name", "엄마")
-                .containsEntry("localId", "unknown-26");
-        assertThat(suggestionOf(late)).containsEntry("profileId", "unknown-26").containsEntry("name", null);
+                .containsEntry("localId", "unknown-26").containsEntry("targetEventId", momsDetection);
+        // 같은 로컬 id 라도 X 의 감지 — 화면이 localId 로 찾으면 구분할 수 없다
+        assertThat(suggestionOf(late)).containsEntry("profileId", "unknown-26").containsEntry("name", null)
+                .containsEntry("targetEventId", x);
     }
 
     @Test
     void latestLinkToADeletedPersonDoesNotFallBackToAnOlderOne() {
         Instant now = Instant.now();
         register("민수", seedCandidate(camera, "unknown-22", now.minusSeconds(3600), null, -1f));
-        String jisu = register("지수", seedCandidate(camera, "unknown-22", now.minusSeconds(60), null, -1f));
+        String jisusDetection = seedCandidate(camera, "unknown-22", now.minusSeconds(60), null, -1f);
+        String jisu = register("지수", jisusDetection);
         String candidate = seedCandidate(camera, "unknown-23", now, "unknown-22", 0.6f);
         http.delete().uri("/api/profiles/" + jisu).retrieve().toBodilessEntity();
 
+        // 이름은 풀지 않지만 대상 감지는 그 최신 행 그대로 — 더 오래된 민수 행으로 내려가지 않는다(대시보드 fallback 한계 해소)
         assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-22").containsEntry("name", null)
-                .containsEntry("localId", "unknown-22");
+                .containsEntry("localId", "unknown-22").containsEntry("targetEventId", jisusDetection);
+    }
+
+    @Test
+    void suggestionPointingAtTheCandidateItselfHasNoTarget() {
+        // 엣지가 자기 id 를 제안한 모양 — 규칙이 고르는 행이 후보 자신이면 다른 후보가 없다(더 오래된 행으로 안 내려감)
+        Instant now = Instant.now();
+        seedCandidate(camera, "unknown-30", now.minusSeconds(600), null, -1f);   // 같은 로컬 id 의 더 오래된 행
+        String self = seedCandidate(camera, "unknown-30", now, "unknown-30", 0.9f);
+
+        assertThat(suggestionOf(self)).containsEntry("localId", "unknown-30").containsEntry("targetEventId", null);
     }
 
     @Test
@@ -236,7 +254,7 @@ class ProfileApiTests {
         String candidate = seedCandidate(camera, "unknown-25", Instant.now(), mom, 0.6f);
 
         assertThat(suggestionOf(candidate)).containsEntry("profileId", mom).containsEntry("name", null)
-                .containsEntry("localId", mom);
+                .containsEntry("localId", mom).containsEntry("targetEventId", null);
     }
 
     // ---------------------------------------------------------------- 등록 (파편 병합)

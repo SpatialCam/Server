@@ -124,8 +124,9 @@ public class EventFeedService {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
                 storage.downloadUrl(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(),
                 r.keyframeKey() == null ? null : storage.downloadUrl(r.keyframeKey()));
-        return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.occurredAt(),
-                r.semanticTag(), r.localId(), r.personName(), clip, r.unread(),
+        return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.classId(), r.occurredAt(),
+                r.semanticTag(), r.localId(), r.personName(), clip,
+                r.snapshotKey() == null ? null : storage.downloadUrl(r.snapshotKey()), r.unread(),
                 companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
                         c.personName())).toList());
     }
@@ -143,16 +144,19 @@ public class EventFeedService {
     /**
      * 서비스 결과 (오브젝트 키 대신 링크).
      *
+     * @param classId     주체의 클래스(COCO: 0 사람, 15 고양이, 16 개 …) — 엣지가 보낸 값 그대로
      * @param description 엣지의 상황 설명 문장 (semantic_tag)
      * @param localId     엣지가 보낸 사람 id (unknown-N 등) — 이름이 없을 때 표시용
      * @param personName  등록된 이름, 모르면 null
      * @param clip        클립이 아직 안 왔으면 null (도착하면 event.updated 신호)
+     * @param snapshotUrl UNKNOWN_DETECTED 이벤트의 사람 사진(스냅샷) 링크 — 클립 대신 이것이 있다. 업로드 전·없음·다른 종류면 null.
+     *                    후보 목록(/api/unknowns)과 같은 링크 규칙(로컬 서명, 시간 제한)
      * @param unread      읽음 지점 이후에 서버가 받은 이벤트
      * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
      */
-    public record EventResult(String eventId, String cameraId, String type, int typeCode, Instant occurredAt,
-                              String description, String localId, String personName, Clip clip, boolean unread,
-                              List<Companion> companions) {
+    public record EventResult(String eventId, String cameraId, String type, int typeCode, int classId,
+                              Instant occurredAt, String description, String localId, String personName, Clip clip,
+                              String snapshotUrl, boolean unread, List<Companion> companions) {
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
         public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {
