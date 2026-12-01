@@ -15,4 +15,13 @@ public interface RenderInputStore {
      * @return 이벤트가 없으면 empty. {@link RenderInput#profileVersion()} 은 이름보다 먼저(주체 이름과 같은 문장에서) 읽는다
      */
     Optional<RenderInput> load(String eventId);
+
+    /** 여러 이벤트를 한 번에(피드 description — 페이지마다). 없는 id 는 빠진다. 기본 구현은 한 건씩. */
+    default java.util.Map<String, RenderInput> loadAll(java.util.Collection<String> eventIds) {
+        java.util.Map<String, RenderInput> out = new java.util.LinkedHashMap<>();
+        for (String id : eventIds) {
+            load(id).ifPresent(in -> out.put(id, in));
+        }
+        return out;
+    }
 }

@@ -392,6 +392,25 @@ class EventIndexStoreTests {
                 .containsExactly("e-img-1", "e-img-2", "e-text-1");
     }
 
+    /** 6-3 E(V15): 다른 템플릿 버전으로 기록된 문장은 다시 텍스트 할 일, 기록하면 현재 버전. */
+    @Test
+    void sentencesFromAnotherTemplateVersionAreDueAgain() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.markTextIndexed("e-1", "h", 0, "m", 0, T0);
+        assertThat(row("e-1")).containsEntry("text_render_version", KoreanSentenceRenderer.RENDER_VERSION);
+        assertThat(due(T0, 10)).isEmpty();
+
+        db.sql("update event_index set text_render_version = 'ko-0' where event_id = 'e-1'").update();
+        assertThat(due(T0, 10)).extracting(Task::needsText).containsExactly(true);
+        db.sql("update event_index set text_render_version = null where event_id = 'e-1'").update();   // V15 이전 행
+        assertThat(due(T0, 10)).extracting(Task::needsText).containsExactly(true);
+
+        store.markTextIndexed("e-1", "h", 0, "m", 0, T0);
+        assertThat(due(T0, 10)).isEmpty();
+        store.resetPoint("e-1");
+        assertThat(row("e-1")).containsEntry("text_render_version", null);
+    }
+
     /** 리뷰 #4: Qdrant 에서 포인트가 사라졌으면 기록을 비워 upsert 로 다시 만든다(update_vectors 404 무한 backoff 방지). */
     @Test
     void resetPointMakesBothVectorsDueForAFreshUpsert() {

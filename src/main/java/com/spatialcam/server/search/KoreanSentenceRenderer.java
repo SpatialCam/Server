@@ -24,7 +24,10 @@ import com.spatialcam.server.search.RenderInput.Party;
  * <ul>
  *   <li><b>결정적</b>: 같은 입력 → 같은 문장. 동반 대상은 엣지 순서와 무관하게 정해진 순서로 나열한다.
  *       {@link #RENDER_VERSION} 과 함께 hash 해서 바뀐 것만 재임베딩한다(event_index.text_hash).</li>
- *   <li>시간·장소·좌표·수치 임계는 넣지 않는다 — 시간은 필터가, 장소는 범위 밖(1절).</li>
+ *   <li>시간·좌표·수치 임계는 넣지 않는다 — 시간은 필터가 맡는다. 장소는 <b>가구 기준 위치</b>만(6-3 E, 엣지 판정 — "소파 위에서",
+ *       "TV 앞에서"): 엣지가 확실한 순으로 싣는 목록에서 아는 가구·관계의 <b>첫 하나</b>만 쓴다 — 둘을 나열하면 문장이 어색하고
+ *       임베딩이 흐려진다. 모르는 가구·관계는 건너뛴다(같은 가구가 겹쳐 와도 첫 하나라 중복이 문장에 안 나온다).
+ *       Loitering·Fall 은 주어 뒤 "{가구} {위|앞}에서", Transit 은 정착(SETTLED)일 때만 "{가구} {위로|앞으로} 이동해 멈췄다".</li>
  *   <li>사람 이름이 문장에 들어간다 → 문장·입력을 로그에 남기지 않는다(12절). 이 클래스는 로그를 쓰지 않는다.</li>
  *   <li>태그 수정본(6-3, SRS 2.3)이 생기면 템플릿 대신 그 문장을 쓴다 — 아직 테이블이 없어 입력에 없다.</li>
  * </ul>
@@ -35,7 +38,7 @@ import com.spatialcam.server.search.RenderInput.Party;
 public class KoreanSentenceRenderer {
 
     /** 템플릿 버전. 문구·순서·조사 규칙을 바꾸면 올린다. */
-    public static final String RENDER_VERSION = "ko-1";
+    public static final String RENDER_VERSION = "ko-2";   // ko-2(6-3 E): 가구 기준 위치 수식어
 
     static final int CLASS_PERSON = 0;
     static final int CLASS_CAT = 15;
@@ -44,6 +47,15 @@ public class KoreanSentenceRenderer {
     static final int TYPE_LOITERING = 1;
     static final int TYPE_FALL = 2;
     static final int TYPE_TRANSIT = 3;
+
+    static final int RELATION_ON = 1;
+    static final int RELATION_IN_FRONT = 2;
+
+    /** 가구 COCO id → 한국어 이름 (엣지 기본 PLACE_CLASSES, Proto 36cc84f 주석). 없는 id 는 문장에 쓰지 않는다. */
+    static final Map<Integer, String> PLACE_NAMES = Map.ofEntries(
+            Map.entry(57, "소파"), Map.entry(59, "침대"), Map.entry(56, "의자"), Map.entry(13, "벤치"),
+            Map.entry(60, "식탁"), Map.entry(62, "TV"), Map.entry(72, "냉장고"), Map.entry(69, "오븐"),
+            Map.entry(71, "싱크대"), Map.entry(61, "변기"), Map.entry(68, "전자레인지"));
 
     /** 체류 길이 표현의 경계(초): 잠깐 < 30 s ≤ 한동안 < 5 min ≤ 오래. */
     static final double BRIEF_UNDER_SEC = 30;
@@ -62,11 +74,14 @@ public class KoreanSentenceRenderer {
      */
     public Rendered render(RenderInput in) {
         String subject = KoreanJosa.I_GA.attachTo(subjectWord(in.subject()));
+        RenderInput.Place place = place(in.places());
+        String at = place == null ? "" : placeName(place) + (place.relation() == RELATION_ON ? " 위에서 " : " 앞에서 ");
         String predicate = switch (in.type()) {
-            case TYPE_FALL -> "넘어졌다.";
-            case TYPE_LOITERING -> loitering(in);
+            case TYPE_FALL -> at + "넘어졌다.";
+            case TYPE_LOITERING -> at + loitering(in);
             case TYPE_TRANSIT -> switch (in.transitEnd() == null ? RenderInput.TransitEnd.UNSPECIFIED : in.transitEnd()) {
-                case SETTLED -> "다른 곳으로 이동해 멈췄다.";
+                case SETTLED -> place == null ? "다른 곳으로 이동해 멈췄다."
+                        : placeName(place) + (place.relation() == RELATION_ON ? " 위로" : " 앞으로") + " 이동해 멈췄다.";
                 case EXITED_FRAME -> "이동해 화면 밖으로 나갔다.";
                 case UNSPECIFIED -> "다른 곳으로 이동했다.";
             };
@@ -89,6 +104,20 @@ public class KoreanSentenceRenderer {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is required by every JVM", e);
         }
+    }
+
+    /** 문장에 쓸 가구 위치: 아는 가구·아는 관계 중 첫 하나(엣지가 확실한 순으로 싣는다). 없으면 null. */
+    static RenderInput.Place place(List<RenderInput.Place> places) {
+        for (RenderInput.Place p : places) {
+            if (PLACE_NAMES.containsKey(p.classId()) && (p.relation() == RELATION_ON || p.relation() == RELATION_IN_FRONT)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static String placeName(RenderInput.Place p) {
+        return PLACE_NAMES.get(p.classId());
     }
 
     private static String loitering(RenderInput in) {

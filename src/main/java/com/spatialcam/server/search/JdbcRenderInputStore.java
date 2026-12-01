@@ -1,6 +1,10 @@
 package com.spatialcam.server.search;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -44,33 +48,53 @@ public class JdbcRenderInputStore implements RenderInputStore {
             from events e
             left join camera_profile_versions v on v.camera_id = e.camera_id
             %2$s
-            where e.event_id = :id
+            where e.event_id in (:ids)
             """.formatted(
                     LocalIdResolution.localId("e.profile_id", "e.class_id"),
                     LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"));
 
     /** 피드 동반 대상과 같은 조각 — 기준 시각은 이벤트 발생 시각, 대상 클래스는 동반 대상 자신의 class_id. */
     private static final String COMPANIONS = """
-            select pp.class_id,
+            select pp.event_id, pp.class_id,
                    %1$s as local_id,
                    case when who.deleted then null else who.profile_id end as profile_id,
                    who.name
             from event_participants pp
             %2$s
-            where pp.event_id = :id
+            where pp.event_id in (:ids)
               and pp.role = 'COMPANION'
-            order by pp.ordinal
+            order by pp.event_id, pp.ordinal
             """.formatted(
                     LocalIdResolution.localId("pp.profile_id", "pp.class_id"),
                     LocalIdResolution.join("who", "pp.camera_id", "pp.profile_id", "pp.class_id", "pp.wall_time"));
+
+    /** 가구 기준 위치(V14) — 관계만, 엣지 순서(ordinal). 박스는 문장에 쓰지 않는다. */
+    private static final String PLACES = """
+            select event_id, class_id, relation from event_places
+            where event_id in (:ids)
+            order by event_id, ordinal
+            """;
 
     private final JdbcClient jdbc;
 
     @Override
     public Optional<RenderInput> load(String eventId) {
         Objects.requireNonNull(eventId, "eventId");
-        Optional<EventRow> row = jdbc.sql(EVENT).param("id", eventId)
-                .query((rs, n) -> new EventRow(
+        return Optional.ofNullable(loadAll(List.of(eventId)).get(eventId));
+    }
+
+    /**
+     * 여러 이벤트를 세 문장으로(이벤트 + 동반 + 가구 위치) — 피드 description 이 페이지마다 쓴다(N+1 없음). 없는 id 는 빠진다.
+     * 문장 순서는 {@link #load} 와 같다(version 을 먼저 읽는다 — 클래스 설명).
+     */
+    @Override
+    public Map<String, RenderInput> loadAll(Collection<String> eventIds) {
+        if (eventIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, EventRow> rows = new LinkedHashMap<>();
+        jdbc.sql(EVENT).param("ids", eventIds)
+                .query((rs, n) -> rows.put(rs.getString("event_id"), new EventRow(
                         rs.getString("camera_id"),
                         rs.getInt("type"),
                         rs.getString("semantic_tag"),
@@ -79,24 +103,35 @@ public class JdbcRenderInputStore implements RenderInputStore {
                         rs.getString("transit_end"),
                         new Party(rs.getInt("class_id"), rs.getString("profile_id"), rs.getString("name"),
                                 rs.getString("local_id")),
-                        rs.getLong("profile_version")))
-                .optional();
-        if (row.isEmpty()) {
-            return Optional.empty();
-        }
-        List<Party> companions = jdbc.sql(COMPANIONS).param("id", eventId)
-                .query((rs, n) -> new Party(rs.getInt("class_id"), rs.getString("profile_id"), rs.getString("name"),
-                        rs.getString("local_id")))
+                        rs.getLong("profile_version"))))
                 .list();
-        EventRow e = row.get();
-        boolean loitering = e.type() == KoreanSentenceRenderer.TYPE_LOITERING;
-        RenderInput.Phase phase = loitering ? phase(e.phase()) : null;
-        return Optional.of(new RenderInput(eventId, e.cameraId(), e.type(),
-                phase,
-                loitering ? number(e.dwellSec()) : null,
-                phase == RenderInput.Phase.ENDED && e.tag() != null && e.tag().contains(OBSERVATION_CUT_TAG),
-                e.type() == KoreanSentenceRenderer.TYPE_TRANSIT ? transitEnd(e.transitEnd()) : null,
-                e.subject(), companions, e.profileVersion()));
+        if (rows.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, List<Party>> companions = new LinkedHashMap<>();
+        jdbc.sql(COMPANIONS).param("ids", rows.keySet())
+                .query((rs, n) -> companions.computeIfAbsent(rs.getString("event_id"), k -> new ArrayList<>())
+                        .add(new Party(rs.getInt("class_id"), rs.getString("profile_id"), rs.getString("name"),
+                                rs.getString("local_id"))))
+                .list();
+        Map<String, List<RenderInput.Place>> places = new LinkedHashMap<>();
+        jdbc.sql(PLACES).param("ids", rows.keySet())
+                .query((rs, n) -> places.computeIfAbsent(rs.getString("event_id"), k -> new ArrayList<>())
+                        .add(new RenderInput.Place(rs.getInt("class_id"), rs.getInt("relation"))))
+                .list();
+        Map<String, RenderInput> out = new LinkedHashMap<>();
+        rows.forEach((id, e) -> {
+            boolean loitering = e.type() == KoreanSentenceRenderer.TYPE_LOITERING;
+            RenderInput.Phase phase = loitering ? phase(e.phase()) : null;
+            out.put(id, new RenderInput(id, e.cameraId(), e.type(),
+                    phase,
+                    loitering ? number(e.dwellSec()) : null,
+                    phase == RenderInput.Phase.ENDED && e.tag() != null && e.tag().contains(OBSERVATION_CUT_TAG),
+                    e.type() == KoreanSentenceRenderer.TYPE_TRANSIT ? transitEnd(e.transitEnd()) : null,
+                    e.subject(), companions.getOrDefault(id, List.of()), e.profileVersion(),
+                    places.getOrDefault(id, List.of())));
+        });
+        return out;
     }
 
     /** LoiteringPhase: ENDED 만 구분한다. UNSPECIFIED(구 엣지)·모르는 값은 STARTED 로 읽는다(proto 주석). */

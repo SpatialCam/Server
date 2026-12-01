@@ -179,6 +179,25 @@ class IndexingWorkerTests {
         assertThat(profileVersion(named)).isEqualTo(version);
     }
 
+    /** 6-3 E: 템플릿 버전이 다른 문장은 다시 렌더링 — 지금 버전 문장과 같으면 기록만(임베딩 없음), 가구 위치가 생기면 재임베딩. */
+    @Test
+    void aTemplateChangeReRendersAndReEmbedsOnlyChangedSentences() {
+        String plain = save(fall("unknown-1"));
+        String onCouch = save(fall("unknown-2").addPlaces(com.spatialcam.edge.event.v1.PlaceObject.newBuilder()
+                .setClassId(57).setRelation(com.spatialcam.edge.event.v1.PlaceRelation.PLACE_RELATION_ON)));
+        worker.cycle();
+        int calls = embedder.passageCalls.get();
+        db.sql("update event_index set text_render_version = 'ko-1'").update();   // 이전 템플릿으로 기록된 상태
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(embedder.passageCalls.get()).isEqualTo(calls);                // 같은 문장 — 다시 쓰지 않는다
+        assertThat(ledgerRow(plain)).containsEntry("text_render_version", KoreanSentenceRenderer.RENDER_VERSION);
+        assertThat(ledgerRow(onCouch)).containsEntry("text_render_version", KoreanSentenceRenderer.RENDER_VERSION);
+        assertThat(ledgerRow(onCouch).get("text_hash")).isEqualTo(KoreanSentenceRenderer.hash("등록되지 않은 사람이 소파 위에서 넘어졌다."));
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
     /** version 은 렌더링 전에 읽는다 — 렌더링 중에 또 바뀌면 옛 version 이 기록돼 다음 사이클이 다시 한다(이번엔 version 만). */
     @Test
     void aChangeDuringRenderingIsPickedUpByTheNextCycle() {

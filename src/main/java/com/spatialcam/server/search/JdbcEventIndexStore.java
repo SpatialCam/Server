@@ -43,6 +43,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
      *   image_next_attempt_at·image_skipped. 한쪽의 backoff·포기가 다른 쪽을 막지 않는다 — 깨진 대표 프레임이 텍스트 재렌더링을 막지 않게.
      * 대표 프레임이 바뀌었으면(clips.updated_at ≠ image_source_at — 클립 재전송) 이미지 상태(인덱싱됨·skip·실패·포기)는 옛 프레임의
      *   것이라 무시하고 다시 할 일로 낸다(그때 image_attempts 는 0 으로 읽는다).
+     * 템플릿 변경 재렌더링(6-3 E, V15): 기록된 text_render_version 이 현재 RENDER_VERSION 과 다르면 텍스트 할 일(아래와 같은 경로).
      * 이름 변경 재렌더링(6-3 C): 그 카메라의 프로필 version(등록·이름 변경·연결·삭제마다 +1)이 기록된 text_profile_version 보다
      *   새로우면 텍스트 할 일이다 — 워커가 다시 렌더링해 문장이 같으면 version 만 기록하고(Qdrant 호출 없음), 다르면 재임베딩한다.
      * text·image 할 일은 <b>각자의 limit</b> 으로 가져와 합친다(union) — 재구축 때 텍스트 처리량이 이미지 상한에 묶이지 않고,
@@ -52,7 +53,8 @@ public class JdbcEventIndexStore implements EventIndexStore {
             with d as (
                 select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
                        %s as episode_key,
-                       ((x.text_indexed_at is null or x.text_profile_version < coalesce(v.version, 0))
+                       ((x.text_indexed_at is null or x.text_profile_version < coalesce(v.version, 0)
+                         or x.text_render_version is distinct from :renderVersion)
                         and coalesce(x.attempts, 0) < :maxAttempts
                         and (x.next_attempt_at is null or x.next_attempt_at <= :now)) as needs_text,
                        (:withImage and c.keyframe_key is not null
@@ -84,14 +86,16 @@ public class JdbcEventIndexStore implements EventIndexStore {
 
     /** 세대가 같을 때만 갱신(on conflict … where) — 렌더링 중 태그가 바뀌었으면 0행 → false. */
     private static final String MARK_TEXT = """
-            insert into event_index (event_id, text_hash, text_profile_version, text_model, text_indexed_at, text_generation)
-            select :eventId, :hash, :version, :model, :at, :generation
+            insert into event_index (event_id, text_hash, text_profile_version, text_model, text_indexed_at, text_generation,
+                                     text_render_version)
+            select :eventId, :hash, :version, :model, :at, :generation, :renderVersion
             where exists (select 1 from events where event_id = :eventId)
             on conflict (event_id) do update set
                 text_hash            = excluded.text_hash,
                 text_profile_version = excluded.text_profile_version,
                 text_model           = excluded.text_model,
                 text_indexed_at      = excluded.text_indexed_at,
+                text_render_version  = excluded.text_render_version,
                 attempts             = 0,
                 next_attempt_at      = null,
                 last_error           = case when event_index.image_attempts = 0 then null else event_index.last_error end
@@ -166,6 +170,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 text_profile_version = null,
                 text_model           = null,
                 text_indexed_at      = null,
+                text_render_version  = null,
                 image_model          = null,
                 image_indexed_at     = null,
                 attempts             = 0,
@@ -189,6 +194,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 .param("imageLimit", withImage ? imageLimit : 0)
                 .param("maxAttempts", maxAttempts)
                 .param("withImage", withImage)
+                .param("renderVersion", KoreanSentenceRenderer.RENDER_VERSION)
                 .query((rs, n) -> new Task(
                         rs.getString("event_id"),
                         rs.getString("camera_id"),
@@ -224,6 +230,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 .param("version", profileVersion)
                 .param("model", Objects.requireNonNull(textModel, "textModel"))
                 .param("generation", expectedGeneration)
+                .param("renderVersion", KoreanSentenceRenderer.RENDER_VERSION)
                 .param("at", timestamp(Objects.requireNonNull(at, "at")), Types.TIMESTAMP_WITH_TIMEZONE)
                 .update() == 1;
     }

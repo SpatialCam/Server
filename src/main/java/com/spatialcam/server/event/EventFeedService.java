@@ -1,6 +1,7 @@
 package com.spatialcam.server.event;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -32,8 +33,15 @@ public class EventFeedService {
     static final int MAX_EVENT_ID_LENGTH = 128;
     private static final String TYPE_PREFIX = "EVENT_TYPE_";
 
+    /** 사람이 처음 감지된 이벤트(UNKNOWN_DETECTED)의 설명 — 렌더러의 표기("등록되지 않은 사람")와 같은 말(사용자 결정 ②). */
+    static final String UNKNOWN_DETECTED_DESCRIPTION = "등록되지 않은 사람이 감지되었다.";
+    private static final int TYPE_UNKNOWN_DETECTED = 4;
+
     private final EventFeedStore store;
     private final ObjectStorage storage;
+    /** description = 인덱싱과 같은 렌더러 문장(6-3 E) — 피드·검색·RAG 가 한 정의를 쓴다. */
+    private final com.spatialcam.server.search.RenderInputStore renderInputs;
+    private final com.spatialcam.server.search.KoreanSentenceRenderer renderer;
 
     /**
      * 이벤트 목록 + 항목별 함께 있던 대상. 대상은 페이지의 이벤트 id 로 한 번 더 조회해 붙인다(항목마다 조회하는 N+1 없음,
@@ -46,7 +54,9 @@ public class EventFeedService {
         Map<String, List<EventFeedStore.CompanionRow>> companions = rows.isEmpty()
                 ? Map.of()
                 : store.companions(ownerId, rows.stream().map(EventFeedStore.FeedRow::eventId).toList());
-        return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()))).toList();
+        Map<String, String> descriptions = descriptions(rows);
+        return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()),
+                descriptions.get(r.eventId()))).toList();
     }
 
     /**
@@ -63,8 +73,27 @@ public class EventFeedService {
         Map<String, List<EventFeedStore.CompanionRow>> companions = rows.isEmpty()
                 ? Map.of()
                 : store.companions(ownerId, rows.keySet());
+        Map<String, String> descriptions = descriptions(rows.values());
         return eventIds.stream().filter(rows::containsKey).distinct()
-                .map(id -> toResult(rows.get(id), companions.getOrDefault(id, List.of()))).toList();
+                .map(id -> toResult(rows.get(id), companions.getOrDefault(id, List.of()), descriptions.get(id))).toList();
+    }
+
+    /**
+     * 화면 설명 문장(6-3 E, 미결 5): 인덱싱 대상(배회·낙상·이동)은 RAG 와 같은 렌더러 문장 — 읽을 때 계산하므로 이름 변경이 바로
+     * 보이고, 엣지 태그(영어·좌표·로컬 id)는 화면에 나가지 않는다. 사람 첫 감지는 고정 문구, 서버가 모르는 종류는 null.
+     * 렌더 입력은 페이지의 이벤트를 한 번에 읽는다(같은 읽기 전용 트랜잭션).
+     */
+    private Map<String, String> descriptions(Collection<EventFeedStore.FeedRow> rows) {
+        List<String> indexed = rows.stream()
+                .filter(r -> r.type() >= 1 && r.type() <= 3)
+                .map(EventFeedStore.FeedRow::eventId).toList();
+        Map<String, String> out = new java.util.HashMap<>();
+        if (!indexed.isEmpty()) {
+            renderInputs.loadAll(indexed).forEach((id, in) -> out.put(id, renderer.render(in).sentence()));
+        }
+        rows.stream().filter(r -> r.type() == TYPE_UNKNOWN_DETECTED)
+                .forEach(r -> out.put(r.eventId(), UNKNOWN_DETECTED_DESCRIPTION));
+        return out;
     }
 
     @Transactional(readOnly = true)
@@ -120,12 +149,13 @@ public class EventFeedService {
         return id;
     }
 
-    private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions) {
+    private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions,
+                                 String description) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
                 storage.downloadUrl(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(),
                 r.keyframeKey() == null ? null : storage.downloadUrl(r.keyframeKey()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.classId(), r.occurredAt(),
-                r.semanticTag(), r.localId(), r.personName(), clip,
+                description, r.localId(), r.personName(), clip,
                 r.snapshotKey() == null ? null : storage.downloadUrl(r.snapshotKey()), r.unread(),
                 companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
                         c.personName())).toList());
@@ -145,7 +175,8 @@ public class EventFeedService {
      * 서비스 결과 (오브젝트 키 대신 링크).
      *
      * @param classId     주체의 클래스(COCO: 0 사람, 15 고양이, 16 개 …) — 엣지가 보낸 값 그대로
-     * @param description 엣지의 상황 설명 문장 (semantic_tag)
+     * @param description 화면 설명 문장 — 배회·낙상·이동은 서버 렌더러의 한국어 문장(RAG 인덱싱과 같은 문장, 이름·가구 위치 포함,
+     *                    읽을 때 계산), 사람 첫 감지는 고정 문구, 그 밖의 종류는 null. 엣지 태그(semantic_tag)는 화면에 쓰지 않는다
      * @param localId     엣지가 보낸 사람 id (unknown-N 등) — 이름이 없을 때 표시용
      * @param personName  등록된 이름, 모르면 null
      * @param clip        클립이 아직 안 왔으면 null (도착하면 event.updated 신호)

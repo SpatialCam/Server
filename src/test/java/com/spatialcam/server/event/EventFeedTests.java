@@ -107,11 +107,13 @@ class EventFeedTests {
         Map<String, Object> fall = feed.get(0);
         assertThat(fall).containsEntry("eventId", id).containsEntry("cameraId", cameraA)
                 .containsEntry("type", "FALL").containsEntry("typeCode", FALL).containsEntry("classId", 0)
-                .containsEntry("description", "거실에서 사람이 넘어짐").containsEntry("localId", "unknown-1")
+                .containsEntry("description", "등록되지 않은 사람이 넘어졌다.")   // 서버 렌더러 문장(6-3 E) — 엣지 태그 아님
+                .containsEntry("localId", "unknown-1")
                 .containsEntry("snapshotUrl", null);
         assertThat(Instant.parse((String) fall.get("occurredAt"))).isEqualTo(base);
         assertThat(feed.get(1)).containsEntry("eventId", unknownType)
-                .containsEntry("type", "UNRECOGNIZED").containsEntry("typeCode", 99);
+                .containsEntry("type", "UNRECOGNIZED").containsEntry("typeCode", 99)
+                .containsEntry("description", null);                                       // 서버가 모르는 종류
     }
 
     @Test
@@ -318,6 +320,24 @@ class EventFeedTests {
         assertThat(clip).containsEntry("contentType", "video/mp4");
         assertThat(Instant.parse((String) clip.get("eventTime"))).isEqualTo(base);
         assertThat(feed.get(1)).containsEntry("eventId", withoutClip).containsEntry("clip", null);
+    }
+
+    /** 6-3 E: description = 렌더러 문장 — 이름(as-of)·동반·가구 위치가 들어가고, 이름이 바뀌면 바로 반영, 사람 첫 감지는 고정 문구. */
+    @Test
+    void descriptionIsTheServerRenderedSentence() {
+        String fall = "test-" + UUID.randomUUID();
+        assertThat(events.saveIfAbsent(new EventRecord(fall, cameraA, FALL, 1, 0, null, null, null,
+                "track 21 (class 0, unknown profile unknown-0123456789abcdef) fell at (12, 34)", "unknown-7", false, null,
+                base, new byte[] {1}, List.of(new EventRecord.Participant(2, 16, null, null, false)),
+                List.of(new EventRecord.Place(57, null, 1))))).isTrue();
+        String detected = unknownEvent(cameraA, base.minusSeconds(1), "unknown-8", false);
+
+        assertThat(itemOf(alice, fall)).containsEntry("description", "등록되지 않은 사람이 소파 위에서 넘어졌다. 강아지가 함께 있었다.");
+        assertThat(itemOf(alice, detected)).containsEntry("description", "등록되지 않은 사람이 감지되었다.");
+
+        String candidate = unknownEvent(cameraA, base.minusSeconds(60), "unknown-7", false);   // 같은 로컬 id 의 감지
+        register(alice, "엄마", candidate);
+        assertThat(itemOf(alice, fall)).containsEntry("description", "엄마가 소파 위에서 넘어졌다. 강아지가 함께 있었다.");
     }
 
     @Test

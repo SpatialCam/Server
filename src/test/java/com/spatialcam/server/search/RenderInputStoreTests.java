@@ -183,6 +183,26 @@ class RenderInputStoreTests {
         assertThat(store.load(id).orElseThrow().profileVersion()).isEqualTo(7);
     }
 
+    /** 가구 위치(V14)는 관계만, 엣지 순서로. 여러 이벤트를 한 번에 읽어도 한 건씩과 같다. */
+    @Test
+    void placesAreLoadedInEdgeOrderAndManyEventsLoadAtOnce() {
+        String a = save(fall(Instant.parse("2026-11-24T10:00:00Z"), 0, "").addPlaces(
+                com.spatialcam.edge.event.v1.PlaceObject.newBuilder().setClassId(62)
+                        .setRelation(com.spatialcam.edge.event.v1.PlaceRelation.PLACE_RELATION_IN_FRONT))
+                .addPlaces(com.spatialcam.edge.event.v1.PlaceObject.newBuilder().setClassId(57)
+                        .setRelation(com.spatialcam.edge.event.v1.PlaceRelation.PLACE_RELATION_ON)));
+        String b = save(fall(Instant.parse("2026-11-24T11:00:00Z"), 0, "").addPresent(companion(4, 16, "")));
+
+        assertThat(store.load(a).orElseThrow().places())
+                .containsExactly(new RenderInput.Place(62, 2), new RenderInput.Place(57, 1));
+        java.util.Map<String, RenderInput> both = store.loadAll(java.util.List.of(a, b, "no-such-event"));
+        assertThat(both).containsOnlyKeys(a, b);
+        assertThat(both.get(a).places()).hasSize(2);
+        assertThat(both.get(b).places()).isEmpty();
+        assertThat(both.get(b).companions()).singleElement().satisfies(p -> assertThat(p.classId()).isEqualTo(16));
+        assertThat(both.get(a).toString()).isEqualTo(store.load(a).orElseThrow().toString());
+    }
+
     @Test
     void missingEventIsEmpty() {
         assertThat(store.load("no-such-event")).isEmpty();

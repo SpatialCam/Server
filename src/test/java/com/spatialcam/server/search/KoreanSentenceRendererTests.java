@@ -152,6 +152,38 @@ class KoreanSentenceRendererTests {
         assertThat(KoreanSentenceRenderer.hash("엄마가 넘어졌다.")).isEqualTo(r.hash());
     }
 
+    // ---------------------------------------------------------------- 가구 기준 위치 (6-3 E)
+
+    @Test
+    void placesAddWhereTheSubjectWas() {
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(57, 1)))).isEqualTo("엄마가 소파 위에서 넘어졌다.");
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(62, 2)))).isEqualTo("엄마가 TV 앞에서 넘어졌다.");
+        assertThat(sentence(withPlaces(loitering(MOM, Phase.STARTED, 60.0, false), place(59, 1))))
+                .isEqualTo("엄마가 침대 위에서 한자리에 머물렀다.");
+        assertThat(sentence(withPlaces(loitering(MOM, Phase.ENDED, 400.0, false), place(60, 2))))
+                .isEqualTo("엄마가 식탁 앞에서 오래 머문 뒤 자리를 떠났다.");
+    }
+
+    @Test
+    void aSettledTransitArrivesAtThePlaceAndOtherTransitsIgnoreIt() {
+        assertThat(sentence(withPlaces(transit(MOM, TransitEnd.SETTLED), place(57, 2))))
+                .isEqualTo("엄마가 소파 앞으로 이동해 멈췄다.");
+        assertThat(sentence(withPlaces(transit(MOM, TransitEnd.SETTLED), place(59, 1))))
+                .isEqualTo("엄마가 침대 위로 이동해 멈췄다.");
+        assertThat(sentence(withPlaces(transit(MOM, TransitEnd.EXITED_FRAME), place(57, 1))))
+                .isEqualTo("엄마가 이동해 화면 밖으로 나갔다.");
+    }
+
+    /** 아는 가구·관계의 첫 하나만 — 모르는 것은 건너뛰고, 둘째부터는 쓰지 않는다(중복도 문장에 안 나온다). */
+    @Test
+    void onlyTheFirstKnownPlaceIsUsed() {
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(999, 1), place(57, 7), place(62, 2), place(57, 1))))
+                .isEqualTo("엄마가 TV 앞에서 넘어졌다.");
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(57, 1), place(57, 1))))
+                .isEqualTo("엄마가 소파 위에서 넘어졌다.");
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(999, 1)))).isEqualTo("엄마가 넘어졌다.");
+    }
+
     @Test
     void inputToStringNeverShowsNames() {
         RenderInput in = input(2, MOM, List.of(DAD));
@@ -174,6 +206,15 @@ class KoreanSentenceRendererTests {
 
     private static RenderInput loitering(Party subject, Phase phase, Double dwell, boolean cut) {
         return new RenderInput("e-1", "cam-1", 1, phase, dwell, cut, null, subject, List.of(), 0);
+    }
+
+    private static RenderInput.Place place(int classId, int relation) {
+        return new RenderInput.Place(classId, relation);
+    }
+
+    private static RenderInput withPlaces(RenderInput in, RenderInput.Place... places) {
+        return new RenderInput(in.eventId(), in.cameraId(), in.type(), in.phase(), in.dwellSec(), in.observationCut(),
+                in.transitEnd(), in.subject(), in.companions(), in.profileVersion(), List.of(places));
     }
 
     private static RenderInput transit(Party subject, TransitEnd end) {
