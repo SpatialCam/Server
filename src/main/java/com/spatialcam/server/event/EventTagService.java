@@ -27,7 +27,7 @@ import lombok.RequiredArgsConstructor;
  *       넣지 않는다.</li>
  *   <li><b>같은 트랜잭션</b>: 수정본 쓰기 + 장부 한 문장({@link EventIndexStore#tagEdited} — text 무효화, 세대 +1, 실패 횟수 0).
  *       세대 번호 덕분에 렌더링 중이던 워커가 옛 문장으로 "인덱싱됨" 을 덮어쓰지 못한다. 포기한 이벤트도 다시 인덱싱된다.
- *       커밋 뒤 {@link EventTagEdited} 로 워커를 깨운다.</li>
+ *       커밋 뒤 {@link EventTagEdited} 로 워커를 깨우고, 주인의 다른 기기에 SSE event.updated 가 간다(롤백되면 둘 다 없음).</li>
  *   <li><b>감사 로그</b>: event_id·사용자 id·설정/되돌리기만 — 문장 원문은 남기지 않는다(이름이 들어갈 수 있다).</li>
  * </ul>
  */
@@ -53,15 +53,15 @@ public class EventTagService {
     @Transactional
     public void setTag(long ownerId, String eventId, String text) {
         String clean = text == null ? null : valid(text);
-        Integer type = jdbc.sql("""
-                        select e.type from events e
+        Owned event = jdbc.sql("""
+                        select e.type, e.camera_id from events e
                         join cameras c on c.camera_id = e.camera_id
                         where e.event_id = :id and c.owner_id = :owner
                         """)
                 .param("id", eventId).param("owner", ownerId)
-                .query(Integer.class).optional()
+                .query((rs, n) -> new Owned(rs.getInt("type"), rs.getString("camera_id"))).optional()
                 .orElseThrow(() -> new NotFoundException("event not found"));
-        if (!TAGGABLE.contains(type)) {
+        if (!TAGGABLE.contains(event.type())) {
             throw new InvalidRequestException("only loitering, fall and transit events have an editable description");
         }
         if (clean == null) {
@@ -74,8 +74,11 @@ public class EventTagService {
                     .param("id", eventId).param("text", clean).update();
         }
         ledger.tagEdited(eventId);
-        events.publishEvent(new EventTagEdited(eventId));
+        events.publishEvent(new EventTagEdited(eventId, event.cameraId()));
         log.info("event tag {} for event {} by user {}", clean == null ? "reverted" : "set", eventId, ownerId);
+    }
+
+    private record Owned(int type, String cameraId) {
     }
 
     private static String valid(String text) {

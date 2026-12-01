@@ -10,6 +10,7 @@ import com.spatialcam.server.camera.CameraService;
 import com.spatialcam.server.clip.ClipStored;
 import com.spatialcam.server.event.EventFeedService;
 import com.spatialcam.server.event.EventRecorded;
+import com.spatialcam.server.event.EventTagEdited;
 import com.spatialcam.server.profile.ProfileChanged;
 import com.spatialcam.server.unknown.UnknownEvents;
 
@@ -85,6 +86,15 @@ public class StreamBroadcaster {
     /** 클립 도착 → 피드 항목에 재생 링크가 생긴다. */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(ClipStored e) {
+        toOwnerOf(e.cameraId(), EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId()));
+    }
+
+    /**
+     * 설명 수정·되돌리기(6-3 D) → 피드 항목의 description 이 바뀌었다. 클립 도착과 같은 신호라 대시보드는 그 항목만 다시 받는다
+     * (다른 기기에도 반영). 수정 요청은 트랜잭션 안이라 롤백되면 신호도 없다. 문장은 싣지 않는다 — 식별자만.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(EventTagEdited e) {
         toOwnerOf(e.cameraId(), EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId()));
     }
 

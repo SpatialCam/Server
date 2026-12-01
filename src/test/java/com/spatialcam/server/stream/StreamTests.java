@@ -32,6 +32,7 @@ import com.spatialcam.server.TestcontainersConfiguration;
 import com.spatialcam.server.clip.ClipStored;
 import com.spatialcam.server.device.DeviceTestCredentials;
 import com.spatialcam.server.event.EdgeEventGrpcService;
+import com.spatialcam.server.event.EventTagService;
 import com.spatialcam.server.profile.ProfileService;
 import com.spatialcam.server.unknown.UnknownEvents;
 import com.spatialcam.server.unknown.UnknownIngest;
@@ -77,6 +78,9 @@ class StreamTests {
 
     @Autowired
     EdgeEventGrpcService grpc;
+
+    @Autowired
+    EventTagService tags;
 
     private RestClient http;
     private String aliceName;
@@ -222,6 +226,46 @@ class StreamTests {
     }
 
     @Test
+    void descriptionEditSignalsEventUpdatedToTheOwnerOnly() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String eventId = seedFall(cameraA);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);   // 앞선 신호는 비워 둔다
+
+            ResponseEntity<Map> edited = patch(alice, "/api/events/" + eventId + "/tag", Map.of("text", "엄마가 소파 앞에서 넘어졌다"));
+            assertThat(edited.getStatusCode().value()).isEqualTo(200);
+
+            // 다른 기기의 피드도 새 문장을 받게 — 클립 도착과 같은 신호, 식별자만(문장·이름 없음)
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES))
+                    .contains("\"eventId\":\"" + eventId + "\"").contains("\"cameraId\":\"" + cameraA + "\"")
+                    .doesNotContain("엄마").doesNotContain("소파");
+            assertThat(b.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+
+            // 되돌리기도 description 이 바뀌므로 같은 신호
+            ResponseEntity<Map> reverted = patch(alice, "/api/events/" + eventId + "/tag", java.util.Collections.singletonMap("text", null));
+            assertThat(reverted.getStatusCode().value()).isEqualTo(200);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + eventId + "\"");
+        }
+    }
+
+    @Test
+    void rolledBackDescriptionEditSendsNothing() throws Exception {
+        long aliceId = jdbc.sql("select id from users where username = ?").param(aliceName).query(Long.class).single();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String eventId = seedFall(cameraA);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            tx.executeWithoutResult(status -> {
+                tags.setTag(aliceId, eventId, "롤백될 설명");
+                status.setRollbackOnly();
+            });
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+            assertThat(jdbc.sql("select count(*) from event_tag_overrides where event_id = ?").param(eventId)
+                    .query(Integer.class).single()).isZero();
+        }
+    }
+
+    @Test
     void heartbeatKeepsTheConnectionAlive() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice)) {
             assertThat(a.awaitComment("ping", ARRIVES)).isTrue();
@@ -253,6 +297,20 @@ class StreamTests {
                 .setUnknown(u)
                 .build());
         return eventId;
+    }
+
+    /** 엣지가 SendMetadata 로 보낸 낙상 이벤트(설명을 고칠 수 있는 종류) — newEventReachesOnlyTheOwner 와 같은 경로. */
+    private String seedFall(String cameraId) {
+        String eventId = "test-" + UUID.randomUUID();
+        DeviceTestCredentials.runAs(cameraId, () -> grpc.sendMetadata(EventDTO.newBuilder().setEventId(eventId)
+                .setCameraId(cameraId).setType(EventType.EVENT_TYPE_FALL)
+                .setWallTimeUnixMs(System.currentTimeMillis()).build(), new NoopObserver()));
+        return eventId;
+    }
+
+    private ResponseEntity<Map> patch(String token, String uri, Map<String, Object> body) {
+        return http.patch().uri(uri).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toEntity(Map.class);
     }
 
     private String newUser() {
