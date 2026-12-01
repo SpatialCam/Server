@@ -43,6 +43,8 @@ public class JdbcEventIndexStore implements EventIndexStore {
      *   image_next_attempt_at·image_skipped. 한쪽의 backoff·포기가 다른 쪽을 막지 않는다 — 깨진 대표 프레임이 텍스트 재렌더링을 막지 않게.
      * 대표 프레임이 바뀌었으면(clips.updated_at ≠ image_source_at — 클립 재전송) 이미지 상태(인덱싱됨·skip·실패·포기)는 옛 프레임의
      *   것이라 무시하고 다시 할 일로 낸다(그때 image_attempts 는 0 으로 읽는다).
+     * 이름 변경 재렌더링(6-3 C): 그 카메라의 프로필 version(등록·이름 변경·연결·삭제마다 +1)이 기록된 text_profile_version 보다
+     *   새로우면 텍스트 할 일이다 — 워커가 다시 렌더링해 문장이 같으면 version 만 기록하고(Qdrant 호출 없음), 다르면 재임베딩한다.
      * text·image 할 일은 <b>각자의 limit</b> 으로 가져와 합친다(union) — 재구축 때 텍스트 처리량이 이미지 상한에 묶이지 않고,
      *   이미지만 남은 이벤트가 텍스트 배치 자리를 차지하지 않는다.
      */
@@ -50,7 +52,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
             with d as (
                 select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
                        %s as episode_key,
-                       (x.text_indexed_at is null
+                       ((x.text_indexed_at is null or x.text_profile_version < coalesce(v.version, 0))
                         and coalesce(x.attempts, 0) < :maxAttempts
                         and (x.next_attempt_at is null or x.next_attempt_at <= :now)) as needs_text,
                        (:withImage and c.keyframe_key is not null
@@ -71,6 +73,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 from events e
                 left join event_index x on x.event_id = e.event_id
                 left join clips c on c.event_id = e.event_id
+                left join camera_profile_versions v on v.camera_id = e.camera_id
                 where e.type in (1, 2, 3)
             )
             (select * from d where d.needs_text order by d.wall_time desc, d.event_id desc limit :textLimit)

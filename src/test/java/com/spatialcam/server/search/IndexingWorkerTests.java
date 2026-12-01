@@ -141,6 +141,73 @@ class IndexingWorkerTests {
 
     // ---------------------------------------------------------------- 정상 경로
 
+    // ---------------------------------------------------------------- 6-3 C 이름 변경 재렌더링
+
+    @Test
+    void aRenameReEmbedsOnlyTheSentencesThatChange() {
+        String mom = profile("엄마");
+        String named = save(fall(mom));
+        String nameless = save(fall("unknown-9"));                               // 해석 안 됨 — 문장에 이름 없음
+        worker.cycle();
+        String hash = (String) ledgerRow(named).get("text_hash");
+        float[] text = qdrant.retrieve(named).orElseThrow().vectors().get("text");
+        int calls = embedder.passageCalls.get();
+
+        long version = rename(mom, "어머니");
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(ledgerRow(named).get("text_hash")).isNotEqualTo(hash);
+        assertThat(qdrant.retrieve(named).orElseThrow().vectors().get("text")).isNotEqualTo(text);
+        assertThat(embedder.passageCalls.get()).isEqualTo(calls + 1);           // 바뀐 문장만 재임베딩
+        assertThat(profileVersion(named)).isEqualTo(version);
+        assertThat(profileVersion(nameless)).isEqualTo(version);                 // 문장이 같으면 version 만
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    @Test
+    void aDeletedPersonsNameLeavesTheSentence() {
+        String mom = profile("엄마");
+        String named = save(fall(mom));
+        worker.cycle();
+        String hash = (String) ledgerRow(named).get("text_hash");
+
+        db.sql("update profiles set deleted = true, name = null where profile_id = :id").param("id", mom).update();
+        long version = bumpVersion();
+        worker.cycle();
+
+        assertThat(ledgerRow(named).get("text_hash")).isNotEqualTo(hash);
+        assertThat(profileVersion(named)).isEqualTo(version);
+    }
+
+    /** version 은 렌더링 전에 읽는다 — 렌더링 중에 또 바뀌면 옛 version 이 기록돼 다음 사이클이 다시 한다(이번엔 version 만). */
+    @Test
+    void aChangeDuringRenderingIsPickedUpByTheNextCycle() {
+        // 워커는 처음부터 이것으로(초기화가 이 워커에서 돌게) — 렌더링 입력을 읽은 직후 한 번만 version 을 또 올린다
+        java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        RenderInputStore racing = id -> {
+            Optional<RenderInput> in = inputs.load(id);
+            if (armed.compareAndSet(true, false)) {
+                bumpVersion();                                                    // 읽은 뒤 또 바뀜
+            }
+            return in;
+        };
+        worker = newWorker(Duration.ofMinutes(5), 32, racing, renderer);
+        String mom = profile("엄마");
+        String named = save(fall(mom));
+        worker.cycle();
+        long renamed = rename(mom, "어머니");
+        armed.set(true);
+        int calls = embedder.passageCalls.get();
+
+        worker.cycle();
+        assertThat(profileVersion(named)).isEqualTo(renamed);                     // 읽었던 version
+        assertThat(embedder.passageCalls.get()).isEqualTo(calls + 1);
+
+        worker.cycle();
+        assertThat(profileVersion(named)).isEqualTo(renamed + 1);
+        assertThat(embedder.passageCalls.get()).isEqualTo(calls + 1);            // 같은 문장 — version 만
+    }
+
     // ---------------------------------------------------------------- 6-2 이미지 벡터
 
     @Test
@@ -1379,6 +1446,33 @@ class IndexingWorkerTests {
     private EventDTO.Builder loitering(String episode) {
         return base(EventType.EVENT_TYPE_LOITERING).setLoitering(LoiteringData.newBuilder()
                 .setPhase(LoiteringPhase.LOITERING_PHASE_STARTED).setDwellSec(20f).setEpisodeId(episode));
+    }
+
+    /** 이 카메라의 등록 프로필 + version +1(ProfileService 와 같은 순서). */
+    private String profile(String name) {
+        String id = "p-" + UUID.randomUUID();
+        db.sql("insert into profiles (profile_id, camera_id, name) values (:id, :camera, :name)")
+                .param("id", id).param("camera", CAMERA).param("name", name).update();
+        bumpVersion();
+        return id;
+    }
+
+    private long rename(String profileId, String name) {
+        db.sql("update profiles set name = :name where profile_id = :id").param("id", profileId).param("name", name)
+                .update();
+        return bumpVersion();
+    }
+
+    private long bumpVersion() {
+        return db.sql("""
+                        insert into camera_profile_versions (camera_id, version) values (:camera, 1)
+                        on conflict (camera_id) do update set version = camera_profile_versions.version + 1
+                        returning version
+                        """).param("camera", CAMERA).query(Long.class).single();
+    }
+
+    private long profileVersion(String eventId) {
+        return ((Number) ledgerRow(eventId).get("text_profile_version")).longValue();
     }
 
     /** 클립 재전송 흉내 — 대표 프레임의 판(updated_at)을 올린다. */

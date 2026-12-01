@@ -50,7 +50,9 @@ public interface EventIndexStore {
      * @param classId        주체 클래스 (Qdrant payload)
      * @param episodeKey     접기 키 — Loitering 이면 payload 의 episode_id, 아니면(또는 비었으면) event_id (rag_design 4절)
      * @param wallTime       발생 시각
-     * @param needsText      text 벡터를 (다시) 써야 함 — 장부 행이 없거나 text_indexed_at 이 null
+     * @param needsText      text 벡터를 (다시) 써야 함 — 장부 행이 없거나 text_indexed_at 이 null, 또는 그 카메라의 프로필
+     *                       version 이 기록된 text_profile_version 보다 새로움(이름 변경 재렌더링, 6-3 C — 다시 렌더링해 문장이
+     *                       같으면 version 만 기록)
      * @param needsImage     대표 프레임이 있는데 이미지 벡터를 아직 안 씀
      * @param pointExists    Qdrant 포인트가 이미 있음(text 나 image 중 하나라도 쓴 적 있음) → upsert 대신 update_vectors 로
      *                       써야 다른 벡터가 지워지지 않는다(7절). false 면 upsert 로 포인트를 만든다

@@ -31,6 +31,7 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import com.spatialcam.server.clip.ClipStored;
+import com.spatialcam.server.profile.ProfileChanged;
 import com.spatialcam.server.storage.ObjectStorage;
 import com.spatialcam.server.storage.ObjectStorageException;
 
@@ -79,7 +80,12 @@ import com.spatialcam.server.search.QdrantClient.IndexPoint;
  * text 벡터 + 이미지 벡터(대표 프레임 전체 = frame, 같은 프레임 이벤트의 주체 crop = person — {@link ImageCrop}).
  * 이벤트당 Qdrant 쓰기 1회, text·image 의 실패 상태는 장부에서 따로(V13), 이미지 쪽 의존 장애는 이미지 단계만 쉰다
  * ({@link #imagePause} — 텍스트는 계속). 대표 프레임이 바뀌면(클립 재전송) 다시 한다(V13 image_source_at). 이미지는 설정
- * {@code spatialcam.rag.indexing.images} 로 끌 수 있다(끄면 6-1 동작). 이름 변경 재렌더링(6-3)은 장부에 text_profile_version 만 기록한다.
+ * {@code spatialcam.rag.indexing.images} 로 끌 수 있다(끄면 6-1 동작).
+ *
+ * <h2>이름 변경 재렌더링 (6-3 C)</h2>
+ * 프로필이 바뀌면(카메라 version +1, {@link ProfileChanged} 로 깨움) 그 카메라의 이벤트가 due 에 다시 나온다. 다시 렌더링해 문장
+ * hash·모델이 같으면(그 사람이 나오지 않는 이벤트) Qdrant 를 부르지 않고 version 만 기록하고, 다르면 재임베딩해 같은 포인트에
+ * 쓴다. version 은 렌더링 <b>전에</b> 읽으므로 렌더링 중에 또 바뀌면 옛 version 이 기록돼 다음 사이클이 다시 한다.
  *
  * <h2>개인정보</h2>
  * 로그에는 event_id·횟수·상태 코드만. 문장·이름·검색어는 남기지 않는다(rag_design 12절).
@@ -189,6 +195,15 @@ public class IndexingWorker implements SmartLifecycle {
         if (properties.indexing().images()) {
             wake();
         }
+    }
+
+    /**
+     * 프로필이 바뀌었다(등록·이름 변경·연결·삭제 — 카메라 version +1) → 그 카메라 이벤트의 문장이 바뀌었을 수 있다(6-3 C). 깨우기만
+     * 한다 — 대상은 due 가 version 비교로 고르고, 알림이 유실돼도 sweep 이 수렴한다.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(ProfileChanged e) {
+        wake();
     }
 
     /**
