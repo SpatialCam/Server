@@ -42,7 +42,7 @@ public record RagProperties(
      * @param startDelay    기동 후 첫 sweep 까지 — 서버 기동을 늦추지 않게
      * @param sweepInterval 정확성을 보장하는 주기 sweep (알림이 유실돼도 이 주기 안에 수렴)
      * @param batchSize     한 번에 처리할 이벤트 수 (임베딩 서비스 요청 1건의 문장 수 — 서비스 상한 64 이하)
-     * @param retryBase     실패 backoff 의 첫 대기. n 번째 실패 = retryBase × 2^(n−1). 0 보다 커야 한다(0 이면 실패한
+     * @param retryBase     실패 backoff 의 첫 대기. n 번째 실패 = retryBase × 2^(n−1). 1 ms 이상(0 이면 실패한
      *                      이벤트가 곧바로 다시 due 에 나와 연속 사이클이 바쁜 루프가 된다)
      * @param retryMax      backoff 상한 (이벤트별 · 워커 전체 공통), retryBase 이상
      * @param maxDimensionMismatches 임베딩 차원 ≠ Qdrant 컬렉션 차원이 <b>연속</b> 이만큼 나오면 인덱싱만 멈춘다. 그 전까지는 의존
@@ -65,14 +65,16 @@ public record RagProperties(
             if (batchSize < 1) {
                 throw new IllegalArgumentException("spatialcam.rag.indexing.batch-size must be >= 1");
             }
-            if (retryBase == null || retryBase.isNegative() || retryBase.isZero()) {
-                throw new IllegalArgumentException("spatialcam.rag.indexing.retry-base must be > 0");
+            // 하한은 1 ms — sweep 스케줄러는 ms 로 내려 쓰고(toMillis) 장부 next_attempt_at 은 µs 라, 1 ns 같은 값은
+            // "0 보다 큼" 을 통과해도 실제로는 0(바쁜 루프)이 된다
+            if (retryBase == null || retryBase.toMillis() < 1) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.retry-base must be >= 1ms");
             }
             if (retryMax == null || retryMax.compareTo(retryBase) < 0) {
                 throw new IllegalArgumentException("spatialcam.rag.indexing.retry-max must be >= retry-base");
             }
-            if (sweepInterval == null || sweepInterval.isNegative() || sweepInterval.isZero()) {
-                throw new IllegalArgumentException("spatialcam.rag.indexing.sweep-interval must be > 0");
+            if (sweepInterval == null || sweepInterval.toMillis() < 1) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.sweep-interval must be >= 1ms");
             }
             if (maxDimensionMismatches < 1) {
                 throw new IllegalArgumentException("spatialcam.rag.indexing.max-dimension-mismatches must be >= 1");

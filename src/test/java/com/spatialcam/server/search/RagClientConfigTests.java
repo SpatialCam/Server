@@ -5,6 +5,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
@@ -81,19 +84,53 @@ class RagClientConfigTests {
      * reviewer S3: 잘못된 설정 값은 기동을 막는다 — 의존 서비스 상태(기동을 막지 않음, 결정 21번)와 달리 기다려서 고쳐지는 것이
      * 아니고, 그대로 뜨면 바쁜 루프(retry-base=0)나 처리 불능(batch-size=0)이 조용히 생긴다.
      */
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {
+    @ParameterizedTest
+    @ValueSource(strings = {
             "spatialcam.rag.indexing.retry-base=0s",
             "spatialcam.rag.indexing.retry-base=-1s",
+            "spatialcam.rag.indexing.retry-base=1ns",        // 0 보다 크지만 ms 로 내리면 0 → 바쁜 루프
+            "spatialcam.rag.indexing.retry-base=999us",
             "spatialcam.rag.indexing.batch-size=0",
             "spatialcam.rag.indexing.retry-max=1s",          // 기본 retry-base 5s 보다 작음
             "spatialcam.rag.indexing.sweep-interval=0s",
+            "spatialcam.rag.indexing.sweep-interval=1ns",    // 스케줄러가 0 ms 로 내린다
             "spatialcam.rag.indexing.chain-delay=-1ms",
             "spatialcam.rag.indexing.max-dimension-mismatches=0",
             "spatialcam.rag.max-attempts=0"
     })
     void invalidSettingsFailTheStartup(String setting) {
-        runner.withPropertyValues(setting).run(ctx -> assertThat(ctx).hasFailed());
+        String key = setting.substring(0, setting.indexOf('='));
+        runner.withPropertyValues(setting).run(ctx -> assertThat(ctx).getFailure()
+                .rootCause()                                  // 다른 이유(바인딩 형식 오류 등)로 실패한 것이 아님을 확인
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key));
+    }
+
+    @Test
+    void oneMillisecondIsTheSmallestInterval() {
+        runner.withPropertyValues("spatialcam.rag.indexing.retry-base=1ms", "spatialcam.rag.indexing.sweep-interval=1ms")
+                .run(ctx -> assertThat(ctx).hasNotFailed());
+    }
+
+    /**
+     * 사용자 결정(2026-12-01, rag_design 2절 21번): 설정 값 검증은 rag.enabled 와 무관하게 돈다 — 잘못된 값은 RAG 를 켜는 날이
+     * 아니라 지금 드러나는 게 낫다. 앱은 {@code @ConfigurationPropertiesScan} 으로 RagProperties 를 항상 바인딩하므로 같은
+     * 등록 방식으로 확인한다.
+     */
+    @Test
+    void invalidSettingsFailTheStartupEvenWhenRagIsDisabled() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(Scanned.class)
+                .withPropertyValues("spatialcam.rag.enabled=false", "spatialcam.rag.indexing.retry-base=0s")
+                .run(ctx -> assertThat(ctx).getFailure().rootCause()
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("spatialcam.rag.indexing.retry-base"));
+    }
+
+    /** ServerApplication 과 같은 등록 방식(스캔) — 이 패키지의 @ConfigurationProperties 를 조건 없이 바인딩한다. */
+    @Configuration(proxyBeanMethods = false)
+    @ConfigurationPropertiesScan(basePackageClasses = RagProperties.class)
+    static class Scanned {
     }
 
     @Test
