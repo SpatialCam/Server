@@ -23,6 +23,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -34,12 +35,12 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.UnknownData;
 import com.spatialcam.server.S3TestcontainersConfiguration;
 import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.device.DeviceTestCredentials;
 import com.spatialcam.server.event.EventMapper;
 import com.spatialcam.server.event.EventStore;
 import com.spatialcam.server.storage.S3Properties;
 
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import software.amazon.awssdk.services.s3.S3Client;
 
 /**
@@ -86,6 +87,9 @@ class UnknownIngestTests {
     JdbcClient jdbc;
 
     @Autowired
+    PasswordEncoder passwordEncoder;
+
+    @Autowired
     S3Client s3;
 
     @Autowired
@@ -108,7 +112,8 @@ class UnknownIngestTests {
 
     @BeforeEach
     void openChannel() {
-        channel = ManagedChannelBuilder.forAddress("localhost", GRPC_PORT).usePlaintext().build();
+        // 엣지처럼 기기 자격 증명(x-camera-id / x-device-secret)을 모든 call 에 붙인다 — cam-test 를 출고해 둔다
+        channel = DeviceTestCredentials.provisionedChannel(jdbc, passwordEncoder, GRPC_PORT);
     }
 
     @AfterEach

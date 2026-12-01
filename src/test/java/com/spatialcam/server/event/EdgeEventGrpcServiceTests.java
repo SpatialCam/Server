@@ -18,6 +18,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -30,9 +31,9 @@ import com.spatialcam.edge.event.v1.FallData;
 import com.spatialcam.edge.event.v1.Rect;
 import com.spatialcam.edge.event.v1.SceneObject;
 import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.device.DeviceTestCredentials;
 
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 
@@ -60,13 +61,17 @@ class EdgeEventGrpcServiceTests {
     JdbcClient jdbc;
 
     @Autowired
+    PasswordEncoder passwordEncoder;
+
+    @Autowired
     PostgreSQLContainer postgres;
 
     private ManagedChannel channel;
 
     @BeforeEach
     void openChannel() {
-        channel = ManagedChannelBuilder.forAddress("localhost", GRPC_PORT).usePlaintext().build();
+        // 엣지처럼 기기 자격 증명(x-camera-id / x-device-secret)을 모든 call 에 붙인다 — cam-test 를 출고해 둔다
+        channel = DeviceTestCredentials.provisionedChannel(jdbc, passwordEncoder, GRPC_PORT);
     }
 
     @AfterEach
