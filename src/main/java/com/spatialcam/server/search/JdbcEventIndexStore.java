@@ -27,6 +27,13 @@ public class JdbcEventIndexStore implements EventIndexStore {
     static final int MAX_ERROR_LENGTH = 500;
 
     /**
+     * 접기 키(rag_design 4절): Loitering 이면 payload 의 episode_id(STARTED·ENDED 를 묶음), 아니면(또는 구 엣지라 비었으면)
+     * event_id. 인덱싱 payload 와 필터만 질의(검색)가 같은 식을 쓴다. 별칭 e = events.
+     */
+    static final String EPISODE_KEY = "case when e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> ''"
+            + " then e.payload ->> 'episode_id' else e.event_id end";
+
+    /**
      * events 에서 출발한다: 장부 행이 없는 이벤트(x.event_id is null)도 대상이어야 하기 때문이다(V10 주석 — backfill 없음).
      * 클립(대표 프레임)은 메타보다 먼저 와도 되므로 clips 와는 left join — 이미지 작업은 keyframe_key 가 있을 때만.
      * 숫자 1·2·3 = proto EventType LOITERING / FALL / TRANSIT (UNKNOWN_DETECTED·모르는 값은 렌더링할 의미가 없다, 4절).
@@ -34,18 +41,11 @@ public class JdbcEventIndexStore implements EventIndexStore {
      *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
      * text·image 할 일은 <b>각자의 실패 상태</b>로 판정한다(V13): text = attempts·next_attempt_at, image = image_attempts·
      *   image_next_attempt_at·image_skipped. 한쪽의 backoff·포기가 다른 쪽을 막지 않는다 — 깨진 대표 프레임이 텍스트 재렌더링을 막지 않게.
-         * 대표 프레임이 바뀌었으면(clips.updated_at ≠ image_source_at — 클립 재전송) 이미지 상태(인덱싱됨·skip·실패·포기)는 옛 프레임의
+     * 대표 프레임이 바뀌었으면(clips.updated_at ≠ image_source_at — 클립 재전송) 이미지 상태(인덱싱됨·skip·실패·포기)는 옛 프레임의
      *   것이라 무시하고 다시 할 일로 낸다(그때 image_attempts 는 0 으로 읽는다).
      * text·image 할 일은 <b>각자의 limit</b> 으로 가져와 합친다(union) — 재구축 때 텍스트 처리량이 이미지 상한에 묶이지 않고,
      *   이미지만 남은 이벤트가 텍스트 배치 자리를 차지하지 않는다.
      */
-    /**
-     * 접기 키(rag_design 4절): Loitering 이면 payload 의 episode_id(STARTED·ENDED 를 묶음), 아니면(또는 구 엣지라 비었으면)
-     * event_id. 인덱싱 payload 와 필터만 질의(검색)가 같은 식을 쓴다. 별칭 e = events.
-     */
-    static final String EPISODE_KEY = "case when e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> ''"
-            + " then e.payload ->> 'episode_id' else e.event_id end";
-
     private static final String DUE = """
             with d as (
                 select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
@@ -59,6 +59,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                                  and x.image_attempts < :maxAttempts
                                  and (x.image_next_attempt_at is null or x.image_next_attempt_at <= :now)))) as needs_image,
                        (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
+                       (x.image_indexed_at is not null) as image_indexed,
                        x.text_hash, x.text_model, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,
                        c.updated_at as keyframe_at,
                        coalesce(x.attempts, 0) as attempts,
@@ -206,7 +207,8 @@ public class JdbcEventIndexStore implements EventIndexStore {
                         rs.getInt("frame_height"),
                         rs.getString("phase"),
                         rs.getString("transit_end"),
-                        instant(rs, "keyframe_at")))
+                        instant(rs, "keyframe_at"),
+                        rs.getBoolean("image_indexed")))
                 .list();
     }
 

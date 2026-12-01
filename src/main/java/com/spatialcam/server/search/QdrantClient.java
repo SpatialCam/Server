@@ -323,6 +323,34 @@ public class QdrantClient {
                 .toBodilessEntity());
     }
 
+    /**
+     * 주어진 이름의 벡터만 지운다(payload·다른 벡터 보존) — 대표 프레임이 바뀌어 옛 frame·person 벡터가 더는 맞지 않을 때.
+     * 포인트가 없으면 지울 것도 없으므로 성공(멱등). 포인트에 그 이름의 벡터가 없어도 성공.
+     */
+    public void deleteVectors(String eventId, List<String> names) {
+        if (names == null || names.isEmpty()) {
+            return;
+        }
+        Map<String, Object> body = Map.of("points", List.of(pointId(eventId).toString()), "vector", List.copyOf(names));
+        try {
+            RagHttp.call(SERVICE, "delete-vectors", () -> http.post()
+                    .uri(collectionPath("/points/vectors/delete?wait=true"))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(body)
+                    .retrieve()
+                    .onStatus(HttpStatusCode::isError, (req, res) -> {
+                        int status = res.getStatusCode().value();
+                        if (status == HttpStatus.NOT_FOUND.value() && mentionsMissingPoint(res)) {
+                            throw new RagDependencyException.PointNotFound("delete-vectors");
+                        }
+                        throw new RagDependencyException(SERVICE, "delete-vectors", status);
+                    })
+                    .toBodilessEntity());
+        } catch (RagDependencyException.PointNotFound gone) {
+            // 지울 포인트가 없다 — 목적은 이미 이뤄졌다
+        }
+    }
+
     /** 포인트 삭제. 없어도 성공(멱등). */
     public void delete(String eventId) {
         json("post", "delete", collectionPath("/points/delete?wait=true"),

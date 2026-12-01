@@ -67,12 +67,14 @@ public interface EventIndexStore {
      * @param transitEnd     Transit end(payload) — crop 대상 판정, 아니면 null
      * @param keyframeAt     대표 프레임의 판(clips.updated_at, 없으면 null) — 이미지 기록에 그대로 돌려준다. 그 사이 클립이 다시
      *                       오면 기록된 판이 달라 다음 due 가 새 프레임으로 다시 한다
+     * @param imageIndexed   이미지 벡터가 기록돼 있다(옛 대표 프레임의 것일 수 있다) — 새 프레임이 skip·실패·crop 없음이면 워커가
+     *                       Qdrant 의 옛 frame·person 벡터를 지운다
      */
     record Task(String eventId, String cameraId, int type, int classId, String episodeKey, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
                 String textHash, String textModel, long textGeneration, String keyframeKey, int attempts,
                 int imageAttempts, int[] box, int frameWidth, int frameHeight, String phase, String transitEnd,
-                Instant keyframeAt) {
+                Instant keyframeAt, boolean imageIndexed) {
     }
 
     /**

@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PreDestroy;
@@ -116,6 +117,8 @@ public class SearchService {
     /** CLIP 질의의 연속 실패 수 — 첫 번째만 WARN, 회복 시 INFO 1회(degrade 는 응답에 드러나지 않으므로 로그로 남긴다). */
     private final AtomicInteger clipFailures = new AtomicInteger();
 
+    /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시한다. */
+    @Autowired
     public SearchService(QueryParser parser, SearchStore store, EventFeedService feed, RagProperties properties,
                          ObjectProvider<EmbeddingClient> embedding, ObjectProvider<QdrantClient> qdrant,
                          ObjectProvider<RagStatus> status) {
@@ -126,12 +129,30 @@ public class SearchService {
         this.embedding = embedding;
         this.qdrant = qdrant;
         this.status = status;
-        this.clipQueries = properties.enabled() ? new ThreadPoolExecutor(CLIP_QUERY_THREADS, CLIP_QUERY_THREADS,
-                0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(CLIP_QUERY_QUEUE), r -> {
-                    Thread t = new Thread(r, "search-clip-query");
-                    t.setDaemon(true);
-                    return t;
-                }, new ThreadPoolExecutor.AbortPolicy()) : null;
+        this.clipQueries = properties.enabled() ? clipPool(CLIP_QUERY_THREADS, CLIP_QUERY_QUEUE) : null;
+    }
+
+    /** 테스트용 — CLIP 질의 풀을 바꿔 끼운다(대기열 가득·종료 중 분기). */
+    SearchService(QueryParser parser, SearchStore store, EventFeedService feed, RagProperties properties,
+                  ObjectProvider<EmbeddingClient> embedding, ObjectProvider<QdrantClient> qdrant,
+                  ObjectProvider<RagStatus> status, ThreadPoolExecutor clipQueries) {
+        this.parser = parser;
+        this.store = store;
+        this.feed = feed;
+        this.properties = properties;
+        this.embedding = embedding;
+        this.qdrant = qdrant;
+        this.status = status;
+        this.clipQueries = clipQueries;
+    }
+
+    /** 고정 threads 개 + 대기열 queue(넘치면 RejectedExecutionException → 텍스트만). */
+    static ThreadPoolExecutor clipPool(int threads, int queue) {
+        return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(queue), r -> {
+            Thread t = new Thread(r, "search-clip-query");
+            t.setDaemon(true);
+            return t;
+        }, new ThreadPoolExecutor.AbortPolicy());
     }
 
     @PreDestroy

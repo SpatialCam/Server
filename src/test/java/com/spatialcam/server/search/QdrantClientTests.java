@@ -166,6 +166,23 @@ class QdrantClientTests {
         assertThat(frame.get(0).score()).isCloseTo(0.6, within(1e-4));
     }
 
+    /** 대표 프레임 교체(6-2 리뷰): 옛 이미지 벡터만 지우고 text·payload 는 보존. 없는 이름·없는 포인트도 성공. */
+    @Test
+    void deleteVectorsRemovesOnlyTheNamedVectors() {
+        client.upsert(point("e-1", "cam-1", T0), Map.of(QdrantClient.TEXT, new float[] {0.6f, 0.8f, 0f, 0f},
+                QdrantClient.FRAME, new float[] {0f, 0f, 1f}, QdrantClient.PERSON, new float[] {0f, 1f, 0f}));
+
+        client.deleteVectors("e-1", List.of(QdrantClient.PERSON));
+        assertThat(client.retrieve("e-1").orElseThrow().vectors()).containsOnlyKeys(QdrantClient.TEXT, QdrantClient.FRAME);
+
+        client.deleteVectors("e-1", List.of(QdrantClient.FRAME, QdrantClient.PERSON));   // person 은 이미 없음
+        StoredPoint p = client.retrieve("e-1").orElseThrow();
+        assertThat(p.vectors()).containsOnlyKeys(QdrantClient.TEXT);
+        assertThat(p.payload()).containsEntry("event_id", "e-1");
+
+        client.deleteVectors("never-written", List.of(QdrantClient.FRAME));             // 지울 포인트 없음 = 성공
+    }
+
     @Test
     void deleteIsIdempotent() {
         upsertText("e-1", "cam-1", T0, new float[] {1f, 0f, 0f, 0f});

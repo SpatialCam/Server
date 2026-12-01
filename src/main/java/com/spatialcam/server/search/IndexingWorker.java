@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -92,6 +93,9 @@ public class IndexingWorker implements SmartLifecycle {
     static final String THREAD_NAME = "rag-indexer";
     /** 같은 이벤트에서 이미지 임베딩이 이만큼 연속으로 멈추면(서비스 health 정상일 때) 그 이벤트 탓으로 센다. */
     static final int STALLS_BEFORE_BLAME = 3;
+    static final int MAX_STALL_ENTRIES = 256;
+    /** 대표 프레임이 바뀌어 지울 수 있는 이미지 벡터들. */
+    private static final List<String> IMAGE_VECTORS = List.of(QdrantClient.FRAME, QdrantClient.PERSON);
     /** 대표 프레임 크기 상한 — 임베딩 서비스 기본 EMBED_MAX_IMAGE_BYTES(5 MiB, 넘으면 413)와 같다. 엣지 대표 프레임은 수십 KB. */
     static final int MAX_KEYFRAME_BYTES = 5 * 1024 * 1024;
 
@@ -133,9 +137,12 @@ public class IndexingWorker implements SmartLifecycle {
     /** 이미지 단계만 쉬는 시각 — 스토리지·이미지 임베딩 장애가 텍스트 인덱싱을 막지 않게(S1). */
     private Instant imagePausedUntil = Instant.MIN;
     private int imageDependencyFailures;
-    /** 이미지 임베딩이 연속으로 멈춘 이벤트와 횟수 — 특정 이미지가 서비스를 넘어뜨리는지 가린다. */
-    private String stallEvent;
-    private int stallCount;
+    /**
+     * 이벤트별 이미지 임베딩 정지 횟수 — 특정 이미지가 서비스를 넘어뜨리는지 가린다. <b>그 이벤트 자신이</b> 성공하거나 탓으로 세질
+     * 때만 지운다(다른 이벤트의 성공으로 지우면, 새 이벤트가 계속 들어올 때 문제 프레임이 영영 판정되지 않고 이미지 pause 만
+     * 길어진다 — 리뷰 S1). 크기는 {@value #MAX_STALL_ENTRIES} 로 묶는다(넘으면 비운다 — 판정이 늦어질 뿐 틀리지 않는다).
+     */
+    private final Map<String, Integer> stalls = new HashMap<>();
     /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
     private int textDim;
@@ -538,9 +545,12 @@ public class IndexingWorker implements SmartLifecycle {
      *       멈췄는데 서비스 health 는 정상이면 그 이미지가 서비스를 넘어뜨리는 것으로 보고 그 이벤트의 이미지 실패로 센다(무한 정지
      *       방지).</li>
      *   <li>오브젝트 없음·JPEG 아님·크기 상한 초과(413 포함) = 다시 해도 같은 결과 → {@link EventIndexStore#markImageSkipped}.</li>
-     *   <li>임베딩 4xx(422 디코딩 불가·박스 거부 등) = <b>비교 없이</b> 그 이벤트의 이미지 실패(S2) — 박스가 있었으면 박스 없이 한 번
-     *       더(frame 만이라도). JPEG 헤더 판독의 예기치 못한 오류도 이벤트 실패(skip 아님 — 영원하다는 근거가 없다).</li>
-     *   <li>해석 불가 응답·500 = 같은 단계 결과 비교({@link Outcomes}) — 모두 실패면 서비스 문제로 보고 이미지 쪽만 쉰다.</li>
+     *   <li>임베딩 4xx(422 디코딩 불가·박스 거부 등)·해석 불가 응답·500 = 같은 단계 결과 비교({@link Outcomes}): 다른 이미지가
+     *       성공했거나 실패가 한 건뿐이면(4xx·해석 불가) 그 이벤트의 이미지 실패, <b>성공 0 + 실패 2건 이상</b>이면 서비스·계약
+     *       어긋남으로 보고 이벤트를 세지 않고 이미지 쪽만 쉰다(재검토 S2 — 422 계약 변경 하나로 모든 이미지가 포기되지 않게).
+     *       박스가 422 면 박스 없이 한 번 더(frame 만이라도). JPEG 헤더 판독의 예기치 못한 오류는 이벤트 실패(skip 아님).</li>
+     *   <li>대표 프레임이 바뀐 이벤트(옛 이미지 벡터가 기록돼 있음)가 skip·실패·crop 없음이면 Qdrant 의 옛 frame·person 벡터를
+     *       지운다(재검토 S3) — 못 지우면 기록하지 않고 다음 사이클에 다시.</li>
      *   <li>그 사이 사라진 이벤트는 건너뛴다(삭제된 이벤트의 포인트를 이미지 upsert 로 되살리지 않게).</li>
      * </ul>
      */
@@ -597,8 +607,7 @@ public class IndexingWorker implements SmartLifecycle {
                 }
                 out.put(task, named);
                 outcomes.succeeded();
-                stallEvent = null;
-                stallCount = 0;
+                stalls.remove(task.eventId());
             } catch (RagDependencyException e) {
                 Kind kind = IndexingFailures.classify(e);
                 if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
@@ -607,8 +616,6 @@ public class IndexingWorker implements SmartLifecycle {
                     }
                 } else if (isStatus(e, 413)) {
                     skipImage(task, "keyframe-too-large");
-                } else if (kind == Kind.EVENT && e.reason() == RagDependencyException.Reason.HTTP_STATUS) {
-                    imageFailed(task, e.getMessage());   // 4xx = 그 이미지의 입력 거부 — 비교하지 않는다(S2)
                 } else {
                     outcomes.failed(task, kind, e.getMessage(), this::imageFailed);
                 }
@@ -637,17 +644,14 @@ public class IndexingWorker implements SmartLifecycle {
      * 그 이벤트의 이미지 실패로 세고 true(이미지 쪽을 쉬지 않고 다음 이벤트로). 아니면 false(쉰다).
      */
     private boolean blameStall(Task task, String reason) {
-        if (task.eventId().equals(stallEvent)) {
-            stallCount++;
-        } else {
-            stallEvent = task.eventId();
-            stallCount = 1;
+        if (stalls.size() >= MAX_STALL_ENTRIES && !stalls.containsKey(task.eventId())) {
+            stalls.clear();
         }
-        if (stallCount < STALLS_BEFORE_BLAME || !embeddingReady()) {
+        int n = stalls.merge(task.eventId(), 1, Integer::sum);
+        if (n < STALLS_BEFORE_BLAME || !embeddingReady()) {
             return false;
         }
-        stallEvent = null;
-        stallCount = 0;
+        stalls.remove(task.eventId());
         imageFailed(task, reason + " (stalled " + STALLS_BEFORE_BLAME + " times while the service is up)");
         return true;
     }
@@ -693,6 +697,9 @@ public class IndexingWorker implements SmartLifecycle {
      * 이벤트별 Qdrant 쓰기 1회(포인트가 있으면 update_vectors, 없으면 upsert) → 성공하면 장부(text·image 각각). 쓰기 실패는 같은
      * 단계 결과 비교로 판정한다. text·image 를 <b>함께</b> 쓰다 거부되면 텍스트만 다시 써서 원인 쪽을 가린다(S8): 텍스트만 되면
      * 이미지 벡터 탓(image_attempts), 텍스트만으로도 거부되면 텍스트(포인트) 쪽 탓(attempts). 한쪽만 쓰던 이벤트는 그쪽 탓.
+     * <p>예외(의도): 이 단계에서 성공 0 + 실패 2건 이상이면 {@link Outcomes} 가 Qdrant 전체 문제로 보고 <b>워커 전체</b>를 쉰다 — 이미지만
+     * 쓰던 이벤트들이었어도 마찬가지다. 쓰기 거부가 여러 건 동시에 나면 이미지 벡터가 아니라 컬렉션·계약 쪽 문제일 가능성이 커서
+     * (텍스트 쓰기도 같은 컬렉션) 이미지 쪽만 쉬게 하지 않는다.
      */
     private void write(Map<Task, TextVector> text, Map<Task, Map<String, float[]>> images) {
         Set<Task> all = new LinkedHashSet<>(text.keySet());
@@ -761,8 +768,14 @@ public class IndexingWorker implements SmartLifecycle {
                 log.debug("RAG index: event {} changed while indexing, will be redone", task.eventId());
             }
         }
-        if (image != null && ledger.markImageIndexed(task.eventId(), imageModel, task.keyframeAt(), now)) {
-            ledgerChanges++;
+        if (image != null) {
+            if (task.imageIndexed() && !image.containsKey(QdrantClient.PERSON)
+                    && !dropOldImageVectors(task, List.of(QdrantClient.PERSON))) {
+                return;   // 옛 person 벡터가 남아 있다 — 기록하지 않고 다음 사이클에 다시(이미지 재임베딩)
+            }
+            if (ledger.markImageIndexed(task.eventId(), imageModel, task.keyframeAt(), now)) {
+                ledgerChanges++;
+            }
         }
     }
 
@@ -825,6 +838,9 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 그 이벤트의 <b>이미지</b> 고유 실패: image_attempts + 1, 이미지 backoff(V13 — 텍스트 작업은 막지 않는다). 상한이면 WARN 1회. */
     private void imageFailed(Task task, String error) {
+        if (!dropOldImageVectors(task, IMAGE_VECTORS)) {
+            return;
+        }
         int attempts = task.imageAttempts() + 1;
         if (ledger.recordImageFailure(task.eventId(), error, task.keyframeAt(),
                 clock.instant().plus(backoff(attempts)))) {
@@ -837,6 +853,9 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 이미지를 만들지 않기로 확정(다시 해도 같은 결과). 텍스트는 계속 인덱싱된다. */
     private void skipImage(Task task, String reason) {
+        if (!dropOldImageVectors(task, IMAGE_VECTORS)) {
+            return;
+        }
         if (ledger.markImageSkipped(task.eventId(), reason, task.keyframeAt())) {
             ledgerChanges++;
         }
@@ -852,6 +871,27 @@ public class IndexingWorker implements SmartLifecycle {
             log.warn("RAG indexing paused: {} (retrying with backoff, events are not counted as failed)", reason);
         } else {
             log.debug("RAG indexing still paused ({}): {}, next try in {}", dependencyFailures, reason, wait);
+        }
+    }
+
+    /**
+     * 옛 대표 프레임의 이미지 벡터가 기록돼 있으면(task.imageIndexed — 클립 재전송) Qdrant 에서 그 이름의 벡터를 지운다. 새 프레임의
+     * 결과(skip·실패·crop 없음)와 맞지 않는 옛 벡터가 검색에 남지 않게(재검토 S3). 옛 벡터가 없으면 아무것도 하지 않는다.
+     *
+     * @return 지웠거나 지울 것이 없으면 true. Qdrant 오류면 false — 호출한 쪽은 장부를 기록하지 않고 다음 사이클에 다시 한다
+     *         (장부의 옛 인덱싱 기록이 남아 있으므로 이 판단도 다시 된다)
+     */
+    private boolean dropOldImageVectors(Task task, List<String> names) {
+        if (!task.imageIndexed()) {
+            return true;
+        }
+        try {
+            qdrant.deleteVectors(task.eventId(), names);
+            return true;
+        } catch (RagDependencyException e) {
+            log.debug("RAG image indexing: could not drop old image vectors of event {}: {}", task.eventId(),
+                    e.getMessage());
+            return false;
         }
     }
 

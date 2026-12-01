@@ -309,9 +309,30 @@ class IndexingWorkerTests {
         assertThat(worker.imagePausedUntil()).isEqualTo(Instant.MIN);
     }
 
-    /** 리뷰 S2: 4xx 는 비교 없이 그 이미지 탓 — 사이클의 이미지가 전부 거부돼도 "서비스 문제" 로 멈추지 않는다. */
+    /** 재검토 S1: 정지 횟수는 이벤트별 — 새 이벤트가 계속 들어와 성공해도 문제 프레임의 횟수는 지워지지 않는다. */
     @Test
-    void rejectedImagesAreCountedEvenWhenNoImageSucceeds() throws IOException {
+    void aStallingImageIsBlamedEvenWhileNewEventsKeepSucceeding() throws IOException {
+        worker = imageWorker(true, 8);
+        String poison = save(fall("unknown-1"));
+        byte[] bad = jpeg(320, 180);
+        keyframe(poison, bad);
+        embedder.imageFailForLength.put(bad.length, http("embedding", 503));
+
+        for (int i = 0; i < IndexingWorker.STALLS_BEFORE_BLAME; i++) {
+            String fresh = save(fall("unknown-2").setWallTimeUnixMs(T0.minusSeconds(10 - i).toEpochMilli()));
+            keyframe(fresh, jpeg(640, 360));                                         // 더 최근 → 먼저 처리, 성공
+            worker.cycle();
+            assertThat(qdrant.retrieve(fresh).orElseThrow().vectors()).containsKey("frame");
+            clock.advance(Duration.ofMinutes(11));
+        }
+
+        assertThat(ledgerRow(poison)).containsEntry("image_attempts", 1);
+        assertThat(worker.imagePausedUntil()).isEqualTo(Instant.MIN);
+    }
+
+    /** 재검토 S2: 한 사이클에 이미지 성공 0 + 거부 2건 이상 = 서비스·계약 어긋남 — 이벤트를 세지 않고 이미지 쪽만 쉰다. */
+    @Test
+    void imagesAllRejectedInOneCyclePauseTheImagesInsteadOfCountingThem() throws IOException {
         worker = imageWorker(true, 8);
         String a = save(fall("unknown-1"));
         byte[] ja = jpeg(320, 180);
@@ -324,9 +345,65 @@ class IndexingWorkerTests {
 
         assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
 
-        assertThat(ledgerRow(a)).containsEntry("image_attempts", 1);
-        assertThat(ledgerRow(b)).containsEntry("image_attempts", 1);
+        assertThat(ledgerRow(a)).containsEntry("image_attempts", 0);
+        assertThat(ledgerRow(b)).containsEntry("image_attempts", 0);
+        assertThat(ledgerRow(a).get("text_indexed_at")).isNotNull();                // 텍스트는 그대로
+        assertThat(worker.imagePausedUntil()).isAfter(clock.instant());
+    }
+
+    /** 혼자 거부된 이미지는 여전히 그 이벤트 탓. */
+    @Test
+    void aLoneRejectedImageIsCountedAgainstItsEvent() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        byte[] bad = jpeg(320, 180);
+        keyframe(fall, bad);
+        embedder.imageFailForLength.put(bad.length, http("embedding", 422));
+
+        worker.cycle();
+
+        assertThat(ledgerRow(fall)).containsEntry("image_attempts", 1);
         assertThat(worker.imagePausedUntil()).isEqualTo(Instant.MIN);
+    }
+
+    /** 재검토 S3: 바뀐 대표 프레임을 쓸 수 없으면(skip) 옛 frame·person 벡터를 지운다 — text 는 그대로. */
+    @Test
+    void aReplacedKeyframeThatCannotBeUsedDropsTheOldImageVectors() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1").setBox(Rect.newBuilder().setX(200).setY(100).setWidth(300).setHeight(500))
+                .setFrameWidth(1280).setFrameHeight(720));
+        keyframe(fall, jpeg(640, 360));
+        worker.cycle();
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("text", "frame", "person");
+
+        storage.objects.remove("keyframes/" + fall + ".jpg");                       // 재전송된 클립의 프레임이 없음
+        bumpClip(fall);
+        worker.cycle();
+
+        assertThat(ledgerRow(fall)).containsEntry("image_skipped", "keyframe-missing");
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("text");
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    /** 재검토 S3: 새 프레임에서 crop 이 생략되면 옛 person 벡터를 지운다(frame 은 새것). */
+    @Test
+    void aReplacedKeyframeWithoutACropDropsTheOldPersonVector() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1").setBox(Rect.newBuilder().setX(200).setY(100).setWidth(300).setHeight(500))
+                .setFrameWidth(1280).setFrameHeight(720));
+        keyframe(fall, jpeg(640, 360));
+        worker.cycle();
+        float[] oldFrame = qdrant.retrieve(fall).orElseThrow().vectors().get("frame");
+
+        storage.put("keyframes/" + fall + ".jpg", jpeg(640, 480), "image/jpeg");    // 비율이 달라 crop 생략
+        bumpClip(fall);
+        worker.cycle();
+
+        StoredPoint p = qdrant.retrieve(fall).orElseThrow();
+        assertThat(p.vectors()).containsOnlyKeys("text", "frame");
+        assertThat(p.vectors().get("frame")).isNotEqualTo(oldFrame);
+        assertThat(ledgerRow(fall).get("image_indexed_at")).isNotNull();
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
     }
 
     /** 리뷰 N2: 박스가 거부되면 박스 없이 한 번 더 — frame 은 얻는다. */
@@ -1304,6 +1381,12 @@ class IndexingWorkerTests {
                 .setPhase(LoiteringPhase.LOITERING_PHASE_STARTED).setDwellSec(20f).setEpisodeId(episode));
     }
 
+    /** 클립 재전송 흉내 — 대표 프레임의 판(updated_at)을 올린다. */
+    private void bumpClip(String eventId) {
+        db.sql("update clips set updated_at = updated_at + interval '1 second' where event_id = :id")
+                .param("id", eventId).update();
+    }
+
     /** 클립 행 + 스토리지의 대표 프레임. */
     private void keyframe(String eventId, byte[] jpeg) {
         String key = "keyframes/" + eventId + ".jpg";
@@ -1692,6 +1775,14 @@ class IndexingWorkerTests {
         @Override
         public void delete(String eventId) {
             delegate.delete(eventId);
+        }
+
+        @Override
+        public void deleteVectors(String eventId, List<String> names) {
+            tracker.around(() -> {
+                inject(eventId);
+                delegate.deleteVectors(eventId, names);
+            });
         }
 
         @Override
