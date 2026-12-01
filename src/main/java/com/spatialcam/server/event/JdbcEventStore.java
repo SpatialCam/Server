@@ -28,6 +28,8 @@ import java.util.List;
  *
  * <p>주체 행은 방금 들어간 events 행(RETURNING)에서 그대로 만든다 — 같은 값이 두 번 계산되지 않는다. 동반 대상은
  * 컬럼별 배열을 unnest … with ordinality 로 펼친다 (배열 원소에 null 이 있어도 타입이 배열 타입으로 정해진다).
+ * <p>가구 위치(event_places, V14)도 같은 문장의 데이터 변경 CTE 로 넣는다 — 본 질의가 읽지 않아도 끝까지 실행되고(Postgres
+ * WITH 규칙), events 가 충돌(재전송)하면 ins 가 비어 0행. 원자성·멱등은 대상과 같다.
  */
 @Repository
 public class JdbcEventStore implements EventStore {
@@ -47,6 +49,14 @@ public class JdbcEventStore implements EventStore {
                 on conflict (event_id) do nothing
                 returning event_id, camera_id, wall_time, track_id, class_id,
                           box_x, box_y, box_w, box_h, profile_id, profile_known
+            ),
+            pl as (
+                insert into event_places (event_id, ordinal, class_id, relation, box_x, box_y, box_w, box_h)
+                select ins.event_id, p.ordinal - 1, p.class_id, p.relation, p.box_x, p.box_y, p.box_w, p.box_h
+                from ins cross join unnest(cast(:pClass as int[]), cast(:pRelation as int[]),
+                                           cast(:pBoxX as int[]), cast(:pBoxY as int[]),
+                                           cast(:pBoxW as int[]), cast(:pBoxH as int[]))
+                     with ordinality as p(class_id, relation, box_x, box_y, box_w, box_h, ordinal)
             )
             insert into event_participants (event_id, ordinal, role, camera_id, wall_time, track_id, class_id,
                                             box_x, box_y, box_w, box_h, profile_id, profile_known)
@@ -73,6 +83,7 @@ public class JdbcEventStore implements EventStore {
     public boolean saveIfAbsent(EventRecord e) {
         int[] box = e.box();
         List<EventRecord.Participant> c = e.present();
+        List<EventRecord.Place> pl = e.places();
         int rows = jdbc.sql(INSERT)
                 .param("eventId", e.eventId())
                 .param("cameraId", e.cameraId())
@@ -101,6 +112,12 @@ public class JdbcEventStore implements EventStore {
                 .param("cBoxH", array("int4", boxColumn(c, 3)))
                 .param("cProfile", array("text", c.stream().map(p -> p.profileId()).toArray(String[]::new)))
                 .param("cKnown", array("bool", c.stream().map(p -> p.profileKnown()).toArray(Boolean[]::new)))
+                .param("pClass", array("int4", pl.stream().map(p -> p.classId()).toArray(Integer[]::new)))
+                .param("pRelation", array("int4", pl.stream().map(p -> p.relation()).toArray(Integer[]::new)))
+                .param("pBoxX", array("int4", placeBoxColumn(pl, 0)))
+                .param("pBoxY", array("int4", placeBoxColumn(pl, 1)))
+                .param("pBoxW", array("int4", placeBoxColumn(pl, 2)))
+                .param("pBoxH", array("int4", placeBoxColumn(pl, 3)))
                 .update();
         // 대상 행 수 = 주체 1 + 동반 n. 0 이면 events 가 충돌(중복 재전송)해 아무것도 안 들어갔다.
         return rows > 0;
@@ -109,6 +126,11 @@ public class JdbcEventStore implements EventStore {
     /** box 의 i 번째 값(x, y, w, h) 열. box 미설정이면 null 원소. */
     private static Integer[] boxColumn(List<EventRecord.Participant> companions, int i) {
         return companions.stream().map(p -> p.box() == null ? null : p.box()[i]).toArray(Integer[]::new);
+    }
+
+    /** 가구 박스의 i 번째 값 열. 박스가 없으면 null 원소. */
+    private static Integer[] placeBoxColumn(List<EventRecord.Place> places, int i) {
+        return places.stream().map(p -> p.box() == null ? null : p.box()[i]).toArray(Integer[]::new);
     }
 
     /** 동반 대상의 한 컬럼 → Postgres 배열 (JDBC 표준 createArrayOf, JdbcProfileStore 와 같은 방식). 비어도 '{}'. */

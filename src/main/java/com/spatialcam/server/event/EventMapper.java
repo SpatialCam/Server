@@ -6,6 +6,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.util.JsonFormat;
 import com.spatialcam.edge.event.v1.EventDTO;
+import com.spatialcam.edge.event.v1.PlaceObject;
 import com.spatialcam.edge.event.v1.Rect;
 import com.spatialcam.edge.event.v1.SceneObject;
 
@@ -29,6 +30,12 @@ public final class EventMapper {
      * 거부하지 않는 이유: INVALID_ARGUMENT 는 엣지 dead-letter = 이벤트 자체를 잃는다. 원본은 raw 에 그대로 있다.
      */
     public static final int MAX_PRESENT = 64;
+
+    /**
+     * 저장하는 가구 위치 상한(Proto 주석: 엣지는 0~2개, 수신 측 상한 4). 넘으면 앞에서부터(엣지가 확실한 순으로 싣는다).
+     * 같은 이유로 거부하지 않는다 — 원본은 raw 에 남는다.
+     */
+    public static final int MAX_PLACES = 4;
 
     private EventMapper() {
     }
@@ -67,7 +74,25 @@ public final class EventMapper {
                 payloadJson(dto),
                 Instant.ofEpochMilli(dto.getWallTimeUnixMs()),
                 dto.toByteArray(),                // 모르는 필드 포함 원본 보존 (잘린 동반 대상도 여기엔 남는다)
-                dto.getPresentList().stream().limit(MAX_PRESENT).map(EventMapper::toParticipant).toList());
+                dto.getPresentList().stream().limit(MAX_PRESENT).map(EventMapper::toParticipant).toList(),
+                dto.getPlacesList().stream().filter(EventMapper::storable).limit(MAX_PLACES)
+                        .map(EventMapper::toPlace).toList());
+    }
+
+    /**
+     * 저장할 수 있는 가구 위치인가: relation 0(UNSPECIFIED)은 저장하지 않는다(Proto 계약). 모르는 relation·class_id 는 원래 숫자로
+     * 저장하되(forward-compat), 표의 칸에 들어가지 않는 값(음수 class, smallint 를 넘는 relation)은 버린다 — 그런 한 원소 때문에
+     * 이벤트 저장 전체가 CHECK 로 실패하면 엣지가 이벤트를 잃는다.
+     */
+    private static boolean storable(PlaceObject p) {
+        int relation = p.getRelationValue();   // getRelation() 아님: UNRECOGNIZED 도 원래 숫자
+        return relation > 0 && relation <= Short.MAX_VALUE && p.getClassId() >= 0;
+    }
+
+    private static EventRecord.Place toPlace(PlaceObject p) {
+        Rect r = p.getBox();
+        int[] box = p.hasBox() && r.getWidth() > 0 && r.getHeight() > 0 ? toBox(r) : null;
+        return new EventRecord.Place(p.getClassId(), box, p.getRelationValue());
     }
 
     private static EventRecord.Participant toParticipant(SceneObject o) {

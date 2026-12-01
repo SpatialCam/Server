@@ -28,6 +28,8 @@ import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
 import com.spatialcam.edge.event.v1.EventDTO;
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.FallData;
+import com.spatialcam.edge.event.v1.PlaceObject;
+import com.spatialcam.edge.event.v1.PlaceRelation;
 import com.spatialcam.edge.event.v1.Rect;
 import com.spatialcam.edge.event.v1.SceneObject;
 import com.spatialcam.server.TestcontainersConfiguration;
@@ -234,6 +236,93 @@ class EdgeEventGrpcServiceTests {
         assertThat(participants(id)).isEmpty();
     }
 
+    // ---------------------------------------------------------------- 2-3. 가구 기준 위치 (V14 event_places)
+
+    @Test
+    void placesAreStoredInEdgeOrder() {
+        String id = uniqueId();
+        EventDTO onCouch = fallEvent(id).toBuilder()
+                .addPlaces(PlaceObject.newBuilder().setClassId(57).setRelation(PlaceRelation.PLACE_RELATION_ON)
+                        .setBox(Rect.newBuilder().setX(100).setY(200).setWidth(300).setHeight(150)))
+                .addPlaces(PlaceObject.newBuilder().setClassId(62).setRelation(PlaceRelation.PLACE_RELATION_IN_FRONT))
+                .build();
+
+        assertThat(send(onCouch).getAccepted()).isTrue();
+
+        List<Map<String, Object>> rows = places(id);
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0)).containsEntry("ordinal", 0).containsEntry("class_id", 57).containsEntry("relation", 1)
+                .containsEntry("box_x", 100).containsEntry("box_y", 200).containsEntry("box_w", 300)
+                .containsEntry("box_h", 150);
+        assertThat(rows.get(1)).containsEntry("ordinal", 1).containsEntry("class_id", 62).containsEntry("relation", 2)
+                .containsEntry("box_x", null).containsEntry("box_h", null);                  // 박스 없음
+    }
+
+    /** 수용 규칙(Proto 주석): UNSPECIFIED 미저장, 모르는 relation·class 는 숫자 그대로, 폭·높이 0 박스는 null, 상한 4. */
+    @Test
+    void placesFollowTheAcceptanceRules() {
+        String id = uniqueId();
+        EventDTO.Builder dto = fallEvent(id).toBuilder()
+                .addPlaces(PlaceObject.newBuilder().setClassId(57))                          // UNSPECIFIED → 버림
+                .addPlaces(PlaceObject.newBuilder().setClassId(999).setRelationValue(7)      // 모르는 class·relation
+                        .setBox(Rect.newBuilder().setX(5).setY(5).setWidth(0).setHeight(10)))   // 폭 0 → null
+                .addPlaces(PlaceObject.newBuilder().setClassId(-1).setRelation(PlaceRelation.PLACE_RELATION_ON))   // 칸 밖 → 버림
+                .addPlaces(PlaceObject.newBuilder().setClassId(56).setRelationValue(70_000));   // smallint 밖 → 버림
+        for (int i = 0; i < EventMapper.MAX_PLACES; i++) {
+            dto.addPlaces(PlaceObject.newBuilder().setClassId(60 + i).setRelation(PlaceRelation.PLACE_RELATION_IN_FRONT));
+        }
+
+        assertThat(send(dto.build()).getAccepted()).isTrue();                              // 거부하지 않는다
+
+        List<Map<String, Object>> rows = places(id);
+        assertThat(rows).hasSize(EventMapper.MAX_PLACES);                                  // 거른 뒤 앞에서부터 4개
+        assertThat(rows.get(0)).containsEntry("class_id", 999).containsEntry("relation", 7).containsEntry("box_x", null);
+        assertThat(rows).extracting(r -> r.get("class_id")).containsExactly(999, 60, 61, 62);
+        assertThat(rows).extracting(r -> r.get("ordinal")).containsExactly(0, 1, 2, 3);
+    }
+
+    @Test
+    void resentEventKeepsItsPlacesOnceAndOldEdgesHaveNone() {
+        String id = uniqueId();
+        EventDTO onBed = fallEvent(id).toBuilder()
+                .addPlaces(PlaceObject.newBuilder().setClassId(59).setRelation(PlaceRelation.PLACE_RELATION_ON)).build();
+
+        assertThat(send(onBed).getAccepted()).isTrue();
+        assertThat(send(onBed).getAccepted()).isTrue();                                    // ack 유실 후 재전송
+        assertThat(places(id)).hasSize(1);
+
+        String old = uniqueId();
+        assertThat(send(fallEvent(old)).getAccepted()).isTrue();
+        assertThat(places(old)).isEmpty();
+    }
+
+    @Test
+    void deletingAnEventDeletesItsPlaces() {
+        String id = uniqueId();
+        assertThat(send(fallEvent(id).toBuilder()
+                .addPlaces(PlaceObject.newBuilder().setClassId(57).setRelation(PlaceRelation.PLACE_RELATION_ON))
+                .build()).getAccepted()).isTrue();
+
+        jdbc.sql("delete from events where event_id = ?").param(id).update();
+
+        assertThat(places(id)).isEmpty();
+    }
+
+    @Test
+    void aFailedEventStoresNoPlaces() {
+        // 같은 문장 — 대상 저장이 실패하면 가구 위치도 남지 않는다
+        String id = uniqueId();
+        EventDTO broken = fallEvent(id).toBuilder()
+                .addPlaces(PlaceObject.newBuilder().setClassId(57).setRelation(PlaceRelation.PLACE_RELATION_ON))
+                .addPresent(SceneObject.newBuilder().setTrackId(11).setClassId(0).setProfileId("bad\u0000id"))
+                .build();
+
+        assertThatThrownBy(() -> send(broken)).isInstanceOf(StatusRuntimeException.class);
+
+        assertThat(rowCount(id)).isZero();
+        assertThat(places(id)).isEmpty();
+    }
+
     // ---------------------------------------------------------------- 3. 영구 결함 → INVALID_ARGUMENT
 
     @Test
@@ -326,6 +415,13 @@ class EdgeEventGrpcServiceTests {
                         select ordinal, role, camera_id, track_id, class_id, box_x, box_y, box_w, box_h,
                                profile_id, profile_known
                         from event_participants where event_id = ? order by ordinal
+                        """).param(eventId).query().listOfRows();
+    }
+
+    private List<Map<String, Object>> places(String eventId) {
+        return jdbc.sql("""
+                        select ordinal, class_id, relation, box_x, box_y, box_w, box_h
+                        from event_places where event_id = ? order by ordinal
                         """).param(eventId).query().listOfRows();
     }
 
