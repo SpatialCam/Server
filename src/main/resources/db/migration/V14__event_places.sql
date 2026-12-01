@@ -10,6 +10,14 @@
 -- 수용 규칙(Proto 주석과 같음): 모르는 class_id·relation 도 원래 숫자로 저장(거부하지 않음 — forward-compat), relation 0
 -- (UNSPECIFIED)은 저장하지 않음, 이벤트당 상한 4(넘는 것은 버림 — 원본은 events.raw 에 그대로), box 가 없거나 폭·높이가 0 이면
 -- null. CHECK 는 매퍼가 이미 거른 범위를 DB 에서 한 번 더 지킨다(어기면 이벤트 저장 전체가 실패하므로 매퍼가 먼저 거른다).
+--
+-- 메모(2026-12-01 검토):
+--   * ordinal 은 매퍼가 거른 뒤의 순서로 다시 매긴다(엣지 원래 위치가 아님 — UNSPECIFIED 등을 버리면 당겨진다).
+--   * box 의 좌표 범위(프레임 안인지)는 검사하지 않는다 — 렌더러·대시보드가 쓸 때 frame_width/height 로 자른다.
+--   * 같은 class_id 에 box 가 둘 다 null 인 행이 겹칠 수 있다(엣지가 같은 가구를 두 번 실음) — 문장 수식어는 렌더러가 중복을
+--     없앤다.
+--   * 이 표를 모르는 구버전 서버가 이벤트를 저장하면 places 행이 생기지 않는다(raw 에는 남음) — 서버는 한 버전만 운영한다는
+--     전제. 필요하면 raw 에서 다시 채울 수 있다.
 create table event_places (
     event_id  text     not null,
     ordinal   smallint not null,              -- 엣지 순서(확실한 순), 0 부터
