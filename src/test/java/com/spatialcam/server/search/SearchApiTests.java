@@ -430,6 +430,35 @@ class SearchApiTests {
     }
 
     @Test
+    void statusIsEnabledForUsersRegardlessOfTheIndexerAndForbiddenToTheAdmin() {
+        String admin = (String) http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", "admin", "password", ADMIN_PASSWORD)).retrieve().toEntity(Map.class)
+                .getBody().get("access_token");
+
+        ResponseEntity<Map> ok = status(alice);
+        assertThat(ok.getStatusCode().value()).isEqualTo(200);
+        // 인덱서 상태는 응답 계약에 없다 — 상태로 검색을 막지 않는다(2절 22번)
+        assertThat(ok.getBody()).containsExactlyEntriesOf(Map.of("enabled", true));
+
+        // 의존 서비스가 죽어도 상태 조회는 그대로(임베딩·Qdrant 를 부르지 않는다)
+        embedder.down = new RagDependencyException("embedding", "embed-text", Reason.IO, "ResourceAccessException");
+        try {
+            assertThat(status(alice).getBody()).containsEntry("enabled", true);
+        } finally {
+            embedder.down = null;
+        }
+
+        assertThat(http.get().uri("/api/search/status").retrieve().toBodilessEntity().getStatusCode().value())
+                .isEqualTo(401);
+        assertThat(status(admin).getStatusCode().value()).isEqualTo(403);
+    }
+
+    private ResponseEntity<Map> status(String token) {
+        return http.get().uri("/api/search/status").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().toEntity(Map.class);
+    }
+
+    @Test
     void fuseAndFoldKeepTheBestRankPerEpisode() {
         List<SearchService.Ranked> fused = SearchService.fuse(List.of("text", "frame"), List.of(
                 List.of(new QdrantClient.ScoredPoint("a", 0.9, "ep"), new QdrantClient.ScoredPoint("b", 0.8, "b")),

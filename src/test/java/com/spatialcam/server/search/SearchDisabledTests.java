@@ -60,6 +60,18 @@ class SearchDisabledTests {
         int status = client().post().uri("/api/search").contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("query", "x")).retrieve().toBodilessEntity().getStatusCode().value();
         assertThat(status).isEqualTo(401);
+        assertThat(client().get().uri("/api/search/status").retrieve().toBodilessEntity().getStatusCode().value())
+                .isEqualTo(401);
+    }
+
+    @Test
+    void statusSaysDisabledSoTheDashboardCanHideSearch() {
+        RestClient http = client();
+        ResponseEntity<Map> res = http.get().uri("/api/search/status")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + login(http)).retrieve().toEntity(Map.class);
+
+        assertThat(res.getStatusCode().value()).isEqualTo(200);   // 꺼짐은 상태 조회의 오류가 아니다 — 503 은 POST 만
+        assertThat(res.getBody()).containsExactlyEntriesOf(Map.of("enabled", false));
     }
 
     private RestClient client() {

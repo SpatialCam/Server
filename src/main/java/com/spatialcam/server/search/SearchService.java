@@ -96,6 +96,11 @@ public class SearchService {
         this.status = status;
     }
 
+    /** 검색 기능이 켜져 있는가(rag.enabled). 인덱서 상태와 무관 — 상태로 검색을 막지 않는다(2절 22번). */
+    public boolean enabled() {
+        return properties.enabled();
+    }
+
     /**
      * @param referenceTime 평가 전용 기준 시각(ISO-8601, offset 필수) — eval-mode 일 때만, 아니면 null 이어야 한다
      * @throws InvalidRequestException    빈 질의 / 200자 초과 / referenceTime 형식·허용 위반 (→ 400). 메시지에 질의 내용 없음

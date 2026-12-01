@@ -9,6 +9,7 @@ import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -45,6 +46,22 @@ public class SearchController {
     public static final URI UNAVAILABLE_TYPE = URI.create("urn:spatialcam:problem:search-unavailable");
 
     private final SearchService search;
+
+    /**
+     * {@code GET /api/search/status} 응답 — 화면이 검색 UI 를 보일지 정한다(조건 없는 질의로 탐침하지 않게).
+     *
+     * @param enabled 검색 기능이 켜져 있다(spatialcam.rag.enabled). false 면 POST 는 503 search-disabled.
+     *                인덱서 상태(준비 중·멈춤)는 내보내지 않는다 — 상태로 검색을 막지 않는 원칙(rag_design 2절 22번)과 같게,
+     *                켜져 있으면 요청마다 시도하고 그 요청이 실패하면 503 search-unavailable 이다
+     */
+    public record SearchStatus(boolean enabled) {
+    }
+
+    /** USER 전용(검색과 같은 권한), 부작용 없음, 의존 서비스를 부르지 않는다. */
+    @GetMapping("/status")
+    public SearchStatus status() {
+        return new SearchStatus(search.enabled());
+    }
 
     /**
      * @param query         검색어 (1~200자)
