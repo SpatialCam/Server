@@ -33,8 +33,11 @@ import com.spatialcam.server.common.InvalidRequestException;
 @Service
 public class CameraService {
 
-    /** 엣지 CAMERA_ID 도 이 형식이어야 출고할 수 있다. 수신(gRPC)은 공백만 검사하므로 여기가 첫 형식 검사. */
-    static final Pattern CAMERA_ID = Pattern.compile("[A-Za-z0-9._:-]{1,64}");
+    /**
+     * 엣지 CAMERA_ID 도 이 형식이어야 출고할 수 있다. gRPC 기기 인증(device 패키지)도 이 형식이 아닌 x-camera-id 를 bcrypt 없이
+     * 거부한다 — 출고될 수 없는 값이라 존재 여부를 흘리지 않는다.
+     */
+    public static final Pattern CAMERA_ID = Pattern.compile("[A-Za-z0-9._:-]{1,64}");
     /** 18바이트 = base64url 24자 (≈144 bit). 사람이 스티커를 보고 입력하는 값이라 길이와 강도의 타협. */
     static final int SECRET_BYTES = 18;
     static final String CLAIM_FAILED = "invalid camera id or device secret";
