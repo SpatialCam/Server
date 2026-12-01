@@ -23,6 +23,18 @@ import com.spatialcam.server.profile.LocalIdResolution;
 public class JdbcEventFeedStore implements EventFeedStore {
 
     /**
+     * 삭제된 사람의 정체성 이벤트는 피드·안 읽음 수·읽음 표시에서 뺀다(사용자 결정 2026-12-01): UNKNOWN_DETECTED(type 4)이고
+     * 그 감지가 삭제된 프로필에 묶였으면 제외. 사람을 등록하려고 남긴 기록이라 사람을 지우면 남길 이유가 없고, 얼굴 사진은
+     * 이미 지워졌다(DetectionEraser) — 사진 없는 "처음 보는 사람" 카드가 남지 않게. 이벤트 행은 남는다(조회 조건일 뿐).
+     * 다른 종류 이벤트(넘어짐 등)는 그대로 — 이름만 빠진다. 감지 행의 카메라 조건은 사진 join 과 같은 심층 방어. 별칭 e = events.
+     */
+    static final String NOT_AN_ERASED_PERSON = """
+            not (e.type = 4 and exists (
+                    select 1 from unknowns du
+                    join profiles dp on dp.profile_id = du.profile_id
+                    where du.event_id = e.event_id and du.camera_id = e.camera_id and dp.deleted))""";
+
+    /**
      * 사람 이름은 {@link LocalIdResolution} 의 공통 규칙으로 푼다 — 기준 시각은 이벤트 발생 시각(wall_time), 대상 클래스는
      * 이벤트 주체의 class_id(사람이 아니면 풀지 않고 localId 도 내보내지 않는다). 그래서 등록 전에 찍힌 이벤트도 이름으로
      * 보이고, 엣지가 크래시 후 번호를 재사용해도 재사용 전 이벤트는 예전 사람 이름을 유지한다.
@@ -31,6 +43,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 지점은 클라이언트가 보여 준 항목들의 최대 수신 시각까지 간다 ({@link #markSeen}).
      * 사진(snapshot_key): UNKNOWN_DETECTED(type 4)이고 같은 카메라의 감지 행이 사진을 저장했을 때만 — 카메라 조건은 심층 방어
      * (event_id 는 엣지가 정하는 문자열이라 다른 카메라 행과 겹쳐도 남의 사진이 붙지 않게).
+     * 삭제된 사람의 UNKNOWN_DETECTED 는 피드에 없다({@link #NOT_AN_ERASED_PERSON}).
      */
     private static final String FEED = """
             select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time, e.semantic_tag,
@@ -46,12 +59,14 @@ public class JdbcEventFeedStore implements EventFeedStore {
             left join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
                                  and e.type = 4 and u.snapshot_status = 'stored'
             where e.camera_id in (select camera_id from cameras where owner_id = :owner)
+              and %3$s
             %%s
             order by e.wall_time desc, e.event_id desc
             limit :limit
             """.formatted(
                     LocalIdResolution.localId("e.profile_id", "e.class_id"),
-                    LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"));
+                    LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"),
+                    NOT_AN_ERASED_PERSON);
 
     private final JdbcClient jdbc;
 
@@ -141,7 +156,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         join users me on me.id = :owner
                         where e.camera_id in (select camera_id from cameras where owner_id = :owner)
                           and (me.feed_seen_at is null or e.received_at > me.feed_seen_at)
-                        """)
+                          and %s
+                        """.formatted(NOT_AN_ERASED_PERSON))
                 .param("owner", ownerId)
                 .query(Long.class)
                 .single();
@@ -163,10 +179,11 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         update users set feed_seen_at = greatest(users.feed_seen_at, s.latest)
                         from (select max(e.received_at) as latest from events e
                               where e.event_id in (:ids)
-                                and e.camera_id in (select camera_id from cameras where owner_id = :owner)) s
+                                and e.camera_id in (select camera_id from cameras where owner_id = :owner)
+                                and %s) s
                         where users.id = :owner
                           and s.latest is not null
-                        """)
+                        """.formatted(NOT_AN_ERASED_PERSON))
                 .param("owner", ownerId)
                 .param("ids", eventIds)
                 .update() == 1;

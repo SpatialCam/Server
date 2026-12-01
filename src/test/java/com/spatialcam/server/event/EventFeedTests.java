@@ -350,6 +350,29 @@ class EventFeedTests {
     }
 
     @Test
+    void deletedPersonsUnknownDetectionsLeaveTheFeedButTheirOtherEventsStay() {
+        // 사용자 결정(12-01): 사람을 지우면 그 사람의 정체성 이벤트(UNKNOWN_DETECTED)는 피드에서 빠진다(사진은 DetectionEraser 가 지움)
+        String momsDetection = unknownEvent(cameraA, base.minusSeconds(100), "unknown-70", false);
+        String mom = register(alice, "엄마", momsDetection);
+        String fall = event(cameraA, FALL, base, "넘어짐", "unknown-70");
+        String stranger = unknownEvent(cameraA, base.minusSeconds(50), "unknown-71", false);
+        assertThat(ids(feed(alice, ""))).contains(momsDetection, fall, stranger);
+        assertThat(itemOf(alice, fall)).containsEntry("personName", "엄마");
+        long unreadBefore = unreadCount(alice);
+
+        http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity();
+
+        assertThat(ids(feed(alice, ""))).contains(fall, stranger).doesNotContain(momsDetection);
+        assertThat(itemOf(alice, fall)).containsEntry("personName", null);   // 사건 기록은 남고 이름만 빠진다
+        assertThat(unreadCount(alice)).isEqualTo(unreadBefore - 1);
+        assertThat(seenIds(alice, List.of(momsDetection))).isEqualTo(404);   // 피드에 없는 항목 = 없는 항목
+        // 감지 행은 남는다(as-of 근거) — 같은 로컬 id 의 나중 이벤트가 더 오래된 링크로 되돌아가지 않는다
+        assertThat(jdbc.sql("select count(*) from unknowns where event_id = ?").param(momsDetection)
+                .query(Integer.class).single()).isEqualTo(1);
+    }
+
+    @Test
     void pagingWithBefore() {
         String newest = event(cameraA, FALL, base, null, null);
         String middle = event(cameraA, FALL, base.minusSeconds(1), null, null);
