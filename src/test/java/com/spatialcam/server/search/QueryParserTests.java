@@ -488,6 +488,16 @@ class QueryParserTests {
         assertThat(withNames("지수만 나온 장면", "지수").text()).isEqualTo("나온 장면");
         assertThat(withNames("엄마로 보이는 사람", "엄마").people()).containsExactly("엄마");
         assertThat(withNames("엄마였다", "엄마").people()).isEmpty();               // 서술격은 한계(이름 아님)
+        assertThat(withNames("엄마나 아빠가 넘어짐", "엄마", "아빠").people()).containsExactly("엄마", "아빠");   // 검토 S-3
+        assertThat(withNames("엄마나 아빠가 넘어짐", "엄마", "아빠").text()).isEqualTo("넘어짐");
+    }
+
+    /** 검토 S-2·N-4: 질의 속 보이지 않는 글자, 대문자 질의(역방향). */
+    @Test
+    void invisibleCharactersAndUpperCaseQueriesStillFindNames() {
+        assertThat(withNames("엄\u200b마 넘어짐", "엄마").people()).containsExactly("엄마");
+        assertThat(withNames("JISU fell", "jisu").people()).containsExactly("jisu");
+        assertThat(withNames("ＪＩＳＵ fell", "Jisu").people()).containsExactly("Jisu");
     }
 
     /** 검토 S6: 이름·질의 양쪽 NFC, 영문 대소문자 무시 — 결과의 이름은 등록된 표기 그대로. */

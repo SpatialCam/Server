@@ -204,10 +204,22 @@ public class SearchService {
         Set<String> cameras = store.ownedCameras(ownerId);
         // 등록 이름(내 카메라 프로필, 삭제 제외)은 요청마다 — 이름 변경·삭제가 바로 반영된다. 카메라가 없으면 읽지 않는다
         Map<String, Set<String>> names = cameras.isEmpty() ? Map.of() : store.profileNames(ownerId);
-        ParsedQuery parsed = reference == null ? parser.parse(q, names.keySet())
-                : parser.parse(q, reference, names.keySet());
+        // 비교 키가 같은 이름("Jisu"/"jisu", "엄마"/"엄마 ", NFC/NFD)은 한 사람 조건으로 묶는다 — 따로 넘기면 파서에서 먼저 잡힌 쪽만
+        // 남고 다른 쪽 프로필이 조용히 빠진다(검토 S-1). 대표 표기는 저장소 순서의 첫 이름
+        Map<String, Set<String>> byKey = new LinkedHashMap<>();
+        Map<String, String> display = new LinkedHashMap<>();
+        names.forEach((name, ids) -> {
+            String key = com.spatialcam.server.common.TextNormalizer.nameKey(name);
+            if (!key.isEmpty()) {
+                display.putIfAbsent(key, name);
+                byKey.computeIfAbsent(key, k -> new java.util.LinkedHashSet<>()).addAll(ids);
+            }
+        });
+        ParsedQuery parsed = reference == null ? parser.parse(q, display.values())
+                : parser.parse(q, reference, display.values());
         Set<String> people = new java.util.LinkedHashSet<>();
-        parsed.people().forEach(n -> people.addAll(names.getOrDefault(n, Set.of())));   // 여러 이름 = OR (미결 9)
+        parsed.people().forEach(n -> people.addAll(              // 여러 이름 = OR (미결 9)
+                byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of())));
         List<Item> items;
         if (cameras.isEmpty() || (parsed.filterOnly() && !parsed.hasTimeCondition() && !parsed.hasPeople())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음

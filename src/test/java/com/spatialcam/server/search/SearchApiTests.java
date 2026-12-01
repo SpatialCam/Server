@@ -616,6 +616,28 @@ class SearchApiTests {
         }
     }
 
+    /** 검토 S-1: 대소문자·공백·정규화만 다른 두 이름은 한 사람 조건 — 어느 프로필도 빠지지 않는다(대문자 질의 포함). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void namesDifferingOnlyInCaseOrSpacingFilterTogether() {
+        String upper = profile(camA, "Jisu");
+        String lower = profile(camA, "jisu");
+        String legacy = profile(camA, "엄마 ");                                    // 정규화 전에 저장된 이름(예전 데이터)
+        String plain = profile(camA, "엄마");
+        String a = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(upper));
+        String b = save(fall(camA, "2026-11-24T19:00:00+09:00").setProfileId(lower));
+        String c = save(fall(camA, "2026-11-24T20:00:00+09:00").setProfileId(legacy));
+        String d = save(fall(camA, "2026-11-24T21:00:00+09:00").setProfileId(plain));
+
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "jisu")).getBody().get("items")))
+                .containsExactlyInAnyOrder(a, b);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "JISU")).getBody().get("items")))
+                .containsExactlyInAnyOrder(a, b);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마")).getBody().get("items")))
+                .containsExactlyInAnyOrder(c, d);
+        assertThat((List<Object>) interpreted(alice, "jisu 엄마").get("people")).hasSize(2);
+    }
+
     /** 검토 S7: 필터만 질의도 같은 이름의 남의 이벤트는 안 나온다(양방향). */
     @Test
     @SuppressWarnings("unchecked")

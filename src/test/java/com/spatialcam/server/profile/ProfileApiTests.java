@@ -405,6 +405,12 @@ class ProfileApiTests {
 
         assertThat(http.patch().uri("/api/profiles/" + id).contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("name", "\u00a0")).retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(400);
+        // 검토 S-2: 화면에 안 보이는 글자뿐인 이름(폭 없는 공백·BOM·한글 채움 문자·NEL)
+        for (String invisible : List.of("\u200b", "\ufeff", "\u3164", "\u115f\u1160", "\uffa0", "\u0085")) {
+            assertThat(http.patch().uri("/api/profiles/" + id).contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("name", invisible)).retrieve().toBodilessEntity().getStatusCode().value())
+                    .as("U+%04X", (int) invisible.charAt(0)).isEqualTo(400);
+        }
     }
 
     // ---------------------------------------------------------------- helpers

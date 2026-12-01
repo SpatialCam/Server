@@ -13,6 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.common.TextNormalizer;
 import com.spatialcam.server.common.NotFoundException;
 import com.spatialcam.server.storage.ObjectStorage;
 
@@ -199,11 +200,12 @@ public class ProfileService {
     }
 
     /**
-     * 검색 파서와 같은 정규화(NFC, 전각 ASCII, \p{Z} 공백 → 공백) 뒤 앞뒤 공백 제거 — NBSP(U+00A0)·U+2007·U+202F 처럼 isBlank 가
-     * 공백으로 보지 않는 문자뿐인 이름도 빈 이름으로 거부한다(6-3 A 검토 M1). 저장도 정규화된 값으로 — 검색어의 이름과 같은 글자.
+     * 검색 파서와 같은 정규화({@link TextNormalizer} — NFC, 보이지 않는 글자 제거, 전각 ASCII, \p{Z} 공백 → 공백) 뒤 앞뒤 공백 제거.
+     * NBSP(U+00A0)·폭 없는 공백(U+200B)·BOM·한글 채움 문자처럼 isBlank 가 공백으로 보지 않거나 화면에 안 보이는 글자뿐인 이름도 빈
+     * 이름으로 거부한다(6-3 A 검토 M1·S-2). 저장도 정규화된 값으로 — 검색어의 이름과 같은 글자.
      */
     private static String validName(String name) {
-        String trimmed = name == null ? "" : com.spatialcam.server.search.QueryParser.normalize(name).strip();
+        String trimmed = TextNormalizer.normalize(name).strip();
         if (trimmed.isEmpty()) {
             throw new InvalidRequestException("name is required");
         }
