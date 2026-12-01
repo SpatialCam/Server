@@ -1063,6 +1063,16 @@ class IndexingWorkerTests {
         }
 
         @Override
+        public boolean recordImageFailure(String eventId, String error, Instant nextAttemptAt) {
+            return t.around(() -> d.recordImageFailure(eventId, error, nextAttemptAt));
+        }
+
+        @Override
+        public boolean markImageSkipped(String eventId, String reason) {
+            return t.around(() -> d.markImageSkipped(eventId, reason));
+        }
+
+        @Override
         public boolean resetPoint(String eventId) {
             return t.around(() -> d.resetPoint(eventId));
         }

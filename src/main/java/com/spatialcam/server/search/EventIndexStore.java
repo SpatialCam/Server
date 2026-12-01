@@ -13,8 +13,9 @@ import java.util.List;
  *       (6-3 의 태그 수정만 예외 — 세대 번호로 보호, 아래).</li>
  *   <li><b>순서</b>: Qdrant 쓰기가 성공한 뒤에 {@link #markTextIndexed} / {@link #markImageIndexed}. 그래서 장부의 "인덱싱됨" 은
  *       Qdrant 에 실제로 있는 것보다 앞서지 않는다.</li>
- *   <li><b>한 처리 안에서 text 와 image 결과가 갈리면</b> 성공 기록을 먼저, 실패 기록({@link #recordFailure})을 나중에 쓴다.
- *       성공 기록은 backoff 를 지우므로, 반대 순서면 한쪽 성공이 다른 쪽 실패의 backoff 를 지운다.</li>
+ *   <li><b>text 와 image 의 실패 상태는 따로다</b>(V13): text = {@link #recordFailure}(attempts·next_attempt_at),
+ *       image = {@link #recordImageFailure}(image_attempts·image_next_attempt_at)·{@link #markImageSkipped}. 각 성공 기록은
+ *       자기 쪽 상태만 지운다 — 깨진 대표 프레임의 반복 실패·포기가 텍스트 재렌더링(이름 변경·태그 수정)을 막지 않게.</li>
  *   <li><b>프로필 version 은 렌더링 전에</b> 읽는다(camera_profile_versions). 렌더링 중 이름이 바뀌면 옛 version 이 기록돼 다음
  *       sweep(6-3, version 비교)이 다시 렌더링한다 — 렌더링 후에 읽으면 새 version 으로 옛 문장이 기록돼 영영 안 고쳐진다.</li>
  *   <li><b>포인트가 Qdrant 에 없다는 응답</b>(update_vectors 404 등 — Qdrant 볼륨 유실, 재구축, 6-3 숨김 해제)이면
@@ -57,17 +58,20 @@ public interface EventIndexStore {
      * @param textModel      그 문장을 임베딩한 모델 (없으면 null) — 같은 차원의 다른 모델로 바꾼 뒤 옛 벡터를 그대로 두지 않게
      * @param textGeneration 지금 문장 입력의 세대 — {@link #markTextIndexed} 에 그대로 돌려줄 값 (행이 없으면 0)
      * @param keyframeKey    대표 프레임 오브젝트 키 (없으면 null)
-     * @param attempts       지금까지 연속 실패 횟수 — 다음 backoff 계산용
+     * @param attempts       text 작업의 연속 실패 횟수 — 다음 backoff 계산용
+     * @param imageAttempts  image 작업의 연속 실패 횟수 — 다음 backoff 계산용
      */
     record Task(String eventId, String cameraId, int type, int classId, String episodeKey, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
-                String textHash, String textModel, long textGeneration, String keyframeKey, int attempts) {
+                String textHash, String textModel, long textGeneration, String keyframeKey, int attempts,
+                int imageAttempts) {
     }
 
     /**
-     * 지금 처리할 이벤트들. 인덱싱 대상 type(LOITERING / FALL / TRANSIT, rag_design 4절)만, backoff 가 끝난 것만, 포기하지
-     * 않은 것만(attempts &lt; maxAttempts), 최근 발생 순(실시간 이벤트가 밀린 재구축 작업 뒤에서 기다리지 않게).
-     * 장부 행이 없는 이벤트도 포함한다(backfill 없음).
+     * 지금 처리할 이벤트들. 인덱싱 대상 type(LOITERING / FALL / TRANSIT, rag_design 4절)만, 최근 발생 순(실시간 이벤트가 밀린
+     * 재구축 작업 뒤에서 기다리지 않게). 장부 행이 없는 이벤트도 포함한다(backfill 없음). text·image 할 일을 각자 판정한다:
+     * 그쪽 backoff 가 끝났고 포기하지 않았을 때만(attempts / image_attempts &lt; maxAttempts, image 는 skip 아님) needs 가 true —
+     * 둘 중 하나라도 true 인 이벤트만 나온다.
      *
      * @param now         backoff 기준 시각
      * @param limit       한 번에 가져올 최대 개수(배치)
@@ -92,7 +96,7 @@ public interface EventIndexStore {
     boolean markImageIndexed(String eventId, String imageModel, Instant at);
 
     /**
-     * 실패 기록: attempts 1 증가, 다음 시도 시각, 오류 요약. 성공한 상태(hash·indexed_at)는 건드리지 않는다.
+     * <b>text 작업</b>의 실패 기록: attempts 1 증가, 다음 시도 시각, 오류 요약. 성공한 상태(hash·indexed_at)와 image 상태는 건드리지 않는다.
      *
      * @param error         상태 코드·예외 클래스명만 (응답 본문 금지 — 위 계약). 제어 문자는 지우고 길이는 자른다
      * @param nextAttemptAt 이 시각 전에는 {@link #due} 에 나오지 않는다 (null 불가)
@@ -101,7 +105,24 @@ public interface EventIndexStore {
     boolean recordFailure(String eventId, String error, Instant nextAttemptAt);
 
     /**
-     * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태를 함께 비운다 → 다음 {@link #due} 에서
+     * <b>image 작업</b>의 실패 기록: image_attempts 1 증가, 다음 시도 시각, 오류 요약. text 상태는 건드리지 않는다.
+     * 같은 규칙: 이벤트 고유 실패(디코딩 불가·입력 거부)에만, 오류에는 상태 코드·예외 클래스명만.
+     *
+     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     */
+    boolean recordImageFailure(String eventId, String error, Instant nextAttemptAt);
+
+    /**
+     * 이미지 벡터를 만들지 않기로 확정(사유: 대표 프레임 오브젝트 없음, 디코딩 불가 등 — 다시 해도 같은 결과). 이후 due 의 image 할
+     * 일에서 빠진다. {@link #resetPoint}·{@link #resetAll} 만 되돌린다. 포인트 존재 판단에는 쓰지 않는다(벡터를 쓴 것이 아님).
+     *
+     * @param reason 짧은 사유(로그·장부용, 사용자 데이터 없음)
+     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     */
+    boolean markImageSkipped(String eventId, String reason);
+
+    /**
+     * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서
      * needsText·needsImage 가 다시 나오고 pointExists = false(upsert 로 다시 만든다). 세대 번호는 유지한다.
      *
      * @return 장부 행이 있었으면 true

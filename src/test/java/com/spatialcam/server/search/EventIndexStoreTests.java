@@ -222,18 +222,88 @@ class EventIndexStoreTests {
     }
 
     @Test
-    void failureAfterSuccessKeepsTheIndexedState() {
+    void imageFailureAfterTextSuccessKeepsTheIndexedState() {
         event("e-1", 2, T0.minusSeconds(10));
         clip("e-1", "keyframes/e-1.jpg");
         store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
 
-        store.recordFailure("e-1", "ImageDecode 422", T0.plusSeconds(30));         // 이미지 작업 실패
+        store.recordImageFailure("e-1", "ImageDecode 422", T0.plusSeconds(30));    // 이미지 작업 실패
 
+        assertThat(due(T0.plusSeconds(29), 10)).isEmpty();                         // image backoff 중, text 는 끝남
         Task left = due(T0.plusSeconds(30), 10).get(0);
         assertThat(left.needsText()).isFalse();
+        assertThat(left.needsImage()).isTrue();
         assertThat(left.pointExists()).isTrue();
         assertThat(left.textHash()).isEqualTo("hash-1");
-        assertThat(left.attempts()).isEqualTo(1);
+        assertThat(left.attempts()).isZero();
+        assertThat(left.imageAttempts()).isEqualTo(1);
+    }
+
+    /** V13: 이미지 실패·포기가 텍스트 작업(이름 변경·태그 수정 재렌더링)을 막지 않는다 — 반대도 마찬가지. */
+    @Test
+    void imageAndTextFailuresAreCountedApart() {
+        event("e-1", 2, T0.minusSeconds(10));
+        clip("e-1", "keyframes/e-1.jpg");
+        for (int i = 0; i < 5; i++) {
+            store.recordImageFailure("e-1", "ImageDecode 422", T0);                 // 이미지 포기(5회)
+        }
+
+        Task t = due(T0, 10).get(0);
+        assertThat(t.needsText()).isTrue();                                          // 텍스트는 그대로 할 일
+        assertThat(t.needsImage()).isFalse();
+        assertThat(t.attempts()).isZero();
+
+        store.markTextIndexed("e-1", "h", 0, "m", 0, T0);
+        assertThat(due(T0, 10)).isEmpty();                                           // 이미지는 포기, 텍스트는 끝
+        tagEdited("e-1");
+        assertThat(due(T0, 10)).extracting(Task::needsText, Task::needsImage)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple(true, false));  // 태그 수정은 텍스트만 되살림
+
+        // 반대: 텍스트 backoff 중에도 이미지는 할 일
+        event("e-2", 2, T0.minusSeconds(20));
+        clip("e-2", "keyframes/e-2.jpg");
+        store.recordFailure("e-2", "embedding 422", T0.plusSeconds(600));
+        Task e2 = due(T0, 10).stream().filter(x -> x.eventId().equals("e-2")).findFirst().orElseThrow();
+        assertThat(e2.needsText()).isFalse();
+        assertThat(e2.needsImage()).isTrue();
+    }
+
+    @Test
+    void eachSuccessClearsOnlyItsOwnFailureState() {
+        event("e-1", 2, T0.minusSeconds(10));
+        clip("e-1", "keyframes/e-1.jpg");
+        store.recordFailure("e-1", "text 422", T0.plusSeconds(60));
+        store.recordImageFailure("e-1", "image 422", T0.plusSeconds(60));
+
+        store.markImageIndexed("e-1", "clip-ko", T0);
+        assertThat(row("e-1")).containsEntry("image_attempts", 0).containsEntry("image_next_attempt_at", null)
+                .containsEntry("attempts", 1).containsEntry("last_error", "image 422");   // text 는 아직 실패 중 → 오류 유지
+
+        store.markTextIndexed("e-1", "h", 0, "m", 0, T0);
+        assertThat(row("e-1")).containsEntry("attempts", 0).containsEntry("last_error", null);   // 둘 다 성공 → 비움
+    }
+
+    @Test
+    void skippedImagesAreNotDueUntilThePointIsReset() {
+        event("e-1", 2, T0.minusSeconds(10));
+        clip("e-1", "keyframes/e-1.jpg");
+        store.markTextIndexed("e-1", "h", 0, "m", 0, T0);
+
+        assertThat(store.markImageSkipped("e-1", "keyframe-missing")).isTrue();
+
+        assertThat(due(T0, 10)).isEmpty();
+        assertThat(row("e-1")).containsEntry("image_skipped", "keyframe-missing").containsEntry("image_indexed_at", null);
+        assertThat(due(T0, 10)).isEmpty();
+        // skip 은 벡터를 쓴 것이 아니다 — 포인트 존재 판단은 text 기록으로만
+        tagEdited("e-1");
+        assertThat(due(T0, 10).get(0).pointExists()).isTrue();
+
+        store.resetPoint("e-1");
+        Task fresh = due(T0, 10).get(0);
+        assertThat(fresh.needsImage()).isTrue();
+        assertThat(row("e-1")).containsEntry("image_skipped", null);
+        assertThat(store.markImageSkipped("gone", "x")).isFalse();
+        assertThat(store.recordImageFailure("gone", "x", T0)).isFalse();
     }
 
     /** 리뷰 #4: Qdrant 에서 포인트가 사라졌으면 기록을 비워 upsert 로 다시 만든다(update_vectors 404 무한 backoff 방지). */
@@ -245,6 +315,7 @@ class EventIndexStoreTests {
         store.markImageIndexed("e-1", "clip-ko", T0);
         tagEdited("e-1");
         store.recordFailure("e-1", "QdrantNotFound 404", T0.plusSeconds(600));
+        store.recordImageFailure("e-1", "QdrantNotFound 404", T0.plusSeconds(600));
 
         assertThat(store.resetPoint("e-1")).isTrue();
 
@@ -254,6 +325,7 @@ class EventIndexStoreTests {
         assertThat(fresh.pointExists()).isFalse();
         assertThat(fresh.textHash()).isNull();
         assertThat(fresh.attempts()).isZero();
+        assertThat(fresh.imageAttempts()).isZero();
         assertThat(fresh.textGeneration()).isEqualTo(1);                           // 세대는 유지
         assertThat(row("e-1")).containsEntry("text_profile_version", null).containsEntry("text_model", null)
                 .containsEntry("image_model", null).containsEntry("last_error", null);
@@ -352,6 +424,7 @@ class EventIndexStoreTests {
         for (int i = 0; i < 5; i++) {
             store.recordFailure("e-2", "x", T0.plusSeconds(600));
         }
+        store.markImageSkipped("e-1", "decode-failed");
 
         assertThat(store.resetAll()).isEqualTo(2);
 
@@ -361,8 +434,10 @@ class EventIndexStoreTests {
             assertThat(t.needsText()).isTrue();
             assertThat(t.pointExists()).isFalse();
             assertThat(t.attempts()).isZero();
+            assertThat(t.imageAttempts()).isZero();
             assertThat(t.textModel()).isNull();
         });
+        assertThat(due.get(0).needsImage()).isTrue();                                 // skip 도 풀림
         assertThat(due.get(0).textGeneration()).isEqualTo(1);
     }
 
