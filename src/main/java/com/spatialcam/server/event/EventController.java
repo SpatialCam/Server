@@ -2,6 +2,7 @@ package com.spatialcam.server.event;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
@@ -16,6 +17,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.spatialcam.server.auth.CurrentUser;
+import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.common.NotFoundException;
 
 /**
  * 대시보드 이벤트 피드. USER 만, 내 카메라 것만. 이 클래스는 {@link EventFeedService} 만 안다.
@@ -24,8 +27,8 @@ import com.spatialcam.server.auth.CurrentUser;
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
  *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
  *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
- *   PATCH /api/events/{id}/tag {text}    설명 직접 수정(6-3 D) → 200 EventView. text null = 되돌리기. 남의 것·없음 404,
- *                                        사람 첫 감지 등 렌더링 대상이 아닌 종류·빈 문장·200자 초과 400
+ *   PATCH /api/events/{id}/tag {text}    설명 직접 수정(6-3 D) → 200 EventView. {"text": null} = 되돌리기. 남의 것·없음 404,
+ *                                        text 키 없음·문자열/null 아닌 값·사람 첫 감지 등 렌더링 대상이 아닌 종류·빈 문장·200자 초과 400
  * </pre>
  * 읽음 지점은 사용자당 하나라 기기 간에 공유된다 (폰에서 본 알림은 노트북에서도 읽음).
  *
@@ -83,9 +86,8 @@ public class EventController {
     public record UnreadCount(long count) {
     }
 
-    /** @param text 새 설명(정규화 뒤 1–200자), null 이면 템플릿 문장으로 되돌리기 */
-    public record TagRequest(String text) {
-    }
+    /** 요청 본문의 키 — {"text": "새 설명"} 또는 {"text": null}(되돌리기). */
+    static final String TAG_TEXT = "text";
 
     /**
      * 둘 중 하나 이상 (둘 다 오면 합친다).
@@ -113,14 +115,28 @@ public class EventController {
      * 임베딩한다(커밋 뒤 깨움 — 그 사이 검색은 옛 벡터).
      */
     @PatchMapping("/{eventId}/tag")
-    public EventView tag(Authentication auth, @PathVariable String eventId, @RequestBody(required = false) TagRequest req) {
-        if (req == null) {
-            throw new com.spatialcam.server.common.InvalidRequestException("body is required: {\"text\": \"…\"} or {\"text\": null}");
-        }
+    public EventView tag(Authentication auth, @PathVariable String eventId,
+                         @RequestBody(required = false) Map<String, Object> body) {
         long owner = CurrentUser.id(auth);
-        tags.setTag(owner, eventId, req.text());
+        tags.setTag(owner, eventId, tagText(body));
         return feed.byIds(owner, List.of(eventId)).stream().findFirst().map(EventView::from)
-                .orElseThrow(() -> new com.spatialcam.server.common.NotFoundException("event not found"));
+                .orElseThrow(() -> new NotFoundException("event not found"));
+    }
+
+    /**
+     * 검토 S-1: 되돌리기는 <b>명시적인</b> {"text": null} 만. 본문 없음·{}·키 오타({"txt": …})가 조용히 되돌리기(200)가 되면 사용자가
+     * 고친 설명을 실수로 잃는다. 문자열이 아닌 값(숫자·불리언·객체)도 문자열로 바꾸지 않고 400 — Map 으로 받아 키 유무와 값의 타입을
+     * 직접 본다(Jackson 의 문자열 강제 변환을 거치지 않게).
+     */
+    private static String tagText(Map<String, Object> body) {
+        if (body == null || !body.containsKey(TAG_TEXT)) {
+            throw new InvalidRequestException("body must be {\"text\": \"...\"} or {\"text\": null} to revert");
+        }
+        Object text = body.get(TAG_TEXT);
+        if (text != null && !(text instanceof String)) {
+            throw new InvalidRequestException("text must be a string or null");
+        }
+        return (String) text;
     }
 
     @PostMapping("/seen")

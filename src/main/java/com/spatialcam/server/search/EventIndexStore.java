@@ -35,11 +35,21 @@ import java.util.List;
  * (행이 없으면 세대 1 로 만든다), 워커는 {@link #due} 의 {@link Task#textGeneration()} 을 {@link #markTextIndexed} 에 그대로
  * 돌려준다. 세대가 다르면 기록하지 않고 false — 다음 sweep 이 새 태그로 다시 한다(Qdrant 쓰기는 멱등).
  *
- * <p><b>6-3 태그 수정이 할 일 (계약)</b>: 한 문장으로 {@code text_indexed_at = null, text_generation = text_generation + 1,
- * attempts = 0, next_attempt_at = null}(행이 없으면 세대 1 로 insert). attempts 를 되돌리는 이유: 입력이 바뀌었으니 예전
- * 실패(포기 포함)는 더 이상 근거가 아니다 — 사용자가 태그를 고치는 것이 포기된 이벤트의 복구 경로가 된다.
+ * <p><b>6-3 태그 수정이 할 일 (계약)</b>: 한 문장으로 {@code text_indexed_at = null, text_hash = null, text_generation =
+ * text_generation + 1, attempts = 0, next_attempt_at = null}(행이 없으면 세대 1 로 insert). attempts 를 되돌리는 이유: 입력이
+ * 바뀌었으니 예전 실패(포기 포함)는 더 이상 근거가 아니다 — 사용자가 태그를 고치는 것이 포기된 이벤트의 복구 경로가 된다.
+ * text_hash 를 비우는 이유(6-3 D 검토 M-1, ABA): 남기면 "B 를 Qdrant 에 쓴 뒤 장부 기록 전에 A 로 되돌림" 에서 다음 사이클이
+ * hash == H(A) 로 재임베딩을 건너뛰어 description A · 벡터 B 로 굳는다. 그래서 태그 수정 뒤에는 항상 다시 임베딩한다.
+ * (V10 SQL 주석의 "text_hash = 마지막으로 Qdrant 에 쓴 문장" 은 이제 "마지막으로 쓴 것으로 <b>확인된</b> 문장, 태그 수정 뒤엔 없음" 이다 —
+ * 마이그레이션 체크섬 때문에 SQL 주석은 고치지 않는다.)
+ *
+ * <p><b>실패 기록도 세대를 본다</b>(검토 S-2): {@link #recordFailure}·{@link #giveUpText}·{@link #postponeText} 는 그 실패를 낸
+ * 문장의 세대({@link Task#textGeneration()})일 때만 기록한다 — 옛 문장의 실패가 새 문장의 attempts·backoff 를 덮지 않게.
  */
 public interface EventIndexStore {
+
+    /** 실패 기록 오버로드에서 "세대 guard 없음" — 테스트·호환용. 워커는 항상 실제 세대를 넘긴다. */
+    long ANY_GENERATION = -1;
 
     /**
      * 할 일이 있는 이벤트 하나.
@@ -129,10 +139,17 @@ public interface EventIndexStore {
      * <b>text 작업</b>의 실패 기록: attempts 1 증가, 다음 시도 시각, 오류 요약. 성공한 상태(hash·indexed_at)와 image 상태는 건드리지 않는다.
      *
      * @param error         상태 코드·예외 클래스명만 (응답 본문 금지 — 위 계약). 제어 문자는 지우고 길이는 자른다
-     * @param nextAttemptAt 이 시각 전에는 {@link #due} 에 나오지 않는다 (null 불가)
-     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     * @param nextAttemptAt      이 시각 전에는 {@link #due} 에 나오지 않는다 (null 불가)
+     * @param expectedGeneration 실패한 문장 입력의 {@link Task#textGeneration()} — 그 사이 태그가 바뀌었으면 기록하지 않는다
+     *                           ({@link #ANY_GENERATION} = guard 없음)
+     * @return 기록했으면 true, 이벤트가 없거나 세대가 달라 건너뛰었으면 false
      */
-    boolean recordFailure(String eventId, String error, Instant nextAttemptAt);
+    boolean recordFailure(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
+
+    /** 세대 guard 없이 — 테스트·호환용. */
+    default boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
+        return recordFailure(eventId, error, nextAttemptAt, ANY_GENERATION);
+    }
 
     /**
      * <b>image 작업</b>의 실패 기록: image_attempts 1 증가, 다음 시도 시각, 오류 요약. text 상태는 건드리지 않는다.
@@ -166,8 +183,8 @@ public interface EventIndexStore {
     }
 
     /**
-     * 6-3 태그 수정(위 계약): 한 문장으로 text_indexed_at = null, text_generation + 1, attempts = 0, next_attempt_at = null(행이 없으면
-     * 세대 1 로 만든다). <b>워커 스레드가 아니라 요청 트랜잭션에서</b> 부르는 유일한 쓰기 — 렌더링 중이던 워커의 기록은 세대가 달라
+     * 6-3 태그 수정(위 계약): 한 문장으로 text_indexed_at = null, text_hash = null, text_generation + 1, attempts = 0,
+     * next_attempt_at = null(행이 없으면 세대 1 로 만든다). <b>워커 스레드가 아니라 요청 트랜잭션에서</b> 부르는 유일한 쓰기 — 렌더링 중이던 워커의 기록은 세대가 달라
      * 거부된다({@link #markTextIndexed}). 포기한 이벤트도 attempts 가 0 이 되어 다시 인덱싱된다(입력이 바뀌었으니 예전 실패는 근거가
      * 아니다).
      *
@@ -183,17 +200,29 @@ public interface EventIndexStore {
      * <p>포기 행은 attempts 가 상한이라 due 에 나오지 않는다 — 프로필 version·템플릿 버전(ko-3 등)이 바뀌어도 되살아나지 않고,
      * {@link #resetPoint}·{@link #resetAll}·태그 수정(attempts 를 0 으로)만 되살린다.
      *
-     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     * @param expectedGeneration 포기한 문장 입력의 세대 — 그 사이 태그가 바뀌었으면 기록하지 않는다(새 문장은 새로 시작)
+     * @return 기록했으면 true, 이벤트가 없거나 세대가 달라 건너뛰었으면 false
      */
-    boolean giveUpText(String eventId, String error, Instant nextAttemptAt);
+    boolean giveUpText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
+
+    /** 세대 guard 없이 — 테스트·호환용. */
+    default boolean giveUpText(String eventId, String error, Instant nextAttemptAt) {
+        return giveUpText(eventId, error, nextAttemptAt, ANY_GENERATION);
+    }
 
     /**
      * text 작업을 attempts 를 올리지 않고 미룬다(다음 시도 시각·오류만) — 포기하면서 옛 벡터를 지우려다 Qdrant 가 요청을 거부했을 때:
      * 포기를 기록하면 옛 벡터가 영영 남으므로 backoff 뒤 다시 지운다.
      *
-     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     * @param expectedGeneration 미룰 문장 입력의 세대 — 그 사이 태그가 바뀌었으면 기록하지 않는다(새 문장의 backoff 를 덮지 않게)
+     * @return 기록했으면 true, 이벤트가 없거나 세대가 달라 건너뛰었으면 false
      */
-    boolean postponeText(String eventId, String error, Instant nextAttemptAt);
+    boolean postponeText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
+
+    /** 세대 guard 없이 — 테스트·호환용. */
+    default boolean postponeText(String eventId, String error, Instant nextAttemptAt) {
+        return postponeText(eventId, error, nextAttemptAt, ANY_GENERATION);
+    }
 
     /**
      * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서

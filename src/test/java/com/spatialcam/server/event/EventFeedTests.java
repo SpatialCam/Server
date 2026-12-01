@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -24,6 +25,7 @@ import org.springframework.web.client.RestClient;
 
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.auth.AuthCookies;
 import com.spatialcam.server.clip.ClipRecord;
 import com.spatialcam.server.clip.ClipStore;
 import com.spatialcam.server.unknown.UnknownDetection;
@@ -419,9 +421,78 @@ class EventFeedTests {
         assertThat(tooLong.getStatusCode().value()).isEqualTo(400);
         assertThat(String.valueOf(tooLong.getBody())).doesNotContain("비밀비밀");
         assertThat(patchTag(alice, mine, "가".repeat(200)).getStatusCode().value()).isEqualTo(200);   // 경계
+        // 경계는 code point(= Postgres char_length): 이모지(보조 평면, UTF-16 2칸) 200개는 통과, 201개는 400
+        assertThat(patchTag(alice, mine, "😀".repeat(200)).getStatusCode().value()).isEqualTo(200);
+        assertThat(patchTag(alice, mine, "😀".repeat(201)).getStatusCode().value()).isEqualTo(400);
         assertThat(http.patch().uri("/api/events/" + mine + "/tag").header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
                 .contentType(MediaType.APPLICATION_JSON).retrieve().toBodilessEntity().getStatusCode().value())
                 .isEqualTo(400);                                                          // 본문 없음
+    }
+
+    /** 검토 S-1: 되돌리기는 명시적인 {"text": null} 만 — {}·키 오타·문자열이 아닌 값은 400 이고 수정본을 건드리지 않는다. */
+    @Test
+    void onlyAnExplicitNullTextReverts() {
+        String fall = event(cameraA, FALL, base, null, null);
+        Object template = itemOf(alice, fall).get("description");
+        assertThat(patchTag(alice, fall, "지키고 싶은 설명").getStatusCode().value()).isEqualTo(200);
+
+        for (Object body : List.of(Map.of(), Map.of("txt", "오타"), Map.of("text", 123), Map.of("text", true),
+                Map.of("text", Map.of("nested", "x")), Map.of("text", List.of("a")))) {
+            assertThat(patchBody(alice, fall, body).getStatusCode().value()).as("body %s", body).isEqualTo(400);
+        }
+        assertThat(itemOf(alice, fall)).containsEntry("description", "지키고 싶은 설명");   // 그대로
+
+        assertThat(patchTag(alice, fall, null).getStatusCode().value()).isEqualTo(200);    // 명시적 null 만 되돌린다
+        assertThat(itemOf(alice, fall)).containsEntry("description", template);
+    }
+
+    /**
+     * 검토 nit(= 중복 요청 계획 B1): 바뀐 게 없는 수정(같은 문장 다시 저장, 수정본이 없는데 되돌리기)은 200 + 같은 응답이지만 장부 세대·
+     * 워커 깨우기·SSE·감사 로그를 건너뛴다 — 연타가 재색인·재조회를 부르지 않게.
+     */
+    @Test
+    void unchangedTagEditsAreNoOps(CapturedOutput output) {
+        String fall = event(cameraA, FALL, base, null, null);
+        assertThat(patchTag(alice, fall, null).getStatusCode().value()).isEqualTo(200);    // 수정본 없음 → no-op
+        assertThat(jdbc.sql("select count(*) from event_index where event_id = ?").param(fall)
+                .query(Integer.class).single()).isZero();
+        assertThat(output).doesNotContain("event tag reverted for event " + fall);
+
+        assertThat(patchTag(alice, fall, "같은 문장").getStatusCode().value()).isEqualTo(200);
+        ResponseEntity<Map> again = patchTag(alice, fall, " 같은 문장 ");                    // 정규화하면 같다
+        assertThat(again.getStatusCode().value()).isEqualTo(200);
+        assertThat(again.getBody()).containsEntry("description", "같은 문장");
+        assertThat(jdbc.sql("select text_generation from event_index where event_id = ?").param(fall)
+                .query(Long.class).single()).isEqualTo(1L);                               // 두 번째는 세대 그대로
+        assertThat(output.getOut().split("event tag set for event " + fall, -1)).hasSize(2);   // 감사 로그 1번
+
+        assertThat(patchTag(alice, fall, "다른 문장").getStatusCode().value()).isEqualTo(200);
+        assertThat(jdbc.sql("select text_generation from event_index where event_id = ?").param(fall)
+                .query(Long.class).single()).isEqualTo(2L);
+    }
+
+    /** 운영자는 얼굴·이름 데이터에 접근하지 않는다(USER 전용, 다른 /api/events 와 같은 규칙). 쿠키 인증이면 CSRF 토큰 필요. */
+    @Test
+    void tagEditsNeedAUserAndTheCsrfTokenWithCookies() {
+        String fall = event(cameraA, FALL, base, null, null);
+        String admin = login("admin", ADMIN_PASSWORD);
+        assertThat(patchTag(admin, fall, "운영자").getStatusCode().value()).isEqualTo(403);
+
+        String cookie = AuthCookies.NAME + "=" + cookieValue(http.post().uri("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("username", aliceName, "password", PASSWORD))
+                .retrieve().toEntity(Map.class), AuthCookies.NAME);
+        String xsrf = cookieValue(http.get().uri("/api/auth/me").header(HttpHeaders.COOKIE, cookie)
+                .retrieve().toEntity(Map.class), "XSRF-TOKEN");
+        int without = http.patch().uri("/api/events/" + fall + "/tag").header(HttpHeaders.COOKIE, cookie)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("text", "쿠키만"))
+                .retrieve().toBodilessEntity().getStatusCode().value();
+        int with = http.patch().uri("/api/events/" + fall + "/tag").header(HttpHeaders.COOKIE, cookie + "; XSRF-TOKEN=" + xsrf)
+                .header("X-XSRF-TOKEN", xsrf).contentType(MediaType.APPLICATION_JSON).body(Map.of("text", "토큰 있음"))
+                .retrieve().toBodilessEntity().getStatusCode().value();
+
+        assertThat(without).isEqualTo(403);
+        assertThat(with).isEqualTo(200);
+        assertThat(itemOf(alice, fall)).containsEntry("description", "토큰 있음");
     }
 
     /** 태그 수정은 포기한 이벤트도 되살린다(입력이 바뀌었으니 예전 실패는 근거가 아니다). */
@@ -746,10 +817,23 @@ class EventFeedTests {
 
     @SuppressWarnings("rawtypes")
     private ResponseEntity<Map> patchTag(String token, String eventId, String text) {
-        java.util.Map<String, Object> body = new java.util.HashMap<>();
-        body.put("text", text);
+        Map<String, Object> body = new HashMap<>();
+        body.put("text", text);   // null 도 키째 보낸다(되돌리기)
+        return patchBody(token, eventId, body);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private ResponseEntity<Map> patchBody(String token, String eventId, Object body) {
         return http.patch().uri("/api/events/" + eventId + "/tag").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
                 .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toEntity(Map.class);
+    }
+
+    private static String cookieValue(ResponseEntity<?> res, String name) {
+        String c = res.getHeaders().getOrEmpty(HttpHeaders.SET_COOKIE).stream()
+                .filter(s -> s.startsWith(name + "=")).findFirst()
+                .orElseThrow(() -> new AssertionError("no Set-Cookie " + name));
+        int semi = c.indexOf(';');
+        return c.substring(name.length() + 1, semi < 0 ? c.length() : semi);
     }
 
     private long userId(String username) {

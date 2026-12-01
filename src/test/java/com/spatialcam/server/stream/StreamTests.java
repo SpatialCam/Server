@@ -262,6 +262,9 @@ class StreamTests {
             assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
             assertThat(jdbc.sql("select count(*) from event_tag_overrides where event_id = ?").param(eventId)
                     .query(Integer.class).single()).isZero();
+            // 장부 쓰기도 같은 트랜잭션이라 함께 롤백 — 세대가 오르지 않았다
+            assertThat(jdbc.sql("select coalesce(max(text_generation), 0) from event_index where event_id = ?").param(eventId)
+                    .query(Long.class).single()).isZero();
         }
     }
 

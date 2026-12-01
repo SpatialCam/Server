@@ -158,6 +158,15 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 last_error            = case when event_index.attempts = 0 then null else event_index.last_error end
             """.formatted(SOURCE);
 
+    /**
+     * text 실패 기록 3종(FAILURE·GIVE_UP_TEXT·POSTPONE_TEXT)의 세대 guard(6-3 D 검토 S-2): 그 실패를 낸 문장의 세대일 때만 기록한다 —
+     * 실패를 처리하는 사이 태그가 바뀌었으면 옛 문장의 실패가 새 문장의 attempts·backoff 를 덮지 않게(0행 → false). 행이 없으면
+     * 세대 0 이므로 기대 세대가 0 일 때만 insert 가 의미가 있다(그 사이 태그 수정이 행을 만들었으면 conflict → guard 에서 걸린다).
+     * {@link #ANY_GENERATION} 이면 guard 없음(테스트·호환용 오버로드).
+     */
+    private static final String TEXT_GENERATION_GUARD =
+            " where cast(:generation as bigint) < 0 or event_index.text_generation = cast(:generation as bigint)";
+
     private static final String FAILURE = """
             insert into event_index (event_id, attempts, next_attempt_at, last_error)
             select :eventId, 1, :next, :error
@@ -166,7 +175,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 attempts        = event_index.attempts + 1,
                 next_attempt_at = excluded.next_attempt_at,
                 last_error      = excluded.last_error
-            """;
+            """ + TEXT_GENERATION_GUARD;
 
     /** text·image 기록을 같이 비운다 — CHECK(인덱싱됨 ⇒ hash/version/model)를 지키도록 indexed_at 과 근거 컬럼을 함께. */
     private static final String RESET = """
@@ -202,15 +211,22 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 text_model           = null,
                 text_indexed_at      = null,
                 text_render_version  = null
-            """;
+            """ + TEXT_GENERATION_GUARD;
 
-    /** 6-3 태그 수정 계약(EventIndexStore 클래스 설명) — text_hash 는 남긴다(새 문장의 hash 와 달라 재임베딩된다). */
+    /**
+     * 6-3 태그 수정 계약(EventIndexStore 클래스 설명). <b>text_hash 도 비운다</b>(6-3 D 검토 M-1, ABA): hash 를 남기면 워커가 새 문장
+     * B 를 Qdrant 에 쓴 뒤 장부 기록 전에 A 로 되돌린 경우(또는 Qdrant timeout 뒤 backoff, C→B→C), 다음 사이클이 "hash == H(A)" 로
+     * 재임베딩을 건너뛰어 description 은 A 인데 벡터는 B 로 굳는다. hash 를 비우면 다음 사이클은 반드시 다시 임베딩한다.
+     * 포인트 존재 판단(text_hash ∨ image_indexed_at)에서 text 쪽이 빠지므로 이미지가 없으면 upsert 로 포인트를 다시 쓴다 — 그 포인트에는
+     * text 벡터뿐이라 잃는 것이 없다. CHECK(인덱싱됨 ⇒ hash·version·model)는 text_indexed_at 을 함께 비우므로 지켜진다.
+     */
     private static final String TAG_EDITED = """
             insert into event_index (event_id, text_generation)
             select :eventId, 1
             where exists (select 1 from events where event_id = :eventId)
             on conflict (event_id) do update set
                 text_indexed_at = null,
+                text_hash       = null,
                 text_generation = event_index.text_generation + 1,
                 attempts        = 0,
                 next_attempt_at = null
@@ -223,7 +239,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
             on conflict (event_id) do update set
                 next_attempt_at = excluded.next_attempt_at,
                 last_error      = excluded.last_error
-            """;
+            """ + TEXT_GENERATION_GUARD;
 
     private final JdbcClient jdbc;
 
@@ -287,13 +303,8 @@ public class JdbcEventIndexStore implements EventIndexStore {
     }
 
     @Override
-    public boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
-        return jdbc.sql(FAILURE)
-                .param("eventId", Objects.requireNonNull(eventId, "eventId"))
-                .param("next", timestamp(Objects.requireNonNull(nextAttemptAt, "nextAttemptAt")),
-                        Types.TIMESTAMP_WITH_TIMEZONE)
-                .param("error", sanitize(error), Types.VARCHAR)
-                .update() == 1;
+    public boolean recordFailure(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+        return failureLike(FAILURE, eventId, error, nextAttemptAt, expectedGeneration);
     }
 
     @Override
@@ -322,21 +333,22 @@ public class JdbcEventIndexStore implements EventIndexStore {
     }
 
     @Override
-    public boolean giveUpText(String eventId, String error, Instant nextAttemptAt) {
-        return failureLike(GIVE_UP_TEXT, eventId, error, nextAttemptAt);
+    public boolean giveUpText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+        return failureLike(GIVE_UP_TEXT, eventId, error, nextAttemptAt, expectedGeneration);
     }
 
     @Override
-    public boolean postponeText(String eventId, String error, Instant nextAttemptAt) {
-        return failureLike(POSTPONE_TEXT, eventId, error, nextAttemptAt);
+    public boolean postponeText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+        return failureLike(POSTPONE_TEXT, eventId, error, nextAttemptAt, expectedGeneration);
     }
 
-    private boolean failureLike(String sql, String eventId, String error, Instant nextAttemptAt) {
+    private boolean failureLike(String sql, String eventId, String error, Instant nextAttemptAt, long generation) {
         return jdbc.sql(sql)
                 .param("eventId", Objects.requireNonNull(eventId, "eventId"))
                 .param("next", timestamp(Objects.requireNonNull(nextAttemptAt, "nextAttemptAt")),
                         Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("error", sanitize(error), Types.VARCHAR)
+                .param("generation", generation)
                 .update() == 1;
     }
 

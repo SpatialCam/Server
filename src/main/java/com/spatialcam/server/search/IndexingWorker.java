@@ -864,7 +864,7 @@ public class IndexingWorker implements SmartLifecycle {
         int attempts = task.attempts() + 1;
         Instant next = clock.instant().plus(backoff(attempts));
         if (attempts < properties.maxAttempts()) {
-            if (ledger.recordFailure(task.eventId(), error, next)) {
+            if (ledger.recordFailure(task.eventId(), error, next, task.textGeneration())) {
                 ledgerChanges++;
             }
             return;
@@ -886,12 +886,14 @@ public class IndexingWorker implements SmartLifecycle {
                 log.warn("RAG indexing could not drop the old text vector of event {} ({}), retrying with backoff",
                         task.eventId(), e.getMessage());
             }
-            if (ledger.postponeText(task.eventId(), "drop failed: " + e.getMessage(), next)) {
+            if (ledger.postponeText(task.eventId(), "drop failed: " + e.getMessage(), next, task.textGeneration())) {
                 ledgerChanges++;
             }
             return;
         }
-        if (ledger.giveUpText(task.eventId(), error, next)) {   // 실패 기록 + text 기록 비우기, 한 문장
+        // 실패 기록 + text 기록 비우기, 한 문장. 그 사이 태그가 바뀌었으면(세대 불일치) 기록하지 않는다 — 지운 벡터는 새 문장이
+        // 다시 만든다(태그 수정이 text_hash 를 비워 포인트 존재 판단도 그에 맞다)
+        if (ledger.giveUpText(task.eventId(), error, next, task.textGeneration())) {
             ledgerChanges++;
         }
         dropWarned.remove(task.eventId());

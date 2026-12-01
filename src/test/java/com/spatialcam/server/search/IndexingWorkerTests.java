@@ -199,6 +199,46 @@ class IndexingWorkerTests {
                 .containsEntry("text_generation", 2L);
     }
 
+    /**
+     * 6-3 D 검토 M-1 (ABA): 새 문장 B 를 Qdrant 에 쓴 뒤 장부 기록 전에 A 로 되돌리면, 다음 사이클은 A 로 다시 임베딩해야 한다.
+     * 태그 수정이 text_hash 를 남겼다면 "hash == H(A)" 로 생략돼 description A · 벡터 B 로 굳었다.
+     */
+    @Test
+    void revertingToAnEarlierSentenceWhileIndexingConvergesToThatSentence() {
+        String fall = save(fall("unknown-1"));
+        worker.cycle();
+        setOverride(fall, "할머니가 소파에서 미끄러졌다");                // A
+        tagEdited(fall);
+        worker.cycle();
+        float[] vectorA = qdrant.retrieve(fall).orElseThrow().vectors().get("text");
+
+        setOverride(fall, "강아지가 소파 위로 뛰어올랐다");               // B
+        tagEdited(fall);
+        TrackedLedger tracked = (TrackedLedger) ledger;
+        tracked.beforeMarkText = id -> {                             // B 를 Qdrant 에 쓴 뒤, 장부 기록 전에 A 로 되돌림
+            tracked.beforeMarkText = null;
+            setOverride(id, "할머니가 소파에서 미끄러졌다");
+            tagEdited(id);
+        };
+        worker.cycle();
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isNotEqualTo(vectorA);   // 지금은 B
+        assertThat(ledgerRow(fall)).containsEntry("text_indexed_at", null).containsEntry("text_hash", null);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isEqualTo(vectorA);      // A 로 수렴
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", KoreanSentenceRenderer.hash("할머니가 소파에서 미끄러졌다"))
+                .containsEntry("text_generation", 3L);
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    private void setOverride(String eventId, String text) {
+        db.sql("""
+                        insert into event_tag_overrides (event_id, text) values (:id, :text)
+                        on conflict (event_id) do update set text = excluded.text
+                        """).param("id", eventId).param("text", text).update();
+    }
+
     @Test
     void aTagEditRevivesAGivenUpEvent() {
         String fall = save(fall("unknown-1"));
@@ -864,8 +904,7 @@ class IndexingWorkerTests {
         String b = save(transit());
         worker.cycle();
 
-        tagEdited(a);                                               // 6-3 흉내: 문장(수정본 테이블 없음)은 그대로
-        tagEdited(b);
+        bumpVersion();                                              // 다시 렌더링(이름 변경 경로) — 문장은 그대로
         assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
         assertThat(embedder.passageCalls.get()).isEqualTo(1);       // hash·모델이 같아 재임베딩 생략
         assertThat(indexedCount()).isEqualTo(2);
@@ -887,7 +926,7 @@ class IndexingWorkerTests {
         embedder.textModel = "fake-text-2";                         // 같은 4d, 다른 모델 — 재시작
         status = new RagStatus();
         worker = newWorker(Duration.ofMinutes(5), 32);
-        tagEdited(a);
+        bumpVersion();                                              // 다시 렌더링 — 문장·hash 는 그대로(태그 수정은 hash 를 비워 이 검사를 못 함)
 
         assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
         assertThat(embedder.passageCalls.get()).isEqualTo(2);
@@ -1723,13 +1762,9 @@ class IndexingWorkerTests {
     }
 
     /** 6-3 태그 수정 계약(포트 javadoc). */
+    /** 6-3 태그 수정의 장부 쓰기(요청 트랜잭션에서 하는 것) — 실제 구현을 추적 없이 부른다(워커 호출 수·스레드 계측에 안 섞이게). */
     private void tagEdited(String eventId) {
-        db.sql("""
-                        insert into event_index (event_id, text_generation) values (:id, 1)
-                        on conflict (event_id) do update set
-                            text_indexed_at = null, text_generation = event_index.text_generation + 1,
-                            attempts = 0, next_attempt_at = null
-                        """).param("id", eventId).update();
+        new JdbcEventIndexStore(db).tagEdited(eventId);
     }
 
     private long pointCount() {
@@ -1814,9 +1849,16 @@ class IndexingWorkerTests {
             return t.around(() -> d.due(now, textLimit, imageLimit, maxAttempts, withImage));
         }
 
+        /** markTextIndexed 직전(= Qdrant 쓰기 뒤, 장부 기록 전)에 한 번 부른다 — ABA 재현용(검토 M-1). */
+        volatile Consumer<String> beforeMarkText;
+
         @Override
         public boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel,
                                        long expectedGeneration, Instant at) {
+            Consumer<String> hook = beforeMarkText;
+            if (hook != null) {
+                hook.accept(eventId);
+            }
             return t.around(() -> d.markTextIndexed(eventId, textHash, profileVersion, textModel, expectedGeneration, at));
         }
 
@@ -1826,8 +1868,8 @@ class IndexingWorkerTests {
         }
 
         @Override
-        public boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
-            return t.around(() -> d.recordFailure(eventId, error, nextAttemptAt));
+        public boolean recordFailure(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+            return t.around(() -> d.recordFailure(eventId, error, nextAttemptAt, expectedGeneration));
         }
 
         @Override
@@ -1851,13 +1893,13 @@ class IndexingWorkerTests {
         }
 
         @Override
-        public boolean giveUpText(String eventId, String error, Instant nextAttemptAt) {
-            return t.around(() -> d.giveUpText(eventId, error, nextAttemptAt));
+        public boolean giveUpText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+            return t.around(() -> d.giveUpText(eventId, error, nextAttemptAt, expectedGeneration));
         }
 
         @Override
-        public boolean postponeText(String eventId, String error, Instant nextAttemptAt) {
-            return t.around(() -> d.postponeText(eventId, error, nextAttemptAt));
+        public boolean postponeText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+            return t.around(() -> d.postponeText(eventId, error, nextAttemptAt, expectedGeneration));
         }
 
         @Override

@@ -155,18 +155,54 @@ class EventIndexStoreTests {
         assertThat(row("e-1").get("image_indexed_at")).isNotNull();   // image 기록은 그대로
     }
 
+    /**
+     * 6-3 D 검토 M-1: 태그 수정은 text_hash 도 비운다 → 다음 렌더링 결과가 예전 hash 와 같아도 재임베딩 생략이 일어나지 않는다(ABA).
+     * 이미지 벡터가 없으면 포인트 존재 판단에서 빠져 upsert(그 포인트엔 text 뿐이라 잃는 것 없음), 있으면 update_vectors 그대로.
+     */
     @Test
-    void invalidatedTextIsDueAgainOnTheExistingPoint() {
+    void aTagEditClearsTheTextHashSoTheNextRenderIsReembedded() {
         event("e-1", 2, T0.minusSeconds(10));
         store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
 
-        tagEdited("e-1");                               // 6-3 태그 수정이 할 일 (지금은 SQL 로 흉내)
+        assertThat(store.tagEdited("e-1")).isTrue();
 
         Task again = due(T0, 10).get(0);
         assertThat(again.needsText()).isTrue();
-        assertThat(again.pointExists()).isTrue();       // hash 는 남아 있다 → update_vectors
-        assertThat(again.textHash()).isEqualTo("hash-1");
+        assertThat(again.textHash()).isNull();
+        assertThat(again.pointExists()).isFalse();      // text 뿐인 포인트 → upsert
         assertThat(again.textGeneration()).isEqualTo(1);
+        assertThat(again.textModel()).isEqualTo("e5-small");
+
+        event("e-2", 2, T0.minusSeconds(20));
+        clip("e-2", "keyframes/e-2.jpg");
+        store.markTextIndexed("e-2", "hash-2", 0, "e5-small", 0, T0);
+        store.markImageIndexed("e-2", "clip", T0);
+        store.tagEdited("e-2");
+        Task withImage = due(T0, 10).stream().filter(t -> t.eventId().equals("e-2")).findFirst().orElseThrow();
+        assertThat(withImage.textHash()).isNull();
+        assertThat(withImage.pointExists()).isTrue();   // 이미지 벡터가 있다 → update_vectors(frame 보존)
+    }
+
+    /** 검토 S-2: text 실패 기록 3종은 그 실패를 낸 세대일 때만 — 옛 문장의 실패가 새 문장의 attempts·backoff·hash 를 덮지 않는다. */
+    @Test
+    void textFailureWritesFromAStaleGenerationAreIgnored() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, T0);
+        assertThat(due(T0, 10)).isEmpty();                                   // 인덱싱됨
+        store.tagEdited("e-1");                                              // 세대 1 (워커는 세대 0 의 실패를 처리 중이었다)
+
+        assertThat(store.recordFailure("e-1", "text 422", T0.plusSeconds(600), 0)).isFalse();
+        assertThat(store.postponeText("e-1", "drop failed", T0.plusSeconds(600), 0)).isFalse();
+        assertThat(store.giveUpText("e-1", "text 422", T0.plusSeconds(600), 0)).isFalse();
+        assertThat(row("e-1")).containsEntry("attempts", 0).containsEntry("next_attempt_at", null)
+                .containsEntry("last_error", null).containsEntry("text_model", "e5-small");
+        assertThat(due(T0, 10)).extracting(Task::needsText).containsExactly(true);   // 새 문장은 바로 할 일
+
+        assertThat(store.recordFailure("e-1", "text 422", T0.plusSeconds(600), 1)).isTrue();   // 맞는 세대는 기록
+        assertThat(row("e-1")).containsEntry("attempts", 1);
+        assertThat(store.postponeText("e-1", "drop failed", T0.plusSeconds(700), 1)).isTrue();
+        assertThat(store.giveUpText("e-1", "text 422", T0.plusSeconds(800), 1)).isTrue();
+        assertThat(row("e-1")).containsEntry("attempts", 2).containsEntry("text_model", null);
     }
 
     /** 리뷰 #2: 렌더링 중 태그가 고쳐지면 워커의 옛 결과가 "인덱싱됨" 으로 덮지 못한다. */
@@ -183,7 +219,7 @@ class EventIndexStoreTests {
         Task again = due(T0, 10).get(0);
         assertThat(again.needsText()).isTrue();
         assertThat(again.textGeneration()).isEqualTo(2);
-        assertThat(row("e-1")).containsEntry("text_hash", "hash-1");    // 옛 결과로 바뀌지 않음
+        assertThat(row("e-1")).containsEntry("text_hash", null);        // 옛 결과(hash-old)로 바뀌지 않음 — 태그 수정이 비운 그대로
 
         assertThat(store.markTextIndexed("e-1", "hash-2", 0, "e5-small", again.textGeneration(), T0)).isTrue();
         assertThat(due(T0, 10)).isEmpty();
@@ -296,9 +332,9 @@ class EventIndexStoreTests {
         assertThat(due(T0, 10)).isEmpty();
         assertThat(row("e-1")).containsEntry("image_skipped", "keyframe-missing").containsEntry("image_indexed_at", null);
         assertThat(due(T0, 10)).isEmpty();
-        // skip 은 벡터를 쓴 것이 아니다 — 포인트 존재 판단은 text 기록으로만
-        tagEdited("e-1");
-        assertThat(due(T0, 10).get(0).pointExists()).isTrue();
+        // skip 은 벡터를 쓴 것이 아니다 — 포인트 존재 판단은 text 기록(hash)·image 기록으로만
+        tagEdited("e-1");                                                    // text_hash 도 비운다(M-1)
+        assertThat(due(T0, 10).get(0).pointExists()).isFalse();              // skip 이 "있음" 으로 세어졌다면 true
 
         store.resetPoint("e-1");
         Task fresh = due(T0, 10).get(0);
@@ -627,18 +663,9 @@ class EventIndexStoreTests {
         return store.due(now, limit, 5, true);
     }
 
-    /** 6-3 태그 수정이 할 일(포트 계약): text 무효화 + 세대 +1 + 실패 초기화, 행이 없으면 세대 1 로 만든다. */
+    /** 6-3 태그 수정(포트 계약): 실제 구현 — text 무효화(hash 포함) + 세대 +1 + 실패 초기화, 행이 없으면 세대 1 로 만든다. */
     private void tagEdited(String eventId) {
-        db.sql("""
-                        insert into event_index (event_id, text_generation) values (:id, 1)
-                        on conflict (event_id) do update set
-                            text_indexed_at = null,
-                            text_generation = event_index.text_generation + 1,
-                            attempts        = 0,
-                            next_attempt_at = null
-                        """)
-                .param("id", eventId)
-                .update();
+        store.tagEdited(eventId);
     }
 
     private void event(String id, int type, Instant wallTime) {
