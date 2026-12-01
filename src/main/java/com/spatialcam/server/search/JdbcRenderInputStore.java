@@ -44,9 +44,11 @@ public class JdbcRenderInputStore implements RenderInputStore {
                    %1$s as local_id,
                    case when who.deleted then null else who.profile_id end as profile_id,
                    who.name,
-                   coalesce(v.version, 0) as profile_version
+                   coalesce(v.version, 0) as profile_version,
+                   t.text as tag_override
             from events e
             left join camera_profile_versions v on v.camera_id = e.camera_id
+            left join event_tag_overrides t on t.event_id = e.event_id
             %2$s
             where e.event_id in (:ids)
             """.formatted(
@@ -103,7 +105,8 @@ public class JdbcRenderInputStore implements RenderInputStore {
                         rs.getString("transit_end"),
                         new Party(rs.getInt("class_id"), rs.getString("profile_id"), rs.getString("name"),
                                 rs.getString("local_id")),
-                        rs.getLong("profile_version"))))
+                        rs.getLong("profile_version"),
+                        rs.getString("tag_override"))))
                 .list();
         if (rows.isEmpty()) {
             return Map.of();
@@ -129,7 +132,7 @@ public class JdbcRenderInputStore implements RenderInputStore {
                     phase == RenderInput.Phase.ENDED && e.tag() != null && e.tag().contains(OBSERVATION_CUT_TAG),
                     e.type() == KoreanSentenceRenderer.TYPE_TRANSIT ? transitEnd(e.transitEnd()) : null,
                     e.subject(), companions.getOrDefault(id, List.of()), e.profileVersion(),
-                    places.getOrDefault(id, List.of())));
+                    places.getOrDefault(id, List.of()), e.tagOverride()));
         });
         return out;
     }
@@ -163,6 +166,6 @@ public class JdbcRenderInputStore implements RenderInputStore {
     }
 
     private record EventRow(String cameraId, int type, String tag, String phase, String dwellSec, String transitEnd,
-                            Party subject, long profileVersion) {
+                            Party subject, long profileVersion, String tagOverride) {
     }
 }

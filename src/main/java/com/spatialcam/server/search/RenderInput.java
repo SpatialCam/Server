@@ -23,14 +23,24 @@ import java.util.List;
  *                       읽는다 → 렌더링 중 이름이 바뀌면 옛 version 이 기록돼 다음 비교에서 다시 렌더링된다
  * @param places         주체의 가구 기준 위치(event_places, 엣지가 확실한 순 — ordinal 순). 박스는 읽지 않는다(V14 메모: 좌표 범위
  *                       미검사 — 문장에는 관계만 쓴다). 없으면 빈 목록
+ * @param tagOverride    사용자가 고친 설명(event_tag_overrides, 6-3 D) — 있으면 템플릿 대신 이 문장. 없으면 null
  */
 public record RenderInput(String eventId, String cameraId, int type,
                           Phase phase, Double dwellSec, boolean observationCut, TransitEnd transitEnd,
-                          Party subject, List<Party> companions, long profileVersion, List<Place> places) {
+                          Party subject, List<Party> companions, long profileVersion, List<Place> places,
+                          String tagOverride) {
 
     public RenderInput {
         companions = List.copyOf(companions);
         places = places == null ? List.of() : List.copyOf(places);
+    }
+
+    /** 수정본 없이. */
+    public RenderInput(String eventId, String cameraId, int type, Phase phase, Double dwellSec, boolean observationCut,
+                       TransitEnd transitEnd, Party subject, List<Party> companions, long profileVersion,
+                       List<Place> places) {
+        this(eventId, cameraId, type, phase, dwellSec, observationCut, transitEnd, subject, companions, profileVersion,
+                places, null);
     }
 
     /** 가구 위치 없이. */
@@ -53,7 +63,7 @@ public record RenderInput(String eventId, String cameraId, int type,
     public String toString() {
         return "RenderInput[eventId=" + eventId + ", type=" + type + ", phase=" + phase + ", transitEnd=" + transitEnd
                 + ", subject=" + subject + ", companions=" + companions.size() + ", places=" + places.size()
-                + ", profileVersion=" + profileVersion + "]";
+                + ", tagOverride=" + (tagOverride != null) + ", profileVersion=" + profileVersion + "]";
     }
 
     public enum Phase { STARTED, ENDED }

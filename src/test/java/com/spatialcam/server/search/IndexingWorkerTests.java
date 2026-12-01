@@ -179,6 +179,46 @@ class IndexingWorkerTests {
         assertThat(profileVersion(named)).isEqualTo(version);
     }
 
+    /** 6-3 D: 설명 수정본 → 그 문장으로 재임베딩(세대 기록), 되돌리면 템플릿으로. 포기한 이벤트도 수정으로 되살아난다. */
+    @Test
+    void aTagOverrideIsEmbeddedAndCanBeReverted() {
+        String fall = save(fall("unknown-1"));
+        worker.cycle();
+        db.sql("insert into event_tag_overrides (event_id, text) values (:id, '할머니가 소파에서 미끄러졌다')")
+                .param("id", fall).update();
+        ledger.tagEdited(fall);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", KoreanSentenceRenderer.hash("할머니가 소파에서 미끄러졌다"))
+                .containsEntry("text_generation", 1L);
+
+        db.sql("delete from event_tag_overrides where event_id = :id").param("id", fall).update();
+        ledger.tagEdited(fall);
+        worker.cycle();
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", KoreanSentenceRenderer.hash("등록되지 않은 사람이 넘어졌다."))
+                .containsEntry("text_generation", 2L);
+    }
+
+    @Test
+    void aTagEditRevivesAGivenUpEvent() {
+        String fall = save(fall("unknown-1"));
+        embedder.failWhen.put("등록되지 않은 사람이 넘어졌다", http("embedding", 422));
+        for (int i = 0; i < 5; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 5);
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+
+        db.sql("insert into event_tag_overrides (event_id, text) values (:id, '고친 문장')").param("id", fall).update();
+        ledger.tagEdited(fall);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 0)
+                .containsEntry("text_hash", KoreanSentenceRenderer.hash("고친 문장"));
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsKey("text");
+    }
+
     /** 6-3 C 검토 S-2: 다시 렌더링을 포기하면 옛 문장(지운·바뀐 이름)의 text 벡터를 지운다 — 이미지 벡터가 없으면 포인트째. */
     @Test
     void givingUpAReRenderDropsTheOldTextPoint() {
@@ -1803,6 +1843,11 @@ class IndexingWorkerTests {
         @Override
         public boolean resetPoint(String eventId) {
             return t.around(() -> d.resetPoint(eventId));
+        }
+
+        @Override
+        public boolean tagEdited(String eventId) {
+            return t.around(() -> d.tagEdited(eventId));
         }
 
         @Override

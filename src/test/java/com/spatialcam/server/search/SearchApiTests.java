@@ -689,6 +689,27 @@ class SearchApiTests {
         assertThat(awaitHashChange(fall, renamed)).isEqualTo(KoreanSentenceRenderer.hash("등록되지 않은 사람이 넘어졌다."));
     }
 
+    /** 6-3 D: 설명을 고치면(실제 PATCH API) 워커가 깨어 그 문장으로 재임베딩 → 그 뜻의 질의로 찾힌다. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void anEditedDescriptionIsSearchable() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        String other = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall, other);
+        String before = textHash(fall);
+        embedder.queryMeans.put("소파에서 미끄러짐", "할머니가 소파에서 미끄러졌다");
+
+        Map<String, Object> view = http.patch().uri("/api/events/" + fall + "/tag")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("text", "할머니가 소파에서 미끄러졌다")).retrieve().toEntity(Map.class).getBody();
+        assertThat(view).containsEntry("description", "할머니가 소파에서 미끄러졌다");
+        assertThat(awaitHashChange(fall, before)).isEqualTo(KoreanSentenceRenderer.hash("할머니가 소파에서 미끄러졌다"));
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "소파에서 미끄러짐"))
+                .getBody().get("items");
+        assertThat(items.get(0)).containsEntry("eventId", fall).containsEntry("description", "할머니가 소파에서 미끄러졌다");
+    }
+
     private String textHash(String eventId) {
         return jdbc.sql("select text_hash from event_index where event_id = :id").param("id", eventId)
                 .query(String.class).optional().orElse(null);

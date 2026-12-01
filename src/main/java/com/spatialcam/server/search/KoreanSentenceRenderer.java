@@ -29,7 +29,8 @@ import com.spatialcam.server.search.RenderInput.Party;
  *       임베딩이 흐려진다. 모르는 가구·관계는 건너뛴다(같은 가구가 겹쳐 와도 첫 하나라 중복이 문장에 안 나온다).
  *       Loitering·Fall 은 주어 뒤 "{가구} {위|앞}에서", Transit 은 정착(SETTLED)일 때만 "{가구} {위로|앞으로} 이동해 멈췄다".</li>
  *   <li>사람 이름이 문장에 들어간다 → 문장·입력을 로그에 남기지 않는다(12절). 이 클래스는 로그를 쓰지 않는다.</li>
- *   <li>태그 수정본(6-3, SRS 2.3)이 생기면 템플릿 대신 그 문장을 쓴다 — 아직 테이블이 없어 입력에 없다.</li>
+ *   <li>태그 수정본(6-3 D, SRS 2.3, event_tag_overrides)이 있으면 템플릿 대신 그 문장을 그대로 쓴다(교체 — 덧붙이면 템플릿의
+ *       잘못된 서술이 남는다, 미결 4). RENDER_VERSION 은 그대로 — 수정본 문장이 hash 에 들어가 바뀐 것만 재임베딩된다.</li>
  * </ul>
  *
  * 문구를 바꾸면 {@link #RENDER_VERSION} 을 올린다 → 모든 이벤트의 hash 가 바뀌어 다시 임베딩된다.
@@ -81,6 +82,13 @@ public class KoreanSentenceRenderer {
      * @throws IllegalArgumentException 인덱싱 대상이 아닌 종류(LOITERING / FALL / TRANSIT 외, 4절)
      */
     public Rendered render(RenderInput in) {
+        if (in.type() != TYPE_LOITERING && in.type() != TYPE_FALL && in.type() != TYPE_TRANSIT) {
+            throw new IllegalArgumentException("not an indexable event type: " + in.type());
+        }
+        if (in.tagOverride() != null && !in.tagOverride().isBlank()) {
+            String sentence = in.tagOverride().strip();
+            return new Rendered(sentence, hash(sentence));
+        }
         String subject = KoreanJosa.I_GA.attachTo(subjectWord(in.subject()));
         RenderInput.Place place = place(in.places(), in.subject().classId() == CLASS_PERSON);
         String at = place == null ? "" : placeName(place) + (place.relation() == RELATION_ON ? " 위에서 " : " 앞에서 ");

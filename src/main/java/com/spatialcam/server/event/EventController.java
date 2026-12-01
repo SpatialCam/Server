@@ -7,6 +7,8 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -22,6 +24,8 @@ import com.spatialcam.server.auth.CurrentUser;
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
  *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
  *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
+ *   PATCH /api/events/{id}/tag {text}    설명 직접 수정(6-3 D) → 200 EventView. text null = 되돌리기. 남의 것·없음 404,
+ *                                        사람 첫 감지 등 렌더링 대상이 아닌 종류·빈 문장·200자 초과 400
  * </pre>
  * 읽음 지점은 사용자당 하나라 기기 간에 공유된다 (폰에서 본 알림은 노트북에서도 읽음).
  *
@@ -34,6 +38,7 @@ import com.spatialcam.server.auth.CurrentUser;
 public class EventController {
 
     private final EventFeedService feed;
+    private final EventTagService tags;
 
     public record ClipView(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {
     }
@@ -78,6 +83,10 @@ public class EventController {
     public record UnreadCount(long count) {
     }
 
+    /** @param text 새 설명(정규화 뒤 1–200자), null 이면 템플릿 문장으로 되돌리기 */
+    public record TagRequest(String text) {
+    }
+
     /**
      * 둘 중 하나 이상 (둘 다 오면 합친다).
      *
@@ -97,6 +106,21 @@ public class EventController {
     @GetMapping("/unread-count")
     public UnreadCount unreadCount(Authentication auth) {
         return new UnreadCount(feed.unreadCount(CurrentUser.id(auth)));
+    }
+
+    /**
+     * 설명 수정 → 수정된 이벤트(같은 모양). 응답의 description 은 바로 새 문장이다(읽을 때 렌더링). 검색 문장은 워커가 곧 다시
+     * 임베딩한다(커밋 뒤 깨움 — 그 사이 검색은 옛 벡터).
+     */
+    @PatchMapping("/{eventId}/tag")
+    public EventView tag(Authentication auth, @PathVariable String eventId, @RequestBody(required = false) TagRequest req) {
+        if (req == null) {
+            throw new com.spatialcam.server.common.InvalidRequestException("body is required: {\"text\": \"…\"} or {\"text\": null}");
+        }
+        long owner = CurrentUser.id(auth);
+        tags.setTag(owner, eventId, req.text());
+        return feed.byIds(owner, List.of(eventId)).stream().findFirst().map(EventView::from)
+                .orElseThrow(() -> new com.spatialcam.server.common.NotFoundException("event not found"));
     }
 
     @PostMapping("/seen")

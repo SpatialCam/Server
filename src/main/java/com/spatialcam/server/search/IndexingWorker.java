@@ -36,6 +36,7 @@ import com.spatialcam.server.storage.ObjectStorage;
 import com.spatialcam.server.storage.ObjectStorageException;
 
 import com.spatialcam.server.event.EventRecorded;
+import com.spatialcam.server.event.EventTagEdited;
 import com.spatialcam.server.search.EventIndexStore.Task;
 import com.spatialcam.server.search.IndexingFailures.Kind;
 import com.spatialcam.server.search.KoreanSentenceRenderer.Rendered;
@@ -207,6 +208,12 @@ public class IndexingWorker implements SmartLifecycle {
      */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(ProfileChanged e) {
+        wake();
+    }
+
+    /** 이벤트 설명을 고쳤다(6-3 D) → 그 이벤트가 due 에 다시 나온다(장부는 요청 트랜잭션이 이미 무효화). 깨우기만. */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(EventTagEdited e) {
         wake();
     }
 

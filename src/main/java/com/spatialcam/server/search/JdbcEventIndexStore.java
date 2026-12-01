@@ -204,6 +204,18 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 text_render_version  = null
             """;
 
+    /** 6-3 태그 수정 계약(EventIndexStore 클래스 설명) — text_hash 는 남긴다(새 문장의 hash 와 달라 재임베딩된다). */
+    private static final String TAG_EDITED = """
+            insert into event_index (event_id, text_generation)
+            select :eventId, 1
+            where exists (select 1 from events where event_id = :eventId)
+            on conflict (event_id) do update set
+                text_indexed_at = null,
+                text_generation = event_index.text_generation + 1,
+                attempts        = 0,
+                next_attempt_at = null
+            """;
+
     private static final String POSTPONE_TEXT = """
             insert into event_index (event_id, next_attempt_at, last_error)
             select :eventId, :next, :error
@@ -302,6 +314,11 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 .param("source", keyframeAt == null ? null : timestamp(keyframeAt), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("reason", sanitize(Objects.requireNonNull(reason, "reason")), Types.VARCHAR)
                 .update() == 1;
+    }
+
+    @Override
+    public boolean tagEdited(String eventId) {
+        return jdbc.sql(TAG_EDITED).param("eventId", Objects.requireNonNull(eventId, "eventId")).update() == 1;
     }
 
     @Override

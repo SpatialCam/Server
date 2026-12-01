@@ -211,6 +211,21 @@ class KoreanSentenceRendererTests {
         assertThat(a.sentence()).isEqualTo("엄마가 소파 위에서 넘어졌다. 아빠, 강아지가 함께 있었다.");
     }
 
+    /** 6-3 D: 수정본이 있으면 템플릿 대신 그 문장(가구·동반 무시), 빈 수정본은 무시. */
+    @Test
+    void aTagOverrideReplacesTheTemplate() {
+        RenderInput in = withPlaces(input(2, MOM, List.of(DAD)), place(57, 1));
+        RenderInput tagged = new RenderInput(in.eventId(), in.cameraId(), in.type(), in.phase(), in.dwellSec(),
+                in.observationCut(), in.transitEnd(), in.subject(), in.companions(), in.profileVersion(), in.places(),
+                " 할머니가 소파에서 미끄러졌다 ");
+        assertThat(renderer.render(tagged)).isEqualTo(new Rendered("할머니가 소파에서 미끄러졌다",
+                KoreanSentenceRenderer.hash("할머니가 소파에서 미끄러졌다")));
+        RenderInput blank = new RenderInput(in.eventId(), in.cameraId(), in.type(), in.phase(), in.dwellSec(),
+                in.observationCut(), in.transitEnd(), in.subject(), in.companions(), in.profileVersion(), in.places(), " ");
+        assertThat(sentence(blank)).isEqualTo(sentence(in));
+        assertThat(tagged.toString()).doesNotContain("할머니");
+    }
+
     @Test
     void inputToStringNeverShowsNames() {
         RenderInput in = input(2, MOM, List.of(DAD));

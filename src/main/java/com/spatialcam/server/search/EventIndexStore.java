@@ -166,6 +166,16 @@ public interface EventIndexStore {
     }
 
     /**
+     * 6-3 태그 수정(위 계약): 한 문장으로 text_indexed_at = null, text_generation + 1, attempts = 0, next_attempt_at = null(행이 없으면
+     * 세대 1 로 만든다). <b>워커 스레드가 아니라 요청 트랜잭션에서</b> 부르는 유일한 쓰기 — 렌더링 중이던 워커의 기록은 세대가 달라
+     * 거부된다({@link #markTextIndexed}). 포기한 이벤트도 attempts 가 0 이 되어 다시 인덱싱된다(입력이 바뀌었으니 예전 실패는 근거가
+     * 아니다).
+     *
+     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     */
+    boolean tagEdited(String eventId);
+
+    /**
      * <b>text 작업을 포기</b>하는 마지막 실패를 한 문장으로 기록: {@link #recordFailure} 와 같이 attempts + 1·다음 시도·오류를 적고,
      * 같은 문장에서 text 기록(hash·profile version·model·indexed_at·render version)을 비운다 — 둘 사이에 죽어도 장부가 "인덱싱됨"
      * 으로 남지 않는다. 워커가 Qdrant 의 옛 text 벡터를 지운 뒤 부른다(옛 이름으로 만든 벡터가 남지 않게 — 6-3 C 검토 S-2).

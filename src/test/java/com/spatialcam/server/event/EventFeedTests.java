@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -39,6 +40,7 @@ import com.spatialcam.server.unknown.UnknownStore;
         "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY="
 })
 @Import(TestcontainersConfiguration.class)
+@org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
 class EventFeedTests {
 
     static final String ADMIN_PASSWORD = "feed-test-admin";
@@ -369,6 +371,72 @@ class EventFeedTests {
         assertThat(itemOf(alice, fall)).containsEntry("description", "등록되지 않은 사람이 넘어졌다.");   // 이름은 바로 빠진다
     }
 
+    // ---------------------------------------------------------------- 6-3 D 설명 직접 수정
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void theOwnerCanReplaceAndRevertADescription(CapturedOutput output) {
+        String fall = event(cameraA, FALL, base, null, "unknown-1");
+
+        ResponseEntity<Map> set = patchTag(alice, fall, "거실 소파 앞에서 할머니가 미끄러졌다");
+        assertThat(set.getStatusCode().value()).isEqualTo(200);
+        assertThat(set.getBody()).containsEntry("eventId", fall).containsEntry("description", "거실 소파 앞에서 할머니가 미끄러졌다");
+        assertThat(itemOf(alice, fall)).containsEntry("description", "거실 소파 앞에서 할머니가 미끄러졌다");
+        // 장부: text 무효화 + 세대 1 + 실패 0 (워커가 다시 임베딩)
+        Map<String, Object> ledger = jdbc.sql("select text_indexed_at, text_generation, attempts from event_index where event_id = ?")
+                .param(fall).query().singleRow();
+        assertThat(ledger).containsEntry("text_indexed_at", null).containsEntry("text_generation", 1L)
+                .containsEntry("attempts", 0);
+        assertThat(output).contains("event tag set for event " + fall).doesNotContain("미끄러졌다");   // 감사 로그 — 원문 없음
+
+        Map<String, Object> reverted = patchTag(alice, fall, null).getBody();
+        assertThat(reverted).containsEntry("description", "등록되지 않은 사람이 넘어졌다.");
+        assertThat(jdbc.sql("select count(*) from event_tag_overrides where event_id = ?").param(fall)
+                .query(Integer.class).single()).isZero();
+        assertThat(jdbc.sql("select text_generation from event_index where event_id = ?").param(fall)
+                .query(Long.class).single()).isEqualTo(2L);
+        assertThat(output).contains("event tag reverted for event " + fall);
+    }
+
+    /** 남의 것·없는 것은 404(구분 없음), 렌더링 대상이 아닌 종류·빈 문장·200자 초과는 400 — 오류에 원문을 넣지 않는다. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void tagEditsAreIsolatedAndValidated() {
+        String mine = event(cameraA, FALL, base, null, null);
+        String bobs = event(cameraB, FALL, base, null, null);
+        String detected = unknownEvent(cameraA, base.minusSeconds(1), "unknown-5", false);
+
+        assertThat(patchTag(alice, bobs, "남의 것").getStatusCode().value()).isEqualTo(404);
+        assertThat(patchTag(alice, "no-such-event", "없음").getStatusCode().value()).isEqualTo(404);
+        assertThat(jdbc.sql("select count(*) from event_tag_overrides where event_id = ?").param(bobs)
+                .query(Integer.class).single()).isZero();
+        assertThat(patchTag(alice, detected, "감지").getStatusCode().value()).isEqualTo(400);
+        for (String blank : new String[] {"", "   ", "\u00a0\u200b", "\u3164"}) {
+            assertThat(patchTag(alice, mine, blank).getStatusCode().value()).as("blank %s", blank.length()).isEqualTo(400);
+        }
+        String secret = "비밀".repeat(101);                                              // 202자
+        ResponseEntity<Map> tooLong = patchTag(alice, mine, secret);
+        assertThat(tooLong.getStatusCode().value()).isEqualTo(400);
+        assertThat(String.valueOf(tooLong.getBody())).doesNotContain("비밀비밀");
+        assertThat(patchTag(alice, mine, "가".repeat(200)).getStatusCode().value()).isEqualTo(200);   // 경계
+        assertThat(http.patch().uri("/api/events/" + mine + "/tag").header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .contentType(MediaType.APPLICATION_JSON).retrieve().toBodilessEntity().getStatusCode().value())
+                .isEqualTo(400);                                                          // 본문 없음
+    }
+
+    /** 태그 수정은 포기한 이벤트도 되살린다(입력이 바뀌었으니 예전 실패는 근거가 아니다). */
+    @Test
+    void editingATagRevivesAGivenUpEvent() {
+        String fall = event(cameraA, FALL, base, null, null);
+        jdbc.sql("insert into event_index (event_id, attempts, text_generation) values (?, 5, 3)").param(fall).update();
+
+        assertThat(patchTag(alice, fall, "다시 시도할 문장").getStatusCode().value()).isEqualTo(200);
+
+        Map<String, Object> ledger = jdbc.sql("select attempts, text_generation from event_index where event_id = ?")
+                .param(fall).query().singleRow();
+        assertThat(ledger).containsEntry("attempts", 0).containsEntry("text_generation", 4L);
+    }
+
     @Test
     void unknownDetectedEventCarriesItsSnapshotInsteadOfAClip() {
         int unknownType = EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber();
@@ -674,6 +742,14 @@ class EventFeedTests {
         assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, FALL, 1, 0, null, null, null, null, null, false,
                 null, at, new byte[] {1}, companions))).isTrue();
         return id;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private ResponseEntity<Map> patchTag(String token, String eventId, String text) {
+        java.util.Map<String, Object> body = new java.util.HashMap<>();
+        body.put("text", text);
+        return http.patch().uri("/api/events/" + eventId + "/tag").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(body).retrieve().toEntity(Map.class);
     }
 
     private long userId(String username) {
