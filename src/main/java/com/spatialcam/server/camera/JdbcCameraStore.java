@@ -3,6 +3,7 @@ package com.spatialcam.server.camera;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -14,14 +15,16 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import com.spatialcam.server.auth.CameraCredentials;
+import com.spatialcam.server.device.DeviceCredentialStore;
 
 /**
- * cameras 테이블. 두 포트를 구현한다: 카메라 업무용 {@link CameraStore}, 그리고 auth 가 정의한
- * {@link CameraCredentials}(비밀번호 찾기용 — "주인 있는 카메라의 비밀번호 해시와 주인 아이디").
+ * cameras 테이블. 세 포트를 구현한다: 카메라 업무용 {@link CameraStore}, auth 가 정의한
+ * {@link CameraCredentials}(비밀번호 찾기용 — "주인 있는 카메라의 비밀번호 해시와 주인 아이디"), device 가 정의한
+ * {@link DeviceCredentialStore}(엣지 gRPC 기기 인증 — 비밀번호 해시와 마지막 연결 시각만).
  */
 @Repository
 @RequiredArgsConstructor
-public class JdbcCameraStore implements CameraStore, CameraCredentials {
+public class JdbcCameraStore implements CameraStore, CameraCredentials, DeviceCredentialStore {
 
     private final JdbcClient jdbc;
 
@@ -72,6 +75,27 @@ public class JdbcCameraStore implements CameraStore, CameraCredentials {
                 .param("ownerId", ownerId)
                 .query((rs, n) -> new Camera(rs.getString("camera_id"), instant(rs, "claimed_at")))
                 .list();
+    }
+
+    @Override
+    public Optional<String> secretHash(String cameraId) {
+        return jdbc.sql("select secret_hash from cameras where camera_id = :cameraId")
+                .param("cameraId", cameraId)
+                .query(String.class)
+                .optional();
+    }
+
+    @Override
+    public boolean touchLastSeen(String cameraId, Instant now, Duration minInterval) {
+        OffsetDateTime at = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
+        return jdbc.sql("""
+                        update cameras set last_seen_at = :now
+                        where camera_id = :cameraId and (last_seen_at is null or last_seen_at <= :threshold)
+                        """)
+                .param("now", at, Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("threshold", at.minus(minInterval), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("cameraId", cameraId)
+                .update() == 1;
     }
 
     @Override
