@@ -54,6 +54,8 @@ public class ProfileService {
     private final ObjectStorage storage;
     /** 변경 알림. 트랜잭션 안에서 발행하고 구독자는 커밋 후에 받는다 — 서비스는 SSE(web)를 모른다. */
     private final ApplicationEventPublisher events;
+    /** 삭제 시 묶인 감지의 얼굴 사진·Re-ID 벡터를 같은 트랜잭션에서 지운다(스토리지 객체는 커밋 뒤). */
+    private final DetectionEraser eraser;
 
     // ------------------------------------------------------------------ 조회
 
@@ -144,6 +146,8 @@ public class ProfileService {
     /**
      * tombstone 삭제. 행을 지우지 않는 이유: 엣지는 "since_version 이후 변경" 만 묻는다 — 행이 사라지면
      * 삭제가 변경분에 잡히지 않아 엣지 갤러리에 그 사람이 영원히 남는다(개인정보).
+     * 그 사람의 생체 정보(묶인 감지의 얼굴 사진·Re-ID 벡터, events.raw 사본 포함)는 같은 트랜잭션에서 지운다 —
+     * {@link DetectionEraser}. 묶인 감지 행은 앞의 잠금 순서 설명대로 카운터 뒤에 갱신한다.
      */
     @Transactional
     public void delete(long ownerId, String profileId) {
@@ -151,6 +155,7 @@ public class ProfileService {
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
         long version = store.nextVersion(cameraId);
         store.markDeleted(profileId, version);
+        eraser.eraseLinkedTo(profileId);
         log.info("profile {} deleted (tombstone) v{}", profileId, version);
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.DELETED));
     }

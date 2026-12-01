@@ -21,4 +21,11 @@ public interface ObjectStorage {
      *  영상 seek에 필요한 HTTP Range 요청도 스토리지가 그대로 처리
      */
     String downloadUrl(String key);
+
+    /**
+     * 오브젝트 삭제. 없는 key 도 성공(멱등) — 재시도가 안전하다.
+     *
+     * @throws ObjectStorageException 스토리지가 지금 요청을 받지 못함 (호출한 쪽이 나중에 다시)
+     */
+    void delete(String key);
 }

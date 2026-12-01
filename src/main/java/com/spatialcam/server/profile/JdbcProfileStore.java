@@ -175,9 +175,79 @@ public class JdbcProfileStore implements ProfileStore {
                 .param("version", version)
                 .param("id", profileId)
                 .update();
-        // 사람을 식별하는 특징 벡터는 서버 어디에도 남기지 않는다 (감지 기록·스냅샷은 이벤트 이력으로 남음)
+        // 사람을 식별하는 특징 벡터는 서버 어디에도 남기지 않는다. 얼굴 사진·events.raw 의 사본은 DetectionEraser 가
+        // 같은 트랜잭션에서 지운다(V12). 감지 행 자체(로컬 id·시각·프로필 연결)는 as-of 해석의 근거라 남긴다
         jdbc.sql("update unknowns set embedding = null where profile_id = :id")
                 .param("id", profileId)
+                .update();
+    }
+
+    @Override
+    public List<String> linkedDetections(String profileId) {
+        return jdbc.sql("select event_id from unknowns where profile_id = :id order by event_id")
+                .param("id", profileId)
+                .query(String.class)
+                .list();
+    }
+
+    @Override
+    public Optional<byte[]> rawEvent(String eventId) {
+        return jdbc.sql("select raw from events where event_id = :id")
+                .param("id", eventId)
+                .query(byte[].class)
+                .optional();
+    }
+
+    @Override
+    public void replaceRaw(String eventId, byte[] raw) {
+        jdbc.sql("update events set raw = :raw where event_id = :id")
+                .param("raw", raw)
+                .param("id", eventId)
+                .update();
+    }
+
+    @Override
+    public void markDetectionErased(String eventId) {
+        jdbc.sql("update unknowns set snapshot_status = 'deleted', embedding = null where event_id = :id")
+                .param("id", eventId)
+                .update();
+    }
+
+    @Override
+    public List<String> detectionsToErase(int limit) {
+        return jdbc.sql("""
+                        select u.event_id from unknowns u
+                        join profiles p on p.profile_id = u.profile_id
+                        where p.deleted and u.snapshot_status <> 'deleted'
+                        order by u.event_id
+                        limit :limit
+                        """)
+                .param("limit", limit)
+                .query(String.class)
+                .list();
+    }
+
+    @Override
+    public List<ErasedSnapshot> snapshotsToPurge(int limit) {
+        return jdbc.sql("""
+                        select event_id, snapshot_key from unknowns
+                        where snapshot_status = 'deleted' and snapshot_key is not null
+                        order by event_id
+                        limit :limit
+                        """)
+                .param("limit", limit)
+                .query((rs, n) -> new ErasedSnapshot(rs.getString("event_id"), rs.getString("snapshot_key")))
+                .list();
+    }
+
+    @Override
+    public void clearPurgedSnapshot(String eventId, String objectKey) {
+        jdbc.sql("""
+                        update unknowns set snapshot_key = null
+                        where event_id = :id and snapshot_status = 'deleted' and snapshot_key = :key
+                        """)
+                .param("id", eventId)
+                .param("key", objectKey)
                 .update();
     }
 

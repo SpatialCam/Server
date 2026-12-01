@@ -50,6 +50,32 @@ public interface ProfileStore {
     /** tombstone: 이름·임베딩·썸네일을 지우고 deleted=true. 묶인 Unknown 의 임베딩도 지운다. */
     void markDeleted(String profileId, long version);
 
+    // ------------------------------------------------------------------ 생체 정보 삭제 (V12, DetectionEraser)
+
+    /** 프로필에 묶인 감지(UnknownDetected 이벤트)의 event_id. */
+    List<String> linkedDetections(String profileId);
+
+    /** 그 감지의 events.raw (EventDTO 직렬화). 행이 없으면 empty. */
+    Optional<byte[]> rawEvent(String eventId);
+
+    /** events.raw 를 바꾼다(얼굴 사진·Re-ID 벡터를 뺀 직렬화). */
+    void replaceRaw(String eventId, byte[] raw);
+
+    /** 감지의 얼굴 사진을 지우기로 확정: snapshot_status = 'deleted', embedding = null. snapshot_key 는 스토리지 삭제 뒤에 지운다. */
+    void markDetectionErased(String eventId);
+
+    /** 삭제된 프로필에 묶였는데 아직 지우지 않은 감지(이 기능 이전에 삭제된 프로필, 또는 업로드와 겹친 경우). */
+    List<String> detectionsToErase(int limit);
+
+    /** 지우기로 확정했지만 스토리지에 사진이 남아 있을 수 있는 감지(snapshot_key 가 아직 있음). */
+    List<ErasedSnapshot> snapshotsToPurge(int limit);
+
+    /** 스토리지에서 지운 뒤 키를 비운다 — 그 사이 키가 바뀌었으면(다시 올라감) 건드리지 않는다. */
+    void clearPurgedSnapshot(String eventId, String objectKey);
+
+    record ErasedSnapshot(String eventId, String objectKey) {
+    }
+
     Optional<Profile> findProfile(String profileId);
 
     /** 내 카메라들의 프로필. */

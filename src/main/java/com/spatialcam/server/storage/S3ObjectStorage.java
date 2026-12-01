@@ -63,6 +63,18 @@ public class S3ObjectStorage implements ObjectStorage {
         }
     }
 
+    /** S3 DeleteObject 는 없는 key 에도 204 — 멱등. 버킷이 없으면 지울 것도 없다(NoSuchBucket 도 성공으로). */
+    @Override
+    public void delete(String key) {
+        try {
+            s3.deleteObject(b -> b.bucket(props.bucket()).key(key));
+        } catch (NoSuchBucketException e) {
+            // 지울 대상이 있을 수 없다
+        } catch (SdkException e) {
+            throw new ObjectStorageException("delete failed: " + key, e);
+        }
+    }
+
     @Override
     public String downloadUrl(String key) {
         return presigner.presignGetObject(GetObjectPresignRequest.builder()
