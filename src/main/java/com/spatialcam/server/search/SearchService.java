@@ -9,10 +9,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,7 +38,10 @@ import com.spatialcam.server.search.QdrantClient.VectorQuery;
  * 필터만 질의. 사람 조건·임계는 6-3, 임계 보정은 6-4.
  * <p><b>이미지 신호(6-2)</b>: 질의 텍스트를 CLIP 텍스트 인코더로도 임베딩해 frame·person 벡터와 비교한다. text 질의 임베딩과
  * <b>병렬</b>(서비스는 모델별 lock 이라 두 호출이 겹친다). CLIP 질의만 실패하면 <b>텍스트만으로 계속</b>(사용자 결정 2026-12-01 —
- * 이미지 신호 하나 때문에 검색 전체를 503 으로 막지 않는다), text 질의·Qdrant 가 실패하면 지금처럼 503.
+ * 이미지 신호 하나 때문에 검색 전체를 503 으로 막지 않는다), text 질의·Qdrant 가 실패하면 지금처럼 503. 이 원칙을 장애 경로에서도
+ * 지킨다(리뷰 S5·S6): CLIP 대기는 요청 시작부터 {@value #CLIP_QUERY_WAIT_MS} ms 까지(남은 시간만), 대기열이 차거나 종료 중이면
+ * 기다리지 않고 텍스트만, 세 신호 batch 를 Qdrant 가 4xx 로 거부하면(CLIP 모델 교체로 질의 차원 ≠ 컬렉션 등) 텍스트만으로 1회
+ * 다시 묻는다.
  *
  * <ul>
  *   <li><b>격리</b>: 카메라 목록은 매 요청 Postgres 에서(클라이언트 입력 아님) → {@link SearchFilter}(카메라 없이는 만들 수
@@ -68,7 +72,12 @@ public class SearchService {
 
     /** CLIP 질의 임베딩을 병렬로 돌리는 스레드 수 — 동시 질의가 이보다 많으면 줄을 선다(임베딩 서비스가 어차피 모델별 lock). */
     static final int CLIP_QUERY_THREADS = 8;
-    /** CLIP 질의를 기다리는 상한 — 임베딩 질의 timeout(1.5 s)에 줄 선 시간 여유. 넘으면 텍스트만으로 계속. */
+    /** CLIP 질의 대기열 상한 — 넘치면(동시 질의 폭주) 기다리지 않고 바로 텍스트만으로(요청이 CLIP 때문에 늘어지지 않게). */
+    static final int CLIP_QUERY_QUEUE = 32;
+    /**
+     * CLIP 질의를 기다리는 상한 — <b>요청 시작부터</b>(텍스트 질의에 쓴 시간 포함, 남은 시간만 기다린다). 임베딩 질의 timeout(1.5 s)에
+     * 줄 선 시간 여유. 넘으면 텍스트만으로 계속하고, 아직 대기열에 있던 CLIP 작업은 시작할 때 버려진 것을 보고 건너뛴다.
+     */
     static final long CLIP_QUERY_WAIT_MS = 2000;
     /** 질의 신호 이름(Qdrant 벡터 이름과 같다) — fuse 의 matchedBy. */
     static final List<String> ALL_SIGNALS = List.of(QdrantClient.TEXT, QdrantClient.FRAME, QdrantClient.PERSON);
@@ -102,11 +111,8 @@ public class SearchService {
     private final ObjectProvider<QdrantClient> qdrant;
     /** 관찰용(로그)만 — 검색을 막는 데 쓰지 않는다. */
     private final ObjectProvider<RagStatus> status;
-    private final ExecutorService clipQueries = Executors.newFixedThreadPool(CLIP_QUERY_THREADS, r -> {
-        Thread t = new Thread(r, "search-clip-query");
-        t.setDaemon(true);
-        return t;
-    });
+    /** CLIP 질의 스레드(고정 {@value #CLIP_QUERY_THREADS}개, 대기열 {@value #CLIP_QUERY_QUEUE}). rag 가 꺼져 있으면 만들지 않는다(null). */
+    private final ThreadPoolExecutor clipQueries;
     /** CLIP 질의의 연속 실패 수 — 첫 번째만 WARN, 회복 시 INFO 1회(degrade 는 응답에 드러나지 않으므로 로그로 남긴다). */
     private final AtomicInteger clipFailures = new AtomicInteger();
 
@@ -120,11 +126,19 @@ public class SearchService {
         this.embedding = embedding;
         this.qdrant = qdrant;
         this.status = status;
+        this.clipQueries = properties.enabled() ? new ThreadPoolExecutor(CLIP_QUERY_THREADS, CLIP_QUERY_THREADS,
+                0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(CLIP_QUERY_QUEUE), r -> {
+                    Thread t = new Thread(r, "search-clip-query");
+                    t.setDaemon(true);
+                    return t;
+                }, new ThreadPoolExecutor.AbortPolicy()) : null;
     }
 
     @PreDestroy
     void shutdown() {
-        clipQueries.shutdownNow();
+        if (clipQueries != null) {
+            clipQueries.shutdownNow();
+        }
     }
 
     /** 검색 기능이 켜져 있는가(rag.enabled). 인덱서 상태와 무관 — 상태로 검색을 막지 않는다(2절 22번). */
@@ -153,7 +167,7 @@ public class SearchService {
         } else if (parsed.filterOnly()) {
             items = filterOnly(ownerId, cameras, parsed);
         } else {
-            items = semantic(ownerId, cameras, parsed);
+            items = semantic(ownerId, cameras, parsed, started);
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
@@ -193,68 +207,143 @@ public class SearchService {
 
     /**
      * 의미 문장이 있는 질의: text 질의 벡터 ∥ CLIP 질의 벡터 → Qdrant batch 1회(text·frame·person, 같은 필터) → RRF → 접기 →
-     * 소유 재확인 → 상위 N. CLIP 질의가 실패·지연되면 text 신호만으로.
+     * 소유 재확인 → 상위 N. CLIP 질의가 실패·지연되거나 세 신호 batch 가 거부되면 text 신호만으로.
+     *
+     * @param started 요청 시작(nanoTime) — CLIP 대기 deadline 의 기준
      */
-    private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed) {
+    private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, long started) {
         SearchFilter filter = new SearchFilter(cameras,
                 parsed.from() == null ? null : parsed.from().toEpochMilli(),
                 parsed.to() == null ? null : parsed.to().toEpochMilli(),
                 parsed.hoursKst(), null);
         EmbeddingClient embedder = embedding.getObject();
-        CompletableFuture<float[]> clip = CompletableFuture.supplyAsync(() -> embedder.embedClipQuery(parsed.text()),
-                clipQueries);
-        List<String> names;
+        long deadline = started + TimeUnit.MILLISECONDS.toNanos(CLIP_QUERY_WAIT_MS);
+        CompletableFuture<float[]> clip = startClip(embedder, parsed.text(), deadline);
+        List<VectorQuery> queries = new ArrayList<>();
         List<List<ScoredPoint>> signals;
         Integer queryDim = null;
         try {
             float[] vector = embedder.embedQuery(parsed.text());   // 질의 경로 timeout(1.5 s)
             queryDim = vector.length;
-            List<VectorQuery> queries = new ArrayList<>();
             queries.add(new VectorQuery(QdrantClient.TEXT, vector, filter, CANDIDATES));
-            float[] clipVector = awaitClip(clip);
-            if (clipVector != null) {
-                queries.add(new VectorQuery(QdrantClient.FRAME, clipVector, filter, CANDIDATES));
-                queries.add(new VectorQuery(QdrantClient.PERSON, clipVector, filter, CANDIDATES));
+            ClipVector clipVector = awaitClip(clip, deadline);
+            if (clipVector.vector() == null) {
+                clipFailed(clipVector.failure());
+            } else {
+                queries.add(new VectorQuery(QdrantClient.FRAME, clipVector.vector(), filter, CANDIDATES));
+                queries.add(new VectorQuery(QdrantClient.PERSON, clipVector.vector(), filter, CANDIDATES));
             }
-            names = ALL_SIGNALS.subList(0, queries.size());
-            signals = qdrant.getObject().queryBatch(queries);
+            signals = query(queries);
         } catch (RagDependencyException e) {
             clip.cancel(true);
             failures.failed(e, queryDim);
             throw new SearchUnavailableException(SearchUnavailableException.Kind.UNAVAILABLE, UNAVAILABLE_DETAIL);
         }
         failures.succeeded();
-        return present(ownerId, fold(fuse(names, signals)));
+        return present(ownerId, fold(fuse(ALL_SIGNALS.subList(0, signals.size()), signals)));
     }
 
-    /** CLIP 질의 벡터 — 실패·지연이면 null(텍스트만으로 계속). 연속 실패의 첫 번째만 WARN, 회복 시 INFO(원문 없음). */
-    private float[] awaitClip(CompletableFuture<float[]> clip) {
-        String reason;
+    /**
+     * Qdrant batch. 이미지 신호가 들어간 batch 를 Qdrant 가 <b>요청 거부</b>(4xx — CLIP 모델 교체로 질의 차원 ≠ 컬렉션 등)로 돌려주면
+     * text 단독으로 한 번 더 묻는다(리뷰 S5) — 이미지 신호 때문에 검색 전체를 503 으로 막지 않는다. 텍스트만으로도 실패하면 그 예외.
+     * 반환 목록의 크기 = 실제로 물은 신호 수(1 또는 3).
+     */
+    private List<List<ScoredPoint>> query(List<VectorQuery> queries) {
+        QdrantClient client = qdrant.getObject();
+        if (queries.size() == 1) {
+            return client.queryBatch(queries);
+        }
+        List<List<ScoredPoint>> signals;
         try {
-            float[] v = clip.get(CLIP_QUERY_WAIT_MS, TimeUnit.MILLISECONDS);
-            int n = clipFailures.getAndSet(0);
-            if (n > 0) {
-                log.info("image search signals recovered after {} text-only searches", n);
+            signals = client.queryBatch(queries);
+        } catch (RagDependencyException e) {
+            if (!isRejection(e)) {
+                throw e;
             }
-            return v;
+            clipFailed("image signals rejected by " + e.getMessage());
+            return client.queryBatch(queries.subList(0, 1));
+        }
+        clipSucceeded();
+        return signals;
+    }
+
+    /** 요청 거부(4xx) — 장애(timeout·5xx)·인증·없음(401·403·404·408·429)은 제외: 그건 텍스트만으로 물어도 같다. */
+    private static boolean isRejection(RagDependencyException e) {
+        if (e.reason() != RagDependencyException.Reason.HTTP_STATUS || e.status() == null) {
+            return false;
+        }
+        int s = e.status();
+        return s >= 400 && s < 500 && s != 401 && s != 403 && s != 404 && s != 408 && s != 429;
+    }
+
+    /**
+     * CLIP 질의를 스레드 풀에 맡긴다. 대기열이 차 있거나 종료 중이면(RejectedExecutionException) 바로 실패한 future — 기다리지 않고
+     * 텍스트만. 대기열에서 꺼냈을 때 이미 버려졌거나(요청이 텍스트만으로 끝남 → cancel) deadline 이 지났으면 임베딩 서비스에 보내지
+     * 않는다(버려진 질의가 서비스 lock 을 잡아 다음 질의를 늦추지 않게).
+     */
+    private CompletableFuture<float[]> startClip(EmbeddingClient embedder, String text, long deadline) {
+        CompletableFuture<float[]> f = new CompletableFuture<>();
+        if (clipQueries == null) {
+            f.completeExceptionally(new RejectedExecutionException("clip query pool is off"));
+            return f;
+        }
+        try {
+            clipQueries.execute(() -> {
+                if (f.isDone() || System.nanoTime() - deadline >= 0) {
+                    f.cancel(false);
+                    return;
+                }
+                try {
+                    f.complete(embedder.embedClipQuery(text));
+                } catch (RuntimeException e) {
+                    f.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            f.completeExceptionally(e);
+        }
+        return f;
+    }
+
+    /** CLIP 질의 결과 — vector 가 null 이면 failure 가 사유(원문 없음). */
+    private record ClipVector(float[] vector, String failure) {
+    }
+
+    /** CLIP 질의 벡터를 deadline 까지(남은 시간만) 기다린다. 실패·지연이면 사유와 함께 null(텍스트만으로 계속). */
+    private ClipVector awaitClip(CompletableFuture<float[]> clip, long deadline) {
+        try {
+            return new ClipVector(clip.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS), null);
         } catch (ExecutionException e) {
-            reason = e.getCause() instanceof RagDependencyException r ? r.getMessage()
-                    : e.getCause() == null ? "unknown" : e.getCause().getClass().getSimpleName();
+            return new ClipVector(null, e.getCause() instanceof RagDependencyException r ? r.getMessage()
+                    : e.getCause() == null ? "unknown" : e.getCause().getClass().getSimpleName());
+        } catch (java.util.concurrent.CancellationException e) {
+            return new ClipVector(null, "clip query abandoned");
         } catch (TimeoutException e) {
             clip.cancel(true);
-            reason = "clip query took longer than " + CLIP_QUERY_WAIT_MS + " ms";
+            return new ClipVector(null, "clip query did not finish within " + CLIP_QUERY_WAIT_MS + " ms of the request");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             clip.cancel(true);
-            reason = "interrupted";
+            return new ClipVector(null, "interrupted");
         }
+    }
+
+    /** 이미지 신호 없이 검색한 요청 — 연속의 첫 번째(와 {@value #FAILURE_SUMMARY_EVERY}번째마다)만 WARN. */
+    private void clipFailed(String reason) {
         int n = clipFailures.incrementAndGet();
         if (n == 1 || n % FAILURE_SUMMARY_EVERY == 0) {
             log.warn("image search signals unavailable ({} in a row), searching with text only: {}", n, reason);
         } else {
             log.debug("image search signals unavailable ({} in a row): {}", n, reason);
         }
-        return null;
+    }
+
+    /** 이미지 신호를 포함해 검색한 요청 — 연속 실패 뒤면 INFO 1회. */
+    private void clipSucceeded() {
+        int n = clipFailures.getAndSet(0);
+        if (n > 0) {
+            log.info("image search signals recovered after {} text-only searches", n);
+        }
     }
 
     /**

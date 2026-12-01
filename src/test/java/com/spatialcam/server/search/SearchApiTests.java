@@ -479,6 +479,79 @@ class SearchApiTests {
         assertThat(output).contains("image search signals recovered");
     }
 
+    /** 리뷰 S5: 세 신호 batch 를 Qdrant 가 거부(CLIP 질의 차원 ≠ 컬렉션)하면 텍스트만으로 다시 물어 200. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aRejectedImageQueryFallsBackToTextOnly(CapturedOutput output) throws Exception {
+        String fall = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        indexed(fall);
+        embedder.clipQueryDim = 5;                                                 // 컬렉션 frame·person 은 3
+        try {
+            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+
+            assertThat(res.getStatusCode().value()).isEqualTo(200);
+            List<Map<String, Object>> items = (List<Map<String, Object>>) res.getBody().get("items");
+            assertThat(items).extracting(i -> i.get("eventId")).contains(fall);
+            assertThat(items).allSatisfy(i -> assertThat(i).containsEntry("matchedBy", List.of("text")));
+            assertThat(output).contains("image signals rejected by qdrant").doesNotContain("넘어진");
+        } finally {
+            embedder.clipQueryDim = 3;
+        }
+        search(alice, Map.of("query", "넘어진 사람"));
+        assertThat(output).contains("image search signals recovered");
+    }
+
+    /** 리뷰 S6: CLIP 질의가 늦으면 요청 시작부터 상한까지만 기다리고 텍스트만으로. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aSlowImageQueryIsNotWaitedForBeyondTheDeadline(CapturedOutput output) throws Exception {
+        String fall = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        indexed(fall);
+        embedder.clipDelayMs = SearchService.CLIP_QUERY_WAIT_MS + 1500;
+        try {
+            long t0 = System.nanoTime();
+            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+            long tookMs = (System.nanoTime() - t0) / 1_000_000;
+
+            assertThat(res.getStatusCode().value()).isEqualTo(200);
+            assertThat(tookMs).isLessThan(SearchService.CLIP_QUERY_WAIT_MS + 1000);
+            List<Map<String, Object>> items = (List<Map<String, Object>>) res.getBody().get("items");
+            assertThat(items).allSatisfy(i -> assertThat(i).containsEntry("matchedBy", List.of("text")));
+            assertThat(output).contains("did not finish within");
+        } finally {
+            embedder.clipDelayMs = 0;
+        }
+    }
+
+    /** 격리 음성: 남의 카메라 이벤트는 frame·person 신호가 질의와 똑같아도 나오지 않는다(세 신호 모두 같은 카메라 필터). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void imageSignalsAreIsolatedByCameraToo() throws Exception {
+        String mine = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        String bobs = save(transit(camB, "2026-11-24T19:00:00+09:00"));
+        indexed(mine, bobs);
+        float[] clip = FakeEmbedder.vector("clip:사람이 넘어졌다.", 3);
+        qdrantClient.updateVectors(bobs, Map.of(QdrantClient.FRAME, clip, QdrantClient.PERSON, clip));
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람"))
+                .getBody().get("items");
+
+        assertThat(ids(items)).contains(mine).doesNotContain(bobs);
+    }
+
+    @Test
+    void fuseCountsEverySignalItWasGivenIncludingPersonAndEmptyOnes() {
+        List<SearchService.Ranked> fused = SearchService.fuse(List.of("text", "frame", "person"), List.of(
+                List.of(new QdrantClient.ScoredPoint("a", 0.9, "a")),
+                List.of(),                                                                // 이미지 벡터가 아무도 없음
+                List.of(new QdrantClient.ScoredPoint("b", 0.4, "b"), new QdrantClient.ScoredPoint("a", 0.3, "a"))));
+
+        assertThat(fused).extracting(SearchService.Ranked::eventId).containsExactly("a", "b");
+        assertThat(fused.get(0).matchedBy()).containsExactly("text", "person");
+        assertThat(fused.get(0).score()).isEqualTo(1.0 / 61 + 1.0 / 62, org.assertj.core.data.Offset.offset(1e-12));
+        assertThat(fused.get(1).matchedBy()).containsExactly("person");
+    }
+
     @Test
     void statusIsEnabledForUsersRegardlessOfTheIndexerAndForbiddenToTheAdmin() {
         String admin = (String) http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
