@@ -9,6 +9,8 @@
 
 ## 운영 체크리스트 (EC2)
 
+- **nginx ≥ 1.25.1** (`http2 on;` 지시어. `ssl_reject_handshake` 는 ≥ 1.19.4). Ubuntu 22.04 apt 의 nginx 1.18 로는 `nginx -t` 가 실패한다 — nginx.org 공식 저장소나 공식 이미지(`nginx:stable`, 1.30.8 에서 두 conf 확인)를 쓴다.
+- 엣지 `limit_conn edge_conn 10`: HTTP/2 에서는 연결이 아니라 **IP 당 동시 stream(요청) 수**다. 같은 NAT(공유기) 뒤 카메라 여러 대가 하나로 합쳐 세지므로, 한 집에 카메라가 많으면 올린다(카메라당 동시 RPC ≈ 메타 1 + 클립 1).
 - 앱: gRPC `GRPC_ADDRESS` 는 기본값(127.0.0.1) 그대로, `GRPC_DEVICE_AUTH` 는 건드리지 않는다(기본 켜짐 — 끄면 loopback 이 아닌 bind 에서 기동 거부). REST 도 127.0.0.1 bind(`server.address`).
 - 보안 그룹: 443(·80) 만 연다. 50051·8080 은 열지 않는다.
 - `client_max_body_size 600m` 는 `spatialcam.clip.max-size`(512MB)보다 커야 한다 — 바꾸면 둘 다.
@@ -34,3 +36,5 @@
    - **미확인**: Docker Desktop 컨테이너에서 WSL 의 bootRun(0.0.0.0:50051)에 `host.docker.internal` 로 닿는지. 안 되면 WSL 안 native nginx 로 같은 conf 를 쓴다(upstream 을 127.0.0.1:50051 로).
 4. 엣지: `GRPC_TLS=1 GRPC_TLS_CA_FILE=<.local/tls/ca.crt 경로> GRPC_TLS_SERVER_NAME=localhost`, 서버 주소 `localhost:8443`.
 5. 확인: 정상 전송 / 틀린 비밀번호(UNAUTHENTICATED, 엣지 보관+긴 backoff) / 남의 camera_id(PERMISSION_DENIED, 그 레코드만 dead-letter) / 큰 클립 / bootRun 내림(UNAVAILABLE, 보관). 수치는 `[실측-MX450]` 로만 적는다.
+   - **큰 클립 전송 중 upstream 조기 거부**: 수백 MB 클립을 보내는 도중 앱이 먼저 끊는 경우 — 틀린 비밀번호(헤더 시점 UNAUTHENTICATED), 남의 camera_id(클립 헤더 직후 PERMISSION_DENIED) — 가 nginx 를 거쳐도 **같은 코드**로 엣지에 가는지. nginx 가 남은 본문 때문에 502(→ 엣지 UNAVAILABLE)로 바꾸면 엣지 분류가 틀어진다(UNAUTHENTICATED 는 보관이라 같은 결과지만 PERMISSION_DENIED 가 UNAVAILABLE 이 되면 그 레코드가 영원히 재시도된다).
+   - **bind 주소 표기**: 앱 기동 로그의 gRPC 주소가 `127.0.0.1` 대신 `localhost` 로 찍힐 수 있다(Spring gRPC 의 NettyAddress 가 InetAddress 를 이름으로 되돌려 쓰는 것으로 보임 — 미확인). 실제 listen 이 IPv4 loopback 인지 `ss -ltnp | grep 50051` 로 확인.
