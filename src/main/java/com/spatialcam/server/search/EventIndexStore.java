@@ -65,26 +65,38 @@ public interface EventIndexStore {
      * @param frameHeight    원본 프레임 높이(0 = 모름)
      * @param phase          Loitering phase(payload, proto enum 이름 또는 숫자) — crop 대상 판정, 아니면 null
      * @param transitEnd     Transit end(payload) — crop 대상 판정, 아니면 null
+     * @param keyframeAt     대표 프레임의 판(clips.updated_at, 없으면 null) — 이미지 기록에 그대로 돌려준다. 그 사이 클립이 다시
+     *                       오면 기록된 판이 달라 다음 due 가 새 프레임으로 다시 한다
      */
     record Task(String eventId, String cameraId, int type, int classId, String episodeKey, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
                 String textHash, String textModel, long textGeneration, String keyframeKey, int attempts,
-                int imageAttempts, int[] box, int frameWidth, int frameHeight, String phase, String transitEnd) {
+                int imageAttempts, int[] box, int frameWidth, int frameHeight, String phase, String transitEnd,
+                Instant keyframeAt) {
     }
 
     /**
      * 지금 처리할 이벤트들. 인덱싱 대상 type(LOITERING / FALL / TRANSIT, rag_design 4절)만, 최근 발생 순(실시간 이벤트가 밀린
      * 재구축 작업 뒤에서 기다리지 않게). 장부 행이 없는 이벤트도 포함한다(backfill 없음). text·image 할 일을 각자 판정한다:
      * 그쪽 backoff 가 끝났고 포기하지 않았을 때만(attempts / image_attempts &lt; maxAttempts, image 는 skip 아님) needs 가 true —
-     * 둘 중 하나라도 true 인 이벤트만 나온다.
+     * 둘 중 하나라도 true 인 이벤트만 나온다. 대표 프레임이 바뀐 이벤트(클립 재전송 — {@link Task#keyframeAt()} 가 기록과 다름)는
+     * 이미지 상태(인덱싱됨·skip·포기)와 무관하게 다시 image 할 일이 된다.
+     * <p>text 할 일과 image 할 일을 <b>각자의 limit</b> 으로 가져와 합친다(같은 이벤트는 한 번) — 재구축 때 텍스트 처리량이 이미지
+     * 상한에 묶이지 않게. 그래서 결과에는 needsText 가 textLimit 보다, needsImage 가 imageLimit 보다 많을 수 있다(다른 쪽
+     * limit 으로 들어온 이벤트가 이쪽 할 일도 가진 경우) — 워커가 각자 상한만큼만 처리한다.
      *
      * @param now         backoff 기준 시각
-     * @param limit       한 번에 가져올 최대 개수(배치)
+     * @param textLimit   text 할 일로 가져올 최대 개수(텍스트 배치)
+     * @param imageLimit  image 할 일로 가져올 최대 개수(0 이면 image 할 일로는 가져오지 않음 — 이미지 쪽만 쉬는 중)
      * @param maxAttempts 이만큼 실패한 이벤트는 제외 (포기)
-     * @param withImage   false 면 text 할 일이 있는 이벤트만 — 이미지 벡터를 아직 쓰지 않는 단계(6-1)에서 image 만 남은
-     *                    이벤트가 매 sweep 배치 자리를 차지하지 않게. true 면 image 할 일도 포함(6-2)
+     * @param withImage   false 면 image 할 일을 판정하지 않는다(needsImage 항상 false, imageLimit 무시) — 이미지 벡터를 끈 설정
      */
-    List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage);
+    List<Task> due(Instant now, int textLimit, int imageLimit, int maxAttempts, boolean withImage);
+
+    /** text 만 limit 개, image 도 limit 개 — 테스트·호환용. */
+    default List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage) {
+        return due(now, limit, limit, maxAttempts, withImage);
+    }
 
     /**
      * text 벡터를 Qdrant 에 쓴 뒤 호출. 장부 행이 없으면 만든다. 성공이므로 실패 상태(attempts 등)를 지운다.
@@ -97,8 +109,17 @@ public interface EventIndexStore {
     boolean markTextIndexed(String eventId, String textHash, long profileVersion, String textModel,
                             long expectedGeneration, Instant at);
 
-    /** 이미지 벡터를 Qdrant 에 쓴 뒤 호출. 실패 상태를 지운다. 이벤트가 사라졌으면 false. */
-    boolean markImageIndexed(String eventId, String imageModel, Instant at);
+    /**
+     * 이미지 벡터를 Qdrant 에 쓴 뒤 호출. 실패 상태를 지운다. 이벤트가 사라졌으면 false.
+     *
+     * @param keyframeAt 이 벡터를 만든 대표 프레임의 판({@link Task#keyframeAt()}). null 이면 지금 clips 의 값
+     */
+    boolean markImageIndexed(String eventId, String imageModel, Instant keyframeAt, Instant at);
+
+    /** 지금 clips 의 판으로 기록 — 테스트용. */
+    default boolean markImageIndexed(String eventId, String imageModel, Instant at) {
+        return markImageIndexed(eventId, imageModel, null, at);
+    }
 
     /**
      * <b>text 작업</b>의 실패 기록: attempts 1 증가, 다음 시도 시각, 오류 요약. 성공한 상태(hash·indexed_at)와 image 상태는 건드리지 않는다.
@@ -111,20 +132,34 @@ public interface EventIndexStore {
 
     /**
      * <b>image 작업</b>의 실패 기록: image_attempts 1 증가, 다음 시도 시각, 오류 요약. text 상태는 건드리지 않는다.
-     * 같은 규칙: 이벤트 고유 실패(디코딩 불가·입력 거부)에만, 오류에는 상태 코드·예외 클래스명만.
+     * 같은 규칙: 이벤트 고유 실패(디코딩 불가·입력 거부)에만, 오류에는 상태 코드·예외 클래스명만. 대표 프레임이 바뀐 뒤의 첫
+     * 실패면 1 부터 다시 센다. 옛 프레임의 인덱싱 기록은 지운다.
      *
+     * @param keyframeAt 시도한 대표 프레임의 판(null 이면 지금 clips 의 값)
      * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
      */
-    boolean recordImageFailure(String eventId, String error, Instant nextAttemptAt);
+    boolean recordImageFailure(String eventId, String error, Instant keyframeAt, Instant nextAttemptAt);
+
+    /** 지금 clips 의 판으로 기록 — 테스트용. */
+    default boolean recordImageFailure(String eventId, String error, Instant nextAttemptAt) {
+        return recordImageFailure(eventId, error, null, nextAttemptAt);
+    }
 
     /**
      * 이미지 벡터를 만들지 않기로 확정(사유: 대표 프레임 오브젝트 없음, 디코딩 불가 등 — 다시 해도 같은 결과). 이후 due 의 image 할
-     * 일에서 빠진다. {@link #resetPoint}·{@link #resetAll} 만 되돌린다. 포인트 존재 판단에는 쓰지 않는다(벡터를 쓴 것이 아님).
+     * 일에서 빠진다 — 대표 프레임이 바뀌면(클립 재전송) 다시 할 일이 되고, {@link #resetPoint}·{@link #resetAll} 도 되돌린다.
+     * 포인트 존재 판단에는 쓰지 않는다(벡터를 쓴 것이 아님). 이미지 실패 상태를 지운다.
      *
-     * @param reason 짧은 사유(로그·장부용, 사용자 데이터 없음)
+     * @param reason     짧은 사유(로그·장부용, 사용자 데이터 없음)
+     * @param keyframeAt skip 을 판정한 대표 프레임의 판(null 이면 지금 clips 의 값)
      * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
      */
-    boolean markImageSkipped(String eventId, String reason);
+    boolean markImageSkipped(String eventId, String reason, Instant keyframeAt);
+
+    /** 지금 clips 의 판으로 기록 — 테스트용. */
+    default boolean markImageSkipped(String eventId, String reason) {
+        return markImageSkipped(eventId, reason, null);
+    }
 
     /**
      * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서

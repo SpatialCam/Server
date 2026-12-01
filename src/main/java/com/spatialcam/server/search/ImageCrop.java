@@ -8,6 +8,7 @@ import java.util.Optional;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 
 /**
  * person crop 좌표 계산 (rag_design 6절, 6-2 계획 A-2) — 순수 함수. 임베딩 서비스는 경계 밖 박스를 422 로 거부하므로
@@ -49,15 +50,19 @@ final class ImageCrop {
     private ImageCrop() {
     }
 
-    /** JPEG 헤더만 읽어 크기(전체 디코딩 없음). JPEG 가 아니거나 읽을 수 없으면 empty. */
+    /**
+     * JPEG 헤더만 읽어 크기(전체 디코딩 없음). JPEG 가 아니거나 헤더가 깨졌으면(IOException) empty — 다시 해도 같은 결과.
+     * 메모리 스트림을 직접 만든다 — {@code ImageIO.createImageInputStream} 은 설정(ImageIO.setUseCache 기본 true)에 따라
+     * 임시 파일 캐시를 만들 수 있다(대표 프레임마다 디스크 쓰기, 임시 디렉터리 문제 시 실패).
+     *
+     * @throws RuntimeException 리더 자체의 예기치 못한 오류 — 이 파일이 영원히 그렇다는 근거가 없으므로 호출한 쪽이 skip 이 아니라
+     *                          재시도 가능한 실패로 센다
+     */
     static Optional<Size> jpegSize(byte[] jpeg) {
         if (jpeg == null || jpeg.length == 0) {
             return Optional.empty();
         }
-        try (ImageInputStream in = ImageIO.createImageInputStream(new ByteArrayInputStream(jpeg))) {
-            if (in == null) {
-                return Optional.empty();
-            }
+        try (ImageInputStream in = new MemoryCacheImageInputStream(new ByteArrayInputStream(jpeg))) {
             Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("jpeg");
             if (!readers.hasNext()) {
                 return Optional.empty();
@@ -71,7 +76,7 @@ final class ImageCrop {
             } finally {
                 reader.dispose();
             }
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException e) {
             return Optional.empty();
         }
     }

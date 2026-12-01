@@ -306,6 +306,92 @@ class EventIndexStoreTests {
         assertThat(store.recordImageFailure("gone", "x", T0)).isFalse();
     }
 
+    /** 리뷰 N5·S4: 클립이 다시 오면(대표 프레임 교체) 옛 프레임의 이미지 상태(인덱싱됨·skip·포기)와 무관하게 다시 할 일. */
+    @Test
+    void aReplacedKeyframeMakesTheImageDueAgainWithFreshAttempts() {
+        event("e-done", 2, T0.minusSeconds(10));
+        clip("e-done", "keyframes/e-done.jpg");
+        store.markTextIndexed("e-done", "h", 0, "m", 0, T0);
+        store.markImageIndexed("e-done", "clip", T0);
+        event("e-skip", 2, T0.minusSeconds(20));
+        clip("e-skip", "keyframes/e-skip.jpg");
+        store.markTextIndexed("e-skip", "h", 0, "m", 0, T0);
+        store.markImageSkipped("e-skip", "keyframe-missing");
+        event("e-gaveup", 2, T0.minusSeconds(30));
+        clip("e-gaveup", "keyframes/e-gaveup.jpg");
+        store.markTextIndexed("e-gaveup", "h", 0, "m", 0, T0);
+        for (int i = 0; i < 5; i++) {
+            store.recordImageFailure("e-gaveup", "image 422", T0.plusSeconds(600));
+        }
+        assertThat(due(T0, 10)).isEmpty();
+
+        db.sql("update clips set updated_at = updated_at + interval '1 second'").update();   // 클립 재전송
+
+        List<Task> again = due(T0, 10);
+        assertThat(again).extracting(Task::eventId).containsExactly("e-done", "e-skip", "e-gaveup");
+        assertThat(again).allSatisfy(t -> {
+            assertThat(t.needsImage()).isTrue();
+            assertThat(t.needsText()).isFalse();
+            assertThat(t.imageAttempts()).isZero();                                  // 옛 프레임의 실패는 근거가 아니다
+            assertThat(t.keyframeAt()).isNotNull();
+        });
+
+        // 새 프레임의 첫 실패는 1 부터, 옛 프레임의 인덱싱 기록은 지운다
+        Task gaveUp = again.get(2);
+        store.recordImageFailure("e-gaveup", "image 422", gaveUp.keyframeAt(), T0.plusSeconds(30));
+        assertThat(row("e-gaveup")).containsEntry("image_attempts", 1);
+        Task done = again.get(0);
+        store.recordImageFailure("e-done", "image 422", done.keyframeAt(), T0.plusSeconds(30));
+        assertThat(row("e-done")).containsEntry("image_attempts", 1).containsEntry("image_indexed_at", null)
+                .containsEntry("image_model", null);
+    }
+
+    /** 처리 도중 클립이 다시 오면 기록한 판이 옛것 → 다음 due 가 새 프레임으로 다시 한다. */
+    @Test
+    void anImageRecordedForAnOlderKeyframeStaysDue() {
+        event("e-1", 2, T0.minusSeconds(10));
+        clip("e-1", "keyframes/e-1.jpg");
+        store.markTextIndexed("e-1", "h", 0, "m", 0, T0);
+        Task seen = due(T0, 10).get(0);
+
+        db.sql("update clips set updated_at = updated_at + interval '1 second'").update();   // 처리 중 재전송
+        store.markImageIndexed("e-1", "clip", seen.keyframeAt(), T0);
+
+        assertThat(due(T0, 10)).extracting(Task::needsImage).containsExactly(true);
+    }
+
+    /** 리뷰 N1: skip 은 확정 — 이미지 실패 상태와 (텍스트가 실패 중이 아니면) last_error 를 지운다. */
+    @Test
+    void skippingClearsTheImageFailureState() {
+        event("e-1", 2, T0.minusSeconds(10));
+        clip("e-1", "keyframes/e-1.jpg");
+        store.recordImageFailure("e-1", "storage 404", T0.plusSeconds(60));
+
+        store.markImageSkipped("e-1", "keyframe-missing");
+
+        assertThat(row("e-1")).containsEntry("image_attempts", 0).containsEntry("image_next_attempt_at", null)
+                .containsEntry("last_error", null);
+    }
+
+    /** 리뷰 S7: text·image 할 일은 각자의 limit — 이미지만 남은 이벤트가 텍스트 배치 자리를 차지하지 않는다. */
+    @Test
+    void textAndImageWorkHaveSeparateLimits() {
+        for (int i = 1; i <= 3; i++) {                                               // 최근: 이미지만 남음
+            event("e-img-" + i, 2, T0.minusSeconds(i));
+            clip("e-img-" + i, "keyframes/e-img-" + i + ".jpg");
+            store.markTextIndexed("e-img-" + i, "h", 0, "m", 0, T0);
+        }
+        event("e-text-1", 2, T0.minusSeconds(100));                                  // 오래됨: 텍스트 할 일
+        event("e-text-2", 2, T0.minusSeconds(200));
+
+        assertThat(store.due(T0, 2, 0, 5, true)).extracting(Task::eventId)
+                .containsExactly("e-text-1", "e-text-2");                               // 이미지 쪽만 쉬는 중
+        assertThat(store.due(T0, 2, 1, 5, true)).extracting(Task::eventId)
+                .containsExactly("e-img-1", "e-text-1", "e-text-2");                    // 합집합, 최근 순
+        assertThat(store.due(T0, 1, 2, 5, true)).extracting(Task::eventId)
+                .containsExactly("e-img-1", "e-img-2", "e-text-1");
+    }
+
     /** 리뷰 #4: Qdrant 에서 포인트가 사라졌으면 기록을 비워 upsert 로 다시 만든다(update_vectors 404 무한 backoff 방지). */
     @Test
     void resetPointMakesBothVectorsDueForAFreshUpsert() {

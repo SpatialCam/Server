@@ -11,6 +11,8 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.testcontainers.containers.GenericContainer;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 import com.spatialcam.server.S3TestcontainersConfiguration;
 import com.spatialcam.server.TestcontainersConfiguration;
@@ -33,6 +35,15 @@ class S3ObjectStorageTests {
     ObjectStorage storage;
 
     @Autowired
+    S3Client s3;
+
+    @Autowired
+    S3Presigner presigner;
+
+    @Autowired
+    S3Properties props;
+
+    @Autowired
     @Qualifier("s3Container")
     GenericContainer<?> s3Container;
 
@@ -45,6 +56,17 @@ class S3ObjectStorageTests {
         assertThat(storage.read(key)).hasValueSatisfying(b -> assertThat(b).isEqualTo(bytes));
         // 없는 키 = 그 오브젝트 고유(다시 해도 같음) — 일시 장애가 아니다
         assertThat(storage.read("keyframes/missing-" + UUID.randomUUID() + ".jpg")).isEmpty();
+    }
+
+    @Test
+    void aMissingBucketIsAnOutageNotAMissingObject() {
+        // 버킷이 없음 = 설정·볼륨 문제(모든 읽기가 실패) — empty 로 보면 RAG 워커가 대표 프레임을 전부 "없음" 으로 확정한다
+        S3Properties absent = new S3Properties(props.endpoint(), props.region(), props.accessKey(), props.secretKey(),
+                "absent-" + UUID.randomUUID(), props.timeout(), props.publicEndpoint(), props.downloadUrlTtl());
+        ObjectStorage other = new S3ObjectStorage(s3, absent, presigner);
+
+        assertThatThrownBy(() -> other.read("keyframes/x.jpg")).isInstanceOf(ObjectStorageException.class);
+        other.delete("keyframes/x.jpg");   // 삭제는 그대로 멱등(지울 대상이 있을 수 없다)
     }
 
     @Test

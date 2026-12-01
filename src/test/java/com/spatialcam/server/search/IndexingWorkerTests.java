@@ -242,22 +242,214 @@ class IndexingWorkerTests {
     }
 
     @Test
-    void storageOutagePausesTheWorkerButKeepsThePreparedText() throws IOException {
+    void storageOutagePausesOnlyTheImagesAndTextKeepsFlowing() throws IOException {
         worker = imageWorker(true, 8);
         String fall = save(fall("unknown-1"));
         keyframe(fall, jpeg(640, 360));
         storage.down = true;
 
-        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
 
-        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();         // 텍스트는 써 두고 멈춘다
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();         // 텍스트는 써진다
         assertThat(ledgerRow(fall)).containsEntry("image_attempts", 0);           // 스토리지 장애는 이벤트 실패가 아니다
-        assertThat(worker.pausedUntil()).isAfter(clock.instant());
+        assertThat(worker.pausedUntil()).isEqualTo(Instant.MIN);                  // 워커 전체는 쉬지 않는다
+        assertThat(worker.imagePausedUntil()).isAfter(clock.instant());
+
+        // 이미지가 쉬는 동안 새 이벤트의 텍스트는 바로 인덱싱
+        String next = save(transit());
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(ledgerRow(next).get("text_indexed_at")).isNotNull();
 
         storage.down = false;
         clock.advance(Duration.ofMinutes(11));
         assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
         assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsKeys("text", "frame");
+        assertThat(worker.imagePausedUntil()).isEqualTo(Instant.MIN);
+    }
+
+    @Test
+    void anImageServiceOutageKeepsTheImagesPreparedBeforeIt() throws IOException {
+        worker = imageWorker(true, 8);
+        String first = save(fall("unknown-1"));                                     // 더 최근 → 먼저
+        keyframe(first, jpeg(640, 360));
+        String second = save(fall("unknown-2"));
+        byte[] stalls = jpeg(320, 180);
+        keyframe(second, stalls);
+        embedder.imageFailForLength.put(stalls.length, http("embedding", 503));
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(qdrant.retrieve(first).orElseThrow().vectors()).containsKeys("text", "frame");   // 멈추기 전 것도 씀
+        assertThat(qdrant.retrieve(second).orElseThrow().vectors()).containsOnlyKeys("text");
+        assertThat(ledgerRow(second)).containsEntry("image_attempts", 0);
+        assertThat(worker.imagePausedUntil()).isAfter(clock.instant());
+        int calls = embedder.imageCalls.get();
+        worker.cycle();
+        assertThat(embedder.imageCalls.get()).isEqualTo(calls);                      // 쉬는 동안 이미지는 안 함
+    }
+
+    /** 같은 이벤트에서 연속으로 멈추는데 서비스 health 는 정상 → 그 이미지 탓으로 센다(무한 정지 방지). */
+    @Test
+    void anImageThatKeepsStallingTheServiceIsEventuallyBlamed() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        byte[] poison = jpeg(320, 180);
+        keyframe(fall, poison);
+        embedder.imageFailForLength.put(poison.length, http("embedding", 503));
+
+        for (int i = 1; i < IndexingWorker.STALLS_BEFORE_BLAME; i++) {
+            worker.cycle();
+            assertThat(ledgerRow(fall)).containsEntry("image_attempts", 0);
+            assertThat(worker.imagePausedUntil()).isAfter(clock.instant());
+            clock.advance(Duration.ofMinutes(11));
+        }
+        worker.cycle();
+
+        assertThat(ledgerRow(fall)).containsEntry("image_attempts", 1);
+        assertThat(worker.imagePausedUntil()).isEqualTo(Instant.MIN);
+    }
+
+    /** 리뷰 S2: 4xx 는 비교 없이 그 이미지 탓 — 사이클의 이미지가 전부 거부돼도 "서비스 문제" 로 멈추지 않는다. */
+    @Test
+    void rejectedImagesAreCountedEvenWhenNoImageSucceeds() throws IOException {
+        worker = imageWorker(true, 8);
+        String a = save(fall("unknown-1"));
+        byte[] ja = jpeg(320, 180);
+        keyframe(a, ja);
+        String b = save(fall("unknown-2"));
+        byte[] jb = jpeg(640, 360);
+        keyframe(b, jb);
+        embedder.imageFailForLength.put(ja.length, http("embedding", 422));
+        embedder.imageFailForLength.put(jb.length, http("embedding", 422));
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(ledgerRow(a)).containsEntry("image_attempts", 1);
+        assertThat(ledgerRow(b)).containsEntry("image_attempts", 1);
+        assertThat(worker.imagePausedUntil()).isEqualTo(Instant.MIN);
+    }
+
+    /** 리뷰 N2: 박스가 거부되면 박스 없이 한 번 더 — frame 은 얻는다. */
+    @Test
+    void aRejectedCropFallsBackToTheFrameOnly() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1").setBox(Rect.newBuilder().setX(200).setY(100).setWidth(300).setHeight(500))
+                .setFrameWidth(1280).setFrameHeight(720));
+        keyframe(fall, jpeg(640, 360));
+        embedder.boxFail = http("embedding", 422);
+
+        worker.cycle();
+
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("text", "frame");
+        assertThat(ledgerRow(fall)).containsEntry("image_attempts", 0);
+        assertThat(embedder.imageCalls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void anOversizedKeyframeIsSkippedWithoutSendingIt() {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        clipRow(fall, "keyframes/" + fall + ".jpg");
+        storage.put("keyframes/" + fall + ".jpg", new byte[IndexingWorker.MAX_KEYFRAME_BYTES + 1], "image/jpeg");
+
+        worker.cycle();
+
+        assertThat(ledgerRow(fall)).containsEntry("image_skipped", "keyframe-too-large");
+        assertThat(embedder.imageCalls.get()).isZero();
+    }
+
+    /** 리뷰 S8: text·image 를 함께 쓰다 거부되면 텍스트만 다시 써서 원인 쪽만 센다. */
+    @Test
+    void aRejectedCombinedWriteBlamesOnlyTheSideThatCausedIt() throws IOException {
+        worker = imageWorker(true, 8);
+        String imageBad = save(fall("unknown-1"));
+        keyframe(imageBad, jpeg(640, 360));
+        qdrant.failWithImage = http("qdrant", 400);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(ledgerRow(imageBad).get("text_indexed_at")).isNotNull();         // 텍스트만으로는 됨
+        assertThat(ledgerRow(imageBad)).containsEntry("attempts", 0).containsEntry("image_attempts", 1);
+        assertThat(qdrant.retrieve(imageBad).orElseThrow().vectors()).containsOnlyKeys("text");
+
+        qdrant.failWithImage = null;
+        String textBad = save(fall("unknown-2"));
+        keyframe(textBad, jpeg(320, 180));
+        qdrant.failFor.put(textBad, http("qdrant", 400));                          // 이 이벤트는 무엇을 써도 거부
+
+        worker.cycle();
+
+        assertThat(ledgerRow(textBad)).containsEntry("attempts", 1).containsEntry("image_attempts", 0);
+    }
+
+    /** 장부는 포인트가 있다는데 Qdrant 에 없을 때 이미지만 쓰는 경우 → 이미지로 새로 만들고, 텍스트는 다음 사이클에 합류. */
+    @Test
+    void aLostPointIsRecreatedByTheImageAndTheTextJoinsIt() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        worker.cycle();                                                          // 텍스트만(클립 전)
+        qdrant.delete(fall);                                                     // Qdrant 데이터 유실
+        keyframe(fall, jpeg(640, 360));
+
+        worker.cycle();                                                          // update_vectors 404 → 리셋 → upsert(이미지)
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("frame");
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNull();             // 리셋으로 텍스트가 다시 할 일
+
+        worker.cycle();                                                          // 텍스트가 같은 포인트에 합류
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("text", "frame");
+        assertThat(ledgerRow(fall).get("image_indexed_at")).isNotNull();
+    }
+
+    @Test
+    void aClipDimensionChangeStopsTheCycleButKeepsTheText() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        keyframe(fall, jpeg(640, 360));
+        embedder.imageDim = 5;                                                   // 컬렉션은 3
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();
+        assertThat(ledgerRow(fall)).containsEntry("image_attempts", 0);           // 모델 문제 — 이벤트 탓 아님
+        assertThat(status.state()).isNotEqualTo(RagStatus.State.READY);
+    }
+
+    /** 리뷰 N5·S4: 클립이 다시 오면 skip 도 풀리고, 인덱싱된 이미지도 새 프레임으로 다시 한다. */
+    @Test
+    void aReplacedKeyframeIsIndexedAgain() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        clipRow(fall, "keyframes/" + fall + ".jpg");                             // 오브젝트가 아직 없음
+        worker.cycle();
+        assertThat(ledgerRow(fall)).containsEntry("image_skipped", "keyframe-missing");
+
+        storage.put("keyframes/" + fall + ".jpg", jpeg(640, 360), "image/jpeg");  // 엣지가 클립을 다시 보냄
+        db.sql("update clips set updated_at = updated_at + interval '1 second' where event_id = :id")
+                .param("id", fall).update();
+        worker.cycle();
+        assertThat(ledgerRow(fall)).containsEntry("image_skipped", null);
+        float[] before = qdrant.retrieve(fall).orElseThrow().vectors().get("frame");
+
+        storage.put("keyframes/" + fall + ".jpg", jpeg(320, 180), "image/jpeg");  // 대표 프레임 교체
+        db.sql("update clips set updated_at = updated_at + interval '1 second' where event_id = :id")
+                .param("id", fall).update();
+        worker.cycle();
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("frame")).isNotEqualTo(before);
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    /** 리뷰 N4: 그 사이 사라진 이벤트는 이미지로 포인트를 만들지 않는다. */
+    @Test
+    void vanishedEventsGetNoImagePoint() throws IOException {
+        String fall = save(fall("unknown-1"));
+        keyframe(fall, jpeg(640, 360));
+        RenderInputStore vanished = id -> id.equals(fall) ? Optional.empty() : inputs.load(id);
+        worker = newWorker(Duration.ofMinutes(5), 32, vanished, renderer, Duration.ZERO, true, true, 8);
+
+        worker.cycle();
+
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(embedder.imageCalls.get()).isZero();
     }
 
     @Test
@@ -1221,9 +1413,9 @@ class IndexingWorkerTests {
         }
 
         @Override
-        public List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage) {
+        public List<Task> due(Instant now, int textLimit, int imageLimit, int maxAttempts, boolean withImage) {
             dueAt.add(System.nanoTime());
-            return t.around(() -> d.due(now, limit, maxAttempts, withImage));
+            return t.around(() -> d.due(now, textLimit, imageLimit, maxAttempts, withImage));
         }
 
         @Override
@@ -1233,8 +1425,8 @@ class IndexingWorkerTests {
         }
 
         @Override
-        public boolean markImageIndexed(String eventId, String imageModel, Instant at) {
-            return t.around(() -> d.markImageIndexed(eventId, imageModel, at));
+        public boolean markImageIndexed(String eventId, String imageModel, Instant keyframeAt, Instant at) {
+            return t.around(() -> d.markImageIndexed(eventId, imageModel, keyframeAt, at));
         }
 
         @Override
@@ -1243,13 +1435,13 @@ class IndexingWorkerTests {
         }
 
         @Override
-        public boolean recordImageFailure(String eventId, String error, Instant nextAttemptAt) {
-            return t.around(() -> d.recordImageFailure(eventId, error, nextAttemptAt));
+        public boolean recordImageFailure(String eventId, String error, Instant keyframeAt, Instant nextAttemptAt) {
+            return t.around(() -> d.recordImageFailure(eventId, error, keyframeAt, nextAttemptAt));
         }
 
         @Override
-        public boolean markImageSkipped(String eventId, String reason) {
-            return t.around(() -> d.markImageSkipped(eventId, reason));
+        public boolean markImageSkipped(String eventId, String reason, Instant keyframeAt) {
+            return t.around(() -> d.markImageSkipped(eventId, reason, keyframeAt));
         }
 
         @Override
@@ -1316,6 +1508,14 @@ class IndexingWorkerTests {
         volatile List<int[]> lastBoxes = List.of();
         /** 이 바이트 길이의 JPEG 를 받으면 이 예외로 실패(이벤트별 이미지 실패 흉내). */
         final Map<Integer, RagDependencyException> imageFailForLength = new ConcurrentHashMap<>();
+        /** 박스가 있는 호출만 이 예외로 실패(박스 거부 422 흉내). */
+        volatile RagDependencyException boxFail;
+        /** 이미지 응답 벡터 차원(health 의 clipDim 은 3 고정) — CLIP 차원 변경 흉내. */
+        volatile int imageDim = 3;
+        /** CLIP 질의 벡터 차원 — 컬렉션과 다르면 Qdrant 가 400 으로 거부한다(검색 S5). */
+        volatile int clipQueryDim = 3;
+        /** CLIP 질의 지연(ms) — 검색 degrade 시험. */
+        volatile long clipDelayMs;
 
         @Override
         public ImageVectors embedImage(byte[] jpeg, List<int[]> boxes) {
@@ -1328,9 +1528,13 @@ class IndexingWorkerTests {
                 if (fail != null) {
                     throw fail;
                 }
+                if (boxFail != null && !boxes.isEmpty()) {
+                    throw boxFail;
+                }
                 lastBoxes = List.copyOf(boxes);
-                return new ImageVectors("fake-clip", 3, vector("frame:" + jpeg.length, 3),
-                        boxes.stream().map(b -> vector("crop:" + java.util.Arrays.toString(b), 3)).toList());
+                int dim = imageDim;
+                return new ImageVectors("fake-clip", dim, vector("frame:" + jpeg.length, dim),
+                        boxes.stream().map(b -> vector("crop:" + java.util.Arrays.toString(b), dim)).toList());
             });
         }
 
@@ -1364,7 +1568,14 @@ class IndexingWorkerTests {
                 if (clipDown != null) {
                     throw clipDown;
                 }
-                return vector("clip:" + queryMeans.getOrDefault(query, query), 3);
+                if (clipDelayMs > 0) {
+                    try {
+                        Thread.sleep(clipDelayMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return vector("clip:" + queryMeans.getOrDefault(query, query), clipQueryDim);
             });
         }
 
@@ -1405,11 +1616,20 @@ class IndexingWorkerTests {
         volatile RagDependencyException failAll;
         final Map<String, RagDependencyException> failFor = new ConcurrentHashMap<>();
         volatile Consumer<String> beforeWrite;
+        /** frame 벡터가 든 쓰기만 이 예외로 거부(이미지 벡터 거부 흉내 — S8). */
+        volatile RagDependencyException failWithImage;
 
         FlakyQdrant(QdrantClient delegate, Tracker tracker) {
             super(null, delegate.alias());
             this.delegate = delegate;
             this.tracker = tracker;
+        }
+
+        private void rejectImage(Map<String, float[]> vectors) {
+            RagDependencyException e = failWithImage;
+            if (e != null && vectors.containsKey(FRAME)) {
+                throw e;
+            }
         }
 
         private void inject(String eventId) {
@@ -1430,6 +1650,7 @@ class IndexingWorkerTests {
         public void upsert(IndexPoint point, Map<String, float[]> vectors) {
             tracker.around(() -> {
                 inject(point.eventId());
+                rejectImage(vectors);
                 delegate.upsert(point, vectors);
             });
         }
@@ -1438,6 +1659,7 @@ class IndexingWorkerTests {
         public void updateVectors(String eventId, Map<String, float[]> vectors) {
             tracker.around(() -> {
                 inject(eventId);
+                rejectImage(vectors);
                 delegate.updateVectors(eventId, vectors);
             });
         }

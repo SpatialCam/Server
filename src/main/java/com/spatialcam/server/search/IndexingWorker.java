@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -16,6 +17,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -74,7 +76,8 @@ import com.spatialcam.server.search.QdrantClient.IndexPoint;
  *
  * <h2>범위 (6-2)</h2>
  * text 벡터 + 이미지 벡터(대표 프레임 전체 = frame, 같은 프레임 이벤트의 주체 crop = person — {@link ImageCrop}).
- * 이벤트당 Qdrant 쓰기 1회, text·image 의 실패 상태는 장부에서 따로(V13). 이미지는 설정
+ * 이벤트당 Qdrant 쓰기 1회, text·image 의 실패 상태는 장부에서 따로(V13), 이미지 쪽 의존 장애는 이미지 단계만 쉰다
+ * ({@link #imagePause} — 텍스트는 계속). 대표 프레임이 바뀌면(클립 재전송) 다시 한다(V13 image_source_at). 이미지는 설정
  * {@code spatialcam.rag.indexing.images} 로 끌 수 있다(끄면 6-1 동작). 이름 변경 재렌더링(6-3)은 장부에 text_profile_version 만 기록한다.
  *
  * <h2>개인정보</h2>
@@ -87,6 +90,10 @@ public class IndexingWorker implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(IndexingWorker.class);
 
     static final String THREAD_NAME = "rag-indexer";
+    /** 같은 이벤트에서 이미지 임베딩이 이만큼 연속으로 멈추면(서비스 health 정상일 때) 그 이벤트 탓으로 센다. */
+    static final int STALLS_BEFORE_BLAME = 3;
+    /** 대표 프레임 크기 상한 — 임베딩 서비스 기본 EMBED_MAX_IMAGE_BYTES(5 MiB, 넘으면 413)와 같다. 엣지 대표 프레임은 수십 KB. */
+    static final int MAX_KEYFRAME_BYTES = 5 * 1024 * 1024;
 
     /** 사이클 결과 (테스트·진단용). */
     enum Cycle { STOPPED, PAUSED, NOT_READY, IDLE, WORKED, DEPENDENCY_DOWN }
@@ -123,6 +130,12 @@ public class IndexingWorker implements SmartLifecycle {
     /** 실행한 사이클 수(sweep·wake·이어 붙이기 모두) — 테스트·진단용. 워커 스레드만 쓴다. */
     private final java.util.concurrent.atomic.AtomicInteger cyclesRun = new java.util.concurrent.atomic.AtomicInteger();
     private Instant pausedUntil = Instant.MIN;
+    /** 이미지 단계만 쉬는 시각 — 스토리지·이미지 임베딩 장애가 텍스트 인덱싱을 막지 않게(S1). */
+    private Instant imagePausedUntil = Instant.MIN;
+    private int imageDependencyFailures;
+    /** 이미지 임베딩이 연속으로 멈춘 이벤트와 횟수 — 특정 이미지가 서비스를 넘어뜨리는지 가린다. */
+    private String stallEvent;
+    private int stallCount;
     /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
     private int textDim;
@@ -334,15 +347,17 @@ public class IndexingWorker implements SmartLifecycle {
 
         lastBatchFull = false;
         ledgerChanges = 0;
+        RagProperties.Indexing cfg = properties.indexing();
+        // 이미지 쪽만 쉬는 중이면 이미지 할 일을 가져오지 않는다(텍스트는 계속 — S1)
+        boolean imagesActive = cfg.images() && !now.isBefore(imagePausedUntil);
         try {
-            List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(),
-                    properties.indexing().images());
-            lastBatchFull = tasks.size() >= properties.indexing().batchSize();
+            List<Task> tasks = ledger.due(now, cfg.batchSize(), imagesActive ? cfg.imageBatchSize() : 0,
+                    properties.maxAttempts(), cfg.images());
             if (tasks.isEmpty()) {
                 healthy();
                 return Cycle.IDLE;
             }
-            process(tasks);
+            process(tasks, imagesActive);
         } catch (DependencyDown e) {
             if (e.dimensionMismatch) {
                 status.restart();
@@ -406,18 +421,31 @@ public class IndexingWorker implements SmartLifecycle {
     /**
      * 렌더링 → (배치) 텍스트 임베딩 → 이미지 임베딩(이벤트별) → <b>이벤트당 Qdrant 쓰기 1회</b> → 장부. 의존 장애면 {@link DependencyDown}.
      * 같은 이벤트의 text 와 image 를 따로 쓰면, 포인트가 없을 때 두 번째 upsert 가 첫 번째 벡터를 지운다(upsert = 포인트 교체, 7절)
-     * → 이번 사이클에 준비된 벡터를 이벤트별로 모아 한 번에 쓴다. 이미지 단계가 의존 장애로 멈추면 이미 준비한 텍스트는 쓰고 멈춘다.
+     * → 이번 사이클에 준비된 벡터를 이벤트별로 모아 한 번에 쓴다. 이미지 단계가 의존 장애로 멈추면 그때까지 준비한 텍스트·이미지를
+     * 쓰고 <b>이미지 쪽만</b> 쉰다(텍스트 인덱싱은 계속 — 결정 22·V13 의 "이미지가 텍스트를 막지 않음").
+     * text·image 는 각자 상한(batch-size / image-batch-size)만큼만 처리한다 — due 는 두 limit 의 합집합을 준다. 남으면 이어 붙인다.
      */
-    private void process(List<Task> tasks) {
+    private void process(List<Task> tasks, boolean imagesActive) {
+        RagProperties.Indexing cfg = properties.indexing();
         List<Prepared> toEmbed = new ArrayList<>();
+        Set<String> loaded = new HashSet<>();
+        Set<String> gone = new HashSet<>();
+        int textTaken = 0;
         for (Task task : tasks) {
             if (!task.needsText()) {
                 continue;   // 이미지 할 일만 있는 이벤트(텍스트는 끝났거나 텍스트 쪽 backoff·포기 중)
             }
+            if (textTaken >= cfg.batchSize()) {
+                lastBatchFull = true;   // 다른 쪽 limit 으로 들어온 텍스트 할 일 — 다음 사이클
+                continue;
+            }
+            textTaken++;
             Optional<RenderInput> input = inputs.load(task.eventId());   // DB 오류는 사이클 전체가 쉰다
             if (input.isEmpty()) {
-                continue;   // 그 사이 사라진 이벤트
+                gone.add(task.eventId());   // 그 사이 사라진 이벤트
+                continue;
             }
+            loaded.add(task.eventId());
             Rendered rendered;
             try {
                 rendered = renderer.render(input.get());
@@ -438,24 +466,32 @@ public class IndexingWorker implements SmartLifecycle {
             }
             toEmbed.add(new Prepared(task, rendered, version));
         }
+        if (textTaken >= cfg.batchSize()) {
+            lastBatchFull = true;
+        }
         Map<Task, TextVector> text = new LinkedHashMap<>();
         if (!toEmbed.isEmpty()) {
             embed(toEmbed).forEach((p, v) -> text.put(p.task(), new TextVector(p, v)));
         }
-        Map<Task, Map<String, float[]>> images;
+        ImageStage stage;
         try {
-            images = images(tasks);
-        } catch (DependencyDown down) {
-            write(text, Map.of());   // 이미 준비한 텍스트는 버리지 않는다
-            throw down;
+            stage = imagesActive ? images(tasks, loaded, gone) : ImageStage.NONE;
+        } catch (DependencyDown mismatch) {
+            write(text, Map.of());   // CLIP 차원 불일치(전역) — 이미 준비한 텍스트는 버리지 않는다
+            throw mismatch;
         }
-        write(text, images);
+        write(text, stage.vectors());   // 멈추기 전까지 준비한 이미지도 같이(S1)
+        if (stage.downReason() != null) {
+            imagePause(stage.downReason());
+        } else if (stage.ran()) {
+            imageHealthy();
+        }
     }
 
     /** 배치 임베딩. 배치가 실패하면 한 건씩 다시 보내 누구 탓인지(혹은 서비스 전체 문제인지) 가린다. */
     private Map<Prepared, float[]> embed(List<Prepared> batch) {
         Map<Prepared, float[]> out = new LinkedHashMap<>();
-        Outcomes outcomes = new Outcomes(IndexingWorker.this::eventFailed);
+        Outcomes outcomes = new Outcomes();
         try {
             EmbeddingClient.Vectors v = embedding.embedPassages(batch.stream().map(p -> p.rendered.sentence()).toList());
             noteModel(v);
@@ -469,7 +505,7 @@ public class IndexingWorker implements SmartLifecycle {
                 throw new DependencyDown(e.getMessage());
             }
             if (batch.size() == 1) {
-                outcomes.failed(batch.get(0).task, kind, e.getMessage());
+                outcomes.failed(batch.get(0).task, kind, e.getMessage(), this::eventFailed);
                 outcomes.settle();
                 return out;
             }
@@ -485,7 +521,7 @@ public class IndexingWorker implements SmartLifecycle {
                 if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
                     throw new DependencyDown(e.getMessage());
                 }
-                outcomes.failed(p.task, kind, e.getMessage());
+                outcomes.failed(p.task, kind, e.getMessage(), this::eventFailed);
             }
         }
         outcomes.settle();
@@ -497,46 +533,62 @@ public class IndexingWorker implements SmartLifecycle {
      * ({@link ImageCrop}: 같은 프레임 이벤트·좌표 변환·생략 규칙) → 임베딩 1회(frame + crop). 상한을 넘는 나머지는 다음 사이클로
      * (배치가 꽉 찬 것으로 보고 이어 붙인다).
      * <ul>
-     *   <li>스토리지 장애(연결·timeout·5xx) = 의존 장애 — 워커 전체가 쉰다(이벤트를 실패로 세지 않는다).</li>
-     *   <li>오브젝트 없음·JPEG 아님 = 다시 해도 같은 결과 → {@link EventIndexStore#markImageSkipped}(텍스트는 계속).</li>
-     *   <li>임베딩 4xx·해석 불가 = 텍스트와 같은 판정(같은 단계 결과 비교) → 그 이벤트의 이미지 실패만 센다(V13).</li>
+     *   <li>스토리지·이미지 임베딩 장애(연결·timeout·5xx·버킷 없음) = 이미지 쪽만 쉰다({@link #imagePause}) — 여기서 멈추고 그때까지
+     *       준비한 벡터를 돌려준다. 이벤트를 세지 않는다. 단 <b>같은 이벤트에서 연속 {@value #STALLS_BEFORE_BLAME}번</b> 임베딩이
+     *       멈췄는데 서비스 health 는 정상이면 그 이미지가 서비스를 넘어뜨리는 것으로 보고 그 이벤트의 이미지 실패로 센다(무한 정지
+     *       방지).</li>
+     *   <li>오브젝트 없음·JPEG 아님·크기 상한 초과(413 포함) = 다시 해도 같은 결과 → {@link EventIndexStore#markImageSkipped}.</li>
+     *   <li>임베딩 4xx(422 디코딩 불가·박스 거부 등) = <b>비교 없이</b> 그 이벤트의 이미지 실패(S2) — 박스가 있었으면 박스 없이 한 번
+     *       더(frame 만이라도). JPEG 헤더 판독의 예기치 못한 오류도 이벤트 실패(skip 아님 — 영원하다는 근거가 없다).</li>
+     *   <li>해석 불가 응답·500 = 같은 단계 결과 비교({@link Outcomes}) — 모두 실패면 서비스 문제로 보고 이미지 쪽만 쉰다.</li>
+     *   <li>그 사이 사라진 이벤트는 건너뛴다(삭제된 이벤트의 포인트를 이미지 upsert 로 되살리지 않게).</li>
      * </ul>
      */
-    private Map<Task, Map<String, float[]>> images(List<Task> tasks) {
+    private ImageStage images(List<Task> tasks, Set<String> loaded, Set<String> gone) {
         Map<Task, Map<String, float[]>> out = new LinkedHashMap<>();
-        RagProperties.Indexing cfg = properties.indexing();
-        if (!cfg.images()) {
-            return out;
-        }
-        Outcomes outcomes = new Outcomes(IndexingWorker.this::imageFailed);
+        Outcomes outcomes = new Outcomes();
         int taken = 0;
         for (Task task : tasks) {
             if (!task.needsImage()) {
                 continue;
             }
-            if (taken >= cfg.imageBatchSize()) {
+            if (taken >= properties.indexing().imageBatchSize()) {
                 lastBatchFull = true;   // 이미지 할 일이 더 있다 → 이어 붙인다
                 break;
+            }
+            if (gone.contains(task.eventId())
+                    || (!loaded.contains(task.eventId()) && inputs.load(task.eventId()).isEmpty())) {
+                continue;
             }
             taken++;
             Optional<byte[]> jpeg;
             try {
                 jpeg = storage.read(task.keyframeKey());
             } catch (ObjectStorageException e) {
-                throw new DependencyDown("object storage read failed: " + e.getClass().getSimpleName());
+                return finish(out, outcomes, "object storage read failed (" + causeName(e) + ")");
             }
             if (jpeg.isEmpty()) {
                 skipImage(task, "keyframe-missing");
                 continue;
             }
-            Optional<ImageCrop.Size> size = ImageCrop.jpegSize(jpeg.get());
+            if (jpeg.get().length > MAX_KEYFRAME_BYTES) {
+                skipImage(task, "keyframe-too-large");   // 임베딩 서비스 상한(413)에 보내지 않는다
+                continue;
+            }
+            Optional<ImageCrop.Size> size;
+            try {
+                size = ImageCrop.jpegSize(jpeg.get());
+            } catch (RuntimeException e) {
+                imageFailed(task, "jpeg header " + e.getClass().getSimpleName());
+                continue;
+            }
             if (size.isEmpty()) {
                 skipImage(task, "keyframe-unreadable");
                 continue;
             }
             List<int[]> boxes = cropBox(task, size.get()).map(b -> List.of(b.toArray())).orElse(List.of());
             try {
-                EmbeddingClient.ImageVectors v = embedding.embedImage(jpeg.get(), boxes);
+                EmbeddingClient.ImageVectors v = embedImage(task, jpeg.get(), boxes);
                 noteImageModel(v);
                 Map<String, float[]> named = new LinkedHashMap<>();
                 named.put(QdrantClient.FRAME, checkClipDim(v.frame()));
@@ -545,16 +597,88 @@ public class IndexingWorker implements SmartLifecycle {
                 }
                 out.put(task, named);
                 outcomes.succeeded();
+                stallEvent = null;
+                stallCount = 0;
             } catch (RagDependencyException e) {
                 Kind kind = IndexingFailures.classify(e);
                 if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
-                    throw new DependencyDown(e.getMessage());
+                    if (!blameStall(task, e.getMessage())) {
+                        return finish(out, outcomes, e.getMessage());
+                    }
+                } else if (isStatus(e, 413)) {
+                    skipImage(task, "keyframe-too-large");
+                } else if (kind == Kind.EVENT && e.reason() == RagDependencyException.Reason.HTTP_STATUS) {
+                    imageFailed(task, e.getMessage());   // 4xx = 그 이미지의 입력 거부 — 비교하지 않는다(S2)
+                } else {
+                    outcomes.failed(task, kind, e.getMessage(), this::imageFailed);
                 }
-                outcomes.failed(task, kind, e.getMessage());
             }
         }
-        outcomes.settle();
-        return out;
+        if (taken >= properties.indexing().imageBatchSize()) {
+            lastBatchFull = true;   // 상한만큼 했다 — 더 있을 수 있다(due 의 image limit 과 같은 값)
+        }
+        return finish(out, outcomes, null);
+    }
+
+    /** 이미지 단계 마무리: 모은 이벤트 실패를 판정한다. 모두 실패(서비스 문제)면 이미지 쪽만 쉬는 사유로 바꾼다. */
+    private ImageStage finish(Map<Task, Map<String, float[]>> out, Outcomes outcomes, String downReason) {
+        try {
+            outcomes.settle();
+        } catch (DependencyDown serviceWide) {
+            if (downReason == null) {
+                downReason = serviceWide.getMessage();
+            }
+        }
+        return new ImageStage(out, downReason, true);
+    }
+
+    /**
+     * 이미지 임베딩의 의존 장애가 같은 이벤트에서 연속으로 났는가. {@value #STALLS_BEFORE_BLAME}번째이고 서비스 health 가 정상이면
+     * 그 이벤트의 이미지 실패로 세고 true(이미지 쪽을 쉬지 않고 다음 이벤트로). 아니면 false(쉰다).
+     */
+    private boolean blameStall(Task task, String reason) {
+        if (task.eventId().equals(stallEvent)) {
+            stallCount++;
+        } else {
+            stallEvent = task.eventId();
+            stallCount = 1;
+        }
+        if (stallCount < STALLS_BEFORE_BLAME || !embeddingReady()) {
+            return false;
+        }
+        stallEvent = null;
+        stallCount = 0;
+        imageFailed(task, reason + " (stalled " + STALLS_BEFORE_BLAME + " times while the service is up)");
+        return true;
+    }
+
+    private boolean embeddingReady() {
+        try {
+            return embedding.health().ready();
+        } catch (RagDependencyException e) {
+            return false;
+        }
+    }
+
+    /** 이미지 임베딩. 박스가 422 로 거부되면 박스 없이 한 번 더 — frame 벡터라도 얻는다(박스 좌표만의 문제일 수 있다, N2). */
+    private EmbeddingClient.ImageVectors embedImage(Task task, byte[] jpeg, List<int[]> boxes) {
+        try {
+            return embedding.embedImage(jpeg, boxes);
+        } catch (RagDependencyException e) {
+            if (boxes.isEmpty() || !isStatus(e, 422)) {
+                throw e;
+            }
+            log.debug("RAG image indexing: crop of event {} rejected (422), retrying with the frame only", task.eventId());
+            return embedding.embedImage(jpeg, List.of());
+        }
+    }
+
+    private static boolean isStatus(RagDependencyException e, int status) {
+        return e.reason() == RagDependencyException.Reason.HTTP_STATUS && e.status() == status;
+    }
+
+    private static String causeName(Exception e) {
+        return e.getCause() == null ? e.getClass().getSimpleName() : e.getCause().getClass().getSimpleName();
     }
 
     /** person crop 박스 — 설정이 켜져 있고, 대표 프레임과 box 가 같은 프레임인 이벤트이고, 좌표를 믿을 수 있을 때만. */
@@ -567,7 +691,8 @@ public class IndexingWorker implements SmartLifecycle {
 
     /**
      * 이벤트별 Qdrant 쓰기 1회(포인트가 있으면 update_vectors, 없으면 upsert) → 성공하면 장부(text·image 각각). 쓰기 실패는 같은
-     * 단계 결과 비교로 판정하고, 그 이벤트에서 쓰려던 쪽(text·image)의 실패로 센다.
+     * 단계 결과 비교로 판정한다. text·image 를 <b>함께</b> 쓰다 거부되면 텍스트만 다시 써서 원인 쪽을 가린다(S8): 텍스트만 되면
+     * 이미지 벡터 탓(image_attempts), 텍스트만으로도 거부되면 텍스트(포인트) 쪽 탓(attempts). 한쪽만 쓰던 이벤트는 그쪽 탓.
      */
     private void write(Map<Task, TextVector> text, Map<Task, Map<String, float[]>> images) {
         Set<Task> all = new LinkedHashSet<>(text.keySet());
@@ -575,62 +700,80 @@ public class IndexingWorker implements SmartLifecycle {
         if (all.isEmpty()) {
             return;
         }
-        Outcomes outcomes = new Outcomes((task, error) -> {
-            if (text.containsKey(task)) {
-                eventFailed(task, error);
-            }
-            if (images.containsKey(task)) {
-                imageFailed(task, error);
-            }
-        });
+        Outcomes outcomes = new Outcomes();
         for (Task task : all) {
-            Map<String, float[]> named = new LinkedHashMap<>();
             TextVector t = text.get(task);
+            Map<String, float[]> image = images.get(task);
+            Map<String, float[]> named = new LinkedHashMap<>();
             if (t != null) {
                 named.put(QdrantClient.TEXT, t.vector());
             }
-            Map<String, float[]> image = images.get(task);
             if (image != null) {
                 named.putAll(image);
             }
             try {
-                if (task.pointExists()) {
-                    try {
-                        qdrant.updateVectors(task.eventId(), named);
-                    } catch (RagDependencyException.PointNotFound gone) {
-                        // 장부는 "있음" 인데 Qdrant 에 없다(볼륨 유실·재구축) → 장부를 비우고 새로 만든다. 실패로 세지 않는다.
-                        // 이번에 쓰지 않은 쪽(text 나 image)은 리셋으로 다시 할 일이 된다
-                        ledger.resetPoint(task.eventId());
-                        qdrant.upsert(point(task), named);
-                    }
-                } else {
-                    qdrant.upsert(point(task), named);
-                }
+                put(task, named);
                 outcomes.succeeded();
-                Instant now = clock.instant();
-                if (t != null) {
-                    if (ledger.markTextIndexed(task.eventId(), t.prepared().rendered.hash(), t.prepared().profileVersion,
-                            textModel, task.textGeneration(), now)) {
-                        ledgerChanges++;
-                    } else {
-                        log.debug("RAG index: event {} changed while indexing, will be redone", task.eventId());
-                    }
-                }
-                if (image != null && ledger.markImageIndexed(task.eventId(), imageModel, now)) {
-                    ledgerChanges++;
-                }
+                recordWritten(task, t, image);
             } catch (RagDependencyException e) {
-                Kind kind = IndexingFailures.classify(e);
-                if (kind == Kind.DEPENDENCY) {
-                    throw new DependencyDown(e.getMessage());
+                throwIfDependency(e);
+                if (t == null || image == null) {
+                    outcomes.failed(task, IndexingFailures.classify(e), e.getMessage(),
+                            t != null ? this::eventFailed : this::imageFailed);
+                    continue;
                 }
-                if (kind == Kind.REINITIALIZE) {
-                    throw DependencyDown.reinitialize(e.getMessage());
+                try {
+                    put(task, Map.of(QdrantClient.TEXT, t.vector()));
+                    outcomes.succeeded();
+                    recordWritten(task, t, null);
+                    imageFailed(task, "image vectors rejected: " + e.getMessage());
+                } catch (RagDependencyException textOnly) {
+                    throwIfDependency(textOnly);
+                    outcomes.failed(task, IndexingFailures.classify(textOnly), textOnly.getMessage(), this::eventFailed);
                 }
-                outcomes.failed(task, kind, e.getMessage());
             }
         }
         outcomes.settle();
+    }
+
+    /** 포인트가 있으면 update_vectors, 없으면 upsert. 장부는 "있음" 인데 Qdrant 에 없으면 장부를 비우고 새로 만든다(실패 아님). */
+    private void put(Task task, Map<String, float[]> named) {
+        if (!task.pointExists()) {
+            qdrant.upsert(point(task), named);
+            return;
+        }
+        try {
+            qdrant.updateVectors(task.eventId(), named);
+        } catch (RagDependencyException.PointNotFound gone) {
+            // 볼륨 유실·재구축 — 이번에 쓰지 않은 쪽(text 나 image)은 리셋으로 다시 할 일이 된다
+            ledger.resetPoint(task.eventId());
+            qdrant.upsert(point(task), named);
+        }
+    }
+
+    private void recordWritten(Task task, TextVector t, Map<String, float[]> image) {
+        Instant now = clock.instant();
+        if (t != null) {
+            if (ledger.markTextIndexed(task.eventId(), t.prepared().rendered.hash(), t.prepared().profileVersion,
+                    textModel, task.textGeneration(), now)) {
+                ledgerChanges++;
+            } else {
+                log.debug("RAG index: event {} changed while indexing, will be redone", task.eventId());
+            }
+        }
+        if (image != null && ledger.markImageIndexed(task.eventId(), imageModel, task.keyframeAt(), now)) {
+            ledgerChanges++;
+        }
+    }
+
+    private static void throwIfDependency(RagDependencyException e) {
+        Kind kind = IndexingFailures.classify(e);
+        if (kind == Kind.DEPENDENCY) {
+            throw new DependencyDown(e.getMessage());
+        }
+        if (kind == Kind.REINITIALIZE) {
+            throw DependencyDown.reinitialize(e.getMessage());
+        }
     }
 
     private static IndexPoint point(Task t) {
@@ -683,7 +826,8 @@ public class IndexingWorker implements SmartLifecycle {
     /** 그 이벤트의 <b>이미지</b> 고유 실패: image_attempts + 1, 이미지 backoff(V13 — 텍스트 작업은 막지 않는다). 상한이면 WARN 1회. */
     private void imageFailed(Task task, String error) {
         int attempts = task.imageAttempts() + 1;
-        if (ledger.recordImageFailure(task.eventId(), error, clock.instant().plus(backoff(attempts)))) {
+        if (ledger.recordImageFailure(task.eventId(), error, task.keyframeAt(),
+                clock.instant().plus(backoff(attempts)))) {
             ledgerChanges++;
         }
         if (attempts >= properties.maxAttempts()) {
@@ -693,7 +837,7 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 이미지를 만들지 않기로 확정(다시 해도 같은 결과). 텍스트는 계속 인덱싱된다. */
     private void skipImage(Task task, String reason) {
-        if (ledger.markImageSkipped(task.eventId(), reason)) {
+        if (ledger.markImageSkipped(task.eventId(), reason, task.keyframeAt())) {
             ledgerChanges++;
         }
         log.info("RAG image indexing skipped event {}: {}", task.eventId(), reason);
@@ -709,6 +853,30 @@ public class IndexingWorker implements SmartLifecycle {
         } else {
             log.debug("RAG indexing still paused ({}): {}, next try in {}", dependencyFailures, reason, wait);
         }
+    }
+
+    /**
+     * 이미지 쪽 의존 장애(스토리지·이미지 임베딩): 이미지 단계만 쉰다(지수 backoff, 상한 retryMax) — 텍스트 사이클은 계속 돈다.
+     * 연속 장애의 첫 번째만 WARN. 이벤트를 세지 않는다.
+     */
+    private void imagePause(String reason) {
+        imageDependencyFailures++;
+        Duration wait = backoff(imageDependencyFailures);
+        imagePausedUntil = clock.instant().plus(wait);
+        if (imageDependencyFailures == 1) {
+            log.warn("RAG image indexing paused: {} (text indexing continues; images retried with backoff,"
+                    + " events are not counted as failed)", reason);
+        } else {
+            log.debug("RAG image indexing still paused ({}): {}, next try in {}", imageDependencyFailures, reason, wait);
+        }
+    }
+
+    private void imageHealthy() {
+        if (imageDependencyFailures > 0) {
+            log.info("RAG image indexing resumed after {} paused cycles", imageDependencyFailures);
+        }
+        imageDependencyFailures = 0;
+        imagePausedUntil = Instant.MIN;
     }
 
     /**
@@ -753,6 +921,11 @@ public class IndexingWorker implements SmartLifecycle {
         return pausedUntil;
     }
 
+    /** 테스트·진단용. */
+    Instant imagePausedUntil() {
+        return imagePausedUntil;
+    }
+
     /** 실행한 사이클 수 — 테스트·진단용. */
     int cyclesRun() {
         return cyclesRun.get();
@@ -775,6 +948,11 @@ public class IndexingWorker implements SmartLifecycle {
     }
 
     private record TextVector(Prepared prepared, float[] vector) {
+    }
+
+    /** 이미지 단계 결과: 준비된 벡터, 이미지 쪽만 쉬어야 하는 사유(없으면 null), 단계가 돌았는가. */
+    private record ImageStage(Map<Task, Map<String, float[]>> vectors, String downReason, boolean ran) {
+        static final ImageStage NONE = new ImageStage(Map.of(), null, false);
     }
 
     /** 의존 장애(또는 차원 불일치)로 이 사이클을 멈춘다. 이미 처리한 이벤트의 기록은 남는다. */
@@ -805,25 +983,23 @@ public class IndexingWorker implements SmartLifecycle {
     /**
      * 한 단계(임베딩 / Qdrant 쓰기)의 이벤트별 결과를 모았다가 판정한다:
      * <ul>
-     *   <li>다른 이벤트가 성공했다 → 서비스는 살아 있다 → 실패한 이벤트들은 그 이벤트 탓(attempts + 1).</li>
+     *   <li>다른 이벤트가 성공했다 → 서비스는 살아 있다 → 실패한 이벤트들은 그 이벤트 탓(각자의 기록 방법으로).</li>
      *   <li>아무도 성공하지 못했고 2건 이상 실패 → 서비스 전체 문제 → 장애(세지 않음).</li>
      *   <li>한 건뿐이고 실패 → 4xx·해석 불가면 그 이벤트 탓, 500 이면 비교할 대상이 없어 장애.</li>
      * </ul>
      */
-    private final class Outcomes {
+    private static final class Outcomes {
 
-        private final Map<Task, String> failed = new LinkedHashMap<>();
-        /** 이벤트 탓으로 판정된 실패를 적는 곳 — 텍스트(attempts) / 이미지(image_attempts) / 쓰기(쓰려던 쪽). */
-        private final java.util.function.BiConsumer<Task, String> record;
+        private record Failure(String error, BiConsumer<Task, String> record) {
+        }
+
+        private final Map<Task, Failure> failed = new LinkedHashMap<>();
         private boolean anySuspect;
         private boolean anySuccess;
 
-        Outcomes(java.util.function.BiConsumer<Task, String> record) {
-            this.record = record;
-        }
-
-        void failed(Task task, Kind kind, String error) {
-            failed.put(task, error);
+        /** @param record 이벤트 탓으로 판정되면 적는 곳 — 텍스트(attempts) / 이미지(image_attempts) */
+        void failed(Task task, Kind kind, String error, BiConsumer<Task, String> record) {
+            failed.put(task, new Failure(error, record));
             anySuspect |= kind == Kind.SUSPECT;
         }
 
@@ -835,14 +1011,15 @@ public class IndexingWorker implements SmartLifecycle {
             if (failed.isEmpty()) {
                 return;
             }
-            String first = failed.values().iterator().next();
+            String first = failed.values().iterator().next().error();
             if (!anySuccess && failed.size() >= 2) {
                 throw new DependencyDown(first + " (all " + failed.size() + " events failed — service-wide problem)");
             }
             if (!anySuccess && anySuspect) {
                 throw new DependencyDown(first);
             }
-            failed.forEach(record);
+            failed.forEach((task, f) -> f.record().accept(task, f.error()));
         }
     }
+
 }

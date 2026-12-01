@@ -34,6 +34,10 @@ public class JdbcEventIndexStore implements EventIndexStore {
      *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
      * text·image 할 일은 <b>각자의 실패 상태</b>로 판정한다(V13): text = attempts·next_attempt_at, image = image_attempts·
      *   image_next_attempt_at·image_skipped. 한쪽의 backoff·포기가 다른 쪽을 막지 않는다 — 깨진 대표 프레임이 텍스트 재렌더링을 막지 않게.
+         * 대표 프레임이 바뀌었으면(clips.updated_at ≠ image_source_at — 클립 재전송) 이미지 상태(인덱싱됨·skip·실패·포기)는 옛 프레임의
+     *   것이라 무시하고 다시 할 일로 낸다(그때 image_attempts 는 0 으로 읽는다).
+     * text·image 할 일은 <b>각자의 limit</b> 으로 가져와 합친다(union) — 재구축 때 텍스트 처리량이 이미지 상한에 묶이지 않고,
+     *   이미지만 남은 이벤트가 텍스트 배치 자리를 차지하지 않는다.
      */
     /**
      * 접기 키(rag_design 4절): Loitering 이면 payload 의 episode_id(STARTED·ENDED 를 묶음), 아니면(또는 구 엣지라 비었으면)
@@ -43,19 +47,23 @@ public class JdbcEventIndexStore implements EventIndexStore {
             + " then e.payload ->> 'episode_id' else e.event_id end";
 
     private static final String DUE = """
-            select * from (
+            with d as (
                 select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
                        %s as episode_key,
                        (x.text_indexed_at is null
                         and coalesce(x.attempts, 0) < :maxAttempts
                         and (x.next_attempt_at is null or x.next_attempt_at <= :now)) as needs_text,
                        (:withImage and c.keyframe_key is not null
-                        and x.image_indexed_at is null and x.image_skipped is null
-                        and coalesce(x.image_attempts, 0) < :maxAttempts
-                        and (x.image_next_attempt_at is null or x.image_next_attempt_at <= :now)) as needs_image,
+                        and (x.image_source_at is distinct from c.updated_at
+                             or (x.image_indexed_at is null and x.image_skipped is null
+                                 and x.image_attempts < :maxAttempts
+                                 and (x.image_next_attempt_at is null or x.image_next_attempt_at <= :now)))) as needs_image,
                        (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
                        x.text_hash, x.text_model, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,
-                       coalesce(x.attempts, 0) as attempts, coalesce(x.image_attempts, 0) as image_attempts,
+                       c.updated_at as keyframe_at,
+                       coalesce(x.attempts, 0) as attempts,
+                       case when x.image_source_at is distinct from c.updated_at then 0
+                            else coalesce(x.image_attempts, 0) end as image_attempts,
                        e.box_x, e.box_y, e.box_w, e.box_h,
                        coalesce(e.frame_width, 0) as frame_width, coalesce(e.frame_height, 0) as frame_height,
                        e.payload ->> 'phase' as phase, e.payload ->> 'end' as transit_end
@@ -63,10 +71,11 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 left join event_index x on x.event_id = e.event_id
                 left join clips c on c.event_id = e.event_id
                 where e.type in (1, 2, 3)
-            ) d
-            where d.needs_text or d.needs_image
-            order by d.wall_time desc, d.event_id desc
-            limit :limit
+            )
+            (select * from d where d.needs_text order by d.wall_time desc, d.event_id desc limit :textLimit)
+            union
+            (select * from d where d.needs_image order by d.wall_time desc, d.event_id desc limit :imageLimit)
+            order by wall_time desc, event_id desc
             """.formatted(EPISODE_KEY);
 
     /** 세대가 같을 때만 갱신(on conflict … where) — 렌더링 중 태그가 바뀌었으면 0행 → false. */
@@ -85,37 +94,56 @@ public class JdbcEventIndexStore implements EventIndexStore {
             where event_index.text_generation = excluded.text_generation
             """;
 
+    /** 이미지 상태가 가리키는 대표 프레임의 판 — 워커가 due 에서 읽은 값(없으면 지금 clips 의 값). */
+    private static final String SOURCE = "coalesce(:source, (select c.updated_at from clips c where c.event_id = :eventId))";
+
     private static final String MARK_IMAGE = """
-            insert into event_index (event_id, image_model, image_indexed_at)
-            select :eventId, :model, :at
+            insert into event_index (event_id, image_model, image_indexed_at, image_source_at)
+            select :eventId, :model, :at, %s
             where exists (select 1 from events where event_id = :eventId)
             on conflict (event_id) do update set
                 image_model           = excluded.image_model,
                 image_indexed_at      = excluded.image_indexed_at,
+                image_source_at       = excluded.image_source_at,
                 image_attempts        = 0,
                 image_next_attempt_at = null,
                 image_skipped         = null,
                 last_error            = case when event_index.attempts = 0 then null else event_index.last_error end
-            """;
+            """.formatted(SOURCE);
 
+    /**
+     * 대표 프레임이 바뀐 뒤의 첫 실패면 횟수를 1 부터 다시 센다(옛 프레임의 실패는 근거가 아니다). 이미지 실패·skip 은 옛 프레임의
+     * 인덱싱 기록도 지운다 — 바뀐 프레임을 시도했다는 것은 기록된 이미지가 이미 옛것이라는 뜻(CHECK: indexed ⇒ model 을 함께).
+     */
     private static final String IMAGE_FAILURE = """
-            insert into event_index (event_id, image_attempts, image_next_attempt_at, last_error)
-            select :eventId, 1, :next, :error
+            insert into event_index (event_id, image_attempts, image_next_attempt_at, image_source_at, last_error)
+            select :eventId, 1, :next, %s, :error
             where exists (select 1 from events where event_id = :eventId)
             on conflict (event_id) do update set
-                image_attempts        = event_index.image_attempts + 1,
+                image_attempts        = case when event_index.image_source_at is distinct from excluded.image_source_at
+                                             then 1 else event_index.image_attempts + 1 end,
                 image_next_attempt_at = excluded.image_next_attempt_at,
+                image_source_at       = excluded.image_source_at,
+                image_indexed_at      = null,
+                image_model           = null,
+                image_skipped         = null,
                 last_error            = excluded.last_error
-            """;
+            """.formatted(SOURCE);
 
+    /** skip 은 확정 — 이미지 실패 상태를 지우고, 텍스트가 실패 중이 아니면 last_error 도 지운다(N1). */
     private static final String IMAGE_SKIP = """
-            insert into event_index (event_id, image_skipped)
-            select :eventId, :reason
+            insert into event_index (event_id, image_skipped, image_source_at)
+            select :eventId, :reason, %s
             where exists (select 1 from events where event_id = :eventId)
             on conflict (event_id) do update set
                 image_skipped         = excluded.image_skipped,
-                image_next_attempt_at = null
-            """;
+                image_source_at       = excluded.image_source_at,
+                image_attempts        = 0,
+                image_next_attempt_at = null,
+                image_indexed_at      = null,
+                image_model           = null,
+                last_error            = case when event_index.attempts = 0 then null else event_index.last_error end
+            """.formatted(SOURCE);
 
     private static final String FAILURE = """
             insert into event_index (event_id, attempts, next_attempt_at, last_error)
@@ -141,6 +169,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 image_attempts       = 0,
                 image_next_attempt_at = null,
                 image_skipped        = null,
+                image_source_at      = null,
                 last_error           = null
             """;
 
@@ -149,10 +178,11 @@ public class JdbcEventIndexStore implements EventIndexStore {
     private final JdbcClient jdbc;
 
     @Override
-    public List<Task> due(Instant now, int limit, int maxAttempts, boolean withImage) {
+    public List<Task> due(Instant now, int textLimit, int imageLimit, int maxAttempts, boolean withImage) {
         return jdbc.sql(DUE)
                 .param("now", timestamp(Objects.requireNonNull(now, "now")), Types.TIMESTAMP_WITH_TIMEZONE)
-                .param("limit", limit)
+                .param("textLimit", textLimit)
+                .param("imageLimit", withImage ? imageLimit : 0)
                 .param("maxAttempts", maxAttempts)
                 .param("withImage", withImage)
                 .query((rs, n) -> new Task(
@@ -175,7 +205,8 @@ public class JdbcEventIndexStore implements EventIndexStore {
                         rs.getInt("frame_width"),
                         rs.getInt("frame_height"),
                         rs.getString("phase"),
-                        rs.getString("transit_end")))
+                        rs.getString("transit_end"),
+                        instant(rs, "keyframe_at")))
                 .list();
     }
 
@@ -193,10 +224,11 @@ public class JdbcEventIndexStore implements EventIndexStore {
     }
 
     @Override
-    public boolean markImageIndexed(String eventId, String imageModel, Instant at) {
+    public boolean markImageIndexed(String eventId, String imageModel, Instant keyframeAt, Instant at) {
         return jdbc.sql(MARK_IMAGE)
                 .param("eventId", Objects.requireNonNull(eventId, "eventId"))
                 .param("model", Objects.requireNonNull(imageModel, "imageModel"))
+                .param("source", keyframeAt == null ? null : timestamp(keyframeAt), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("at", timestamp(Objects.requireNonNull(at, "at")), Types.TIMESTAMP_WITH_TIMEZONE)
                 .update() == 1;
     }
@@ -212,9 +244,10 @@ public class JdbcEventIndexStore implements EventIndexStore {
     }
 
     @Override
-    public boolean recordImageFailure(String eventId, String error, Instant nextAttemptAt) {
+    public boolean recordImageFailure(String eventId, String error, Instant keyframeAt, Instant nextAttemptAt) {
         return jdbc.sql(IMAGE_FAILURE)
                 .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("source", keyframeAt == null ? null : timestamp(keyframeAt), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("next", timestamp(Objects.requireNonNull(nextAttemptAt, "nextAttemptAt")),
                         Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("error", sanitize(error), Types.VARCHAR)
@@ -222,9 +255,10 @@ public class JdbcEventIndexStore implements EventIndexStore {
     }
 
     @Override
-    public boolean markImageSkipped(String eventId, String reason) {
+    public boolean markImageSkipped(String eventId, String reason, Instant keyframeAt) {
         return jdbc.sql(IMAGE_SKIP)
                 .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("source", keyframeAt == null ? null : timestamp(keyframeAt), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("reason", sanitize(Objects.requireNonNull(reason, "reason")), Types.VARCHAR)
                 .update() == 1;
     }

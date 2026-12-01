@@ -34,6 +34,16 @@ class ImageCropTests {
         assertThat(ImageCrop.jpegSize(png.toByteArray())).isEmpty();
     }
 
+    /** 잘린 JPEG(SOI 직후·헤더 중간에서 끊김) — 헤더를 못 읽으면 empty(skip), 예외로 새지 않는다. */
+    @Test
+    void truncatedJpegHasNoSize() throws IOException {
+        byte[] full = jpeg(640, 360);
+        assertThat(ImageCrop.jpegSize(java.util.Arrays.copyOf(full, 2))).isEmpty();
+        assertThat(ImageCrop.jpegSize(java.util.Arrays.copyOf(full, 20))).isEmpty();
+        assertThat(ImageCrop.jpegSize(java.util.Arrays.copyOf(full, full.length / 2)))
+                .contains(new Size(640, 360));                                         // 헤더(SOF)가 남아 있으면 크기는 읽힌다
+    }
+
     @Test
     void boxIsScaledByTheKeyframeRatio() {
         assertThat(ImageCrop.personBox(new int[] {200, 100, 300, 500}, 1280, 720, KEYFRAME))

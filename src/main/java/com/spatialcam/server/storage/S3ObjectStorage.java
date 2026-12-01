@@ -65,12 +65,16 @@ public class S3ObjectStorage implements ObjectStorage {
         }
     }
 
-    /** 없는 key·버킷 = empty(그 오브젝트 고유 — 다시 해도 같음), 그 밖의 SDK 오류(연결·timeout·5xx) = 일시 장애. */
+    /**
+     * 없는 key = empty(그 오브젝트 고유 — 다시 해도 같음). 버킷이 없음은 오브젝트 하나의 문제가 아니라 설정·볼륨 문제(모든 읽기가
+     * 같이 실패) → 일시 장애로 올린다 — empty 로 보면 호출한 쪽이 대표 프레임을 전부 "없음" 으로 확정해 버린다.
+     * 그 밖의 SDK 오류(연결·timeout·5xx)도 일시 장애.
+     */
     @Override
     public Optional<byte[]> read(String key) {
         try {
             return Optional.of(s3.getObjectAsBytes(b -> b.bucket(props.bucket()).key(key)).asByteArray());
-        } catch (NoSuchKeyException | NoSuchBucketException e) {
+        } catch (NoSuchKeyException e) {
             return Optional.empty();
         } catch (SdkException e) {
             throw new ObjectStorageException("read failed: " + key, e);

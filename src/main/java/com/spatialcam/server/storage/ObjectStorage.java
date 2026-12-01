@@ -26,8 +26,9 @@ public interface ObjectStorage {
     /**
      * 오브젝트 바이트 전체(대표 프레임처럼 작은 것 — RAG 이미지 벡터, 6-2).
      *
-     * @return 없는 key(또는 버킷)면 empty — 다시 해도 같은 결과(그 오브젝트 고유 문제)
-     * @throws ObjectStorageException 스토리지가 지금 요청을 받지 못함 (일시 장애 — 호출한 쪽이 나중에 다시)
+     * @return 없는 key 면 empty — 다시 해도 같은 결과(그 오브젝트 고유 문제)
+     * @throws ObjectStorageException 스토리지가 지금 요청을 받지 못함 (일시 장애 — 호출한 쪽이 나중에 다시). 버킷이 없는 것도
+     *                                여기 — 오브젝트 하나가 아니라 설정·볼륨 문제라 모든 읽기가 같이 실패한다
      */
     Optional<byte[]> read(String key);
 
