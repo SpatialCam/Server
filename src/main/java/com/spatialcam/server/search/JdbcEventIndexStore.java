@@ -189,14 +189,28 @@ public class JdbcEventIndexStore implements EventIndexStore {
 
     private static final String RESET_POINT = RESET + " where event_id = :eventId";
 
-    private static final String CLEAR_TEXT = """
-            update event_index set
+    private static final String GIVE_UP_TEXT = """
+            insert into event_index (event_id, attempts, next_attempt_at, last_error)
+            select :eventId, 1, :next, :error
+            where exists (select 1 from events where event_id = :eventId)
+            on conflict (event_id) do update set
+                attempts             = event_index.attempts + 1,
+                next_attempt_at      = excluded.next_attempt_at,
+                last_error           = excluded.last_error,
                 text_hash            = null,
                 text_profile_version = null,
                 text_model           = null,
                 text_indexed_at      = null,
                 text_render_version  = null
-            where event_id = :eventId
+            """;
+
+    private static final String POSTPONE_TEXT = """
+            insert into event_index (event_id, next_attempt_at, last_error)
+            select :eventId, :next, :error
+            where exists (select 1 from events where event_id = :eventId)
+            on conflict (event_id) do update set
+                next_attempt_at = excluded.next_attempt_at,
+                last_error      = excluded.last_error
             """;
 
     private final JdbcClient jdbc;
@@ -291,8 +305,22 @@ public class JdbcEventIndexStore implements EventIndexStore {
     }
 
     @Override
-    public boolean clearText(String eventId) {
-        return jdbc.sql(CLEAR_TEXT).param("eventId", Objects.requireNonNull(eventId, "eventId")).update() == 1;
+    public boolean giveUpText(String eventId, String error, Instant nextAttemptAt) {
+        return failureLike(GIVE_UP_TEXT, eventId, error, nextAttemptAt);
+    }
+
+    @Override
+    public boolean postponeText(String eventId, String error, Instant nextAttemptAt) {
+        return failureLike(POSTPONE_TEXT, eventId, error, nextAttemptAt);
+    }
+
+    private boolean failureLike(String sql, String eventId, String error, Instant nextAttemptAt) {
+        return jdbc.sql(sql)
+                .param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("next", timestamp(Objects.requireNonNull(nextAttemptAt, "nextAttemptAt")),
+                        Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("error", sanitize(error), Types.VARCHAR)
+                .update() == 1;
     }
 
     @Override

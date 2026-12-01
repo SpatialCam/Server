@@ -394,24 +394,38 @@ class EventIndexStoreTests {
                 .containsExactly("e-img-1", "e-img-2", "e-text-1");
     }
 
-    /** 6-3 C 검토 S-2: clearText 는 text 기록만 — attempts(포기 상태)·image 는 그대로. */
+    /** 6-3 C 검토: 포기는 한 문장 — 실패 기록과 text 기록 비우기가 같이, attempts(포기 상태)·image 는 유지. */
     @Test
-    void clearTextKeepsFailuresAndTheImage() {
+    void givingUpTextRecordsTheFailureAndClearsTheTextTogether() {
         event("e-1", 2, T0.minusSeconds(10));
         clip("e-1", "keyframes/e-1.jpg");
         store.markTextIndexed("e-1", "h", 3, "m", 0, T0);
         store.markImageIndexed("e-1", "clip", T0);
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 4; i++) {
             store.recordFailure("e-1", "x", T0);
         }
 
-        assertThat(store.clearText("e-1")).isTrue();
+        assertThat(store.giveUpText("e-1", "embedding 422", T0.plusSeconds(60))).isTrue();
 
         assertThat(row("e-1")).containsEntry("text_hash", null).containsEntry("text_indexed_at", null)
-                .containsEntry("text_render_version", null).containsEntry("attempts", 5);
+                .containsEntry("text_render_version", null).containsEntry("text_model", null)
+                .containsEntry("attempts", 5).containsEntry("last_error", "embedding 422");
         assertThat(row("e-1").get("image_indexed_at")).isNotNull();
-        assertThat(due(T0, 10)).isEmpty();                                         // 포기 유지, 이미지는 끝남
-        assertThat(store.clearText("no-row")).isFalse();
+        assertThat(due(T0.plusSeconds(3600), 10)).isEmpty();                         // 포기 유지, 이미지는 끝남
+        assertThat(store.giveUpText("no-row", "x", T0)).isFalse();
+    }
+
+    /** 미루기는 attempts 를 올리지 않고 다음 시도 시각만. */
+    @Test
+    void postponingTextKeepsTheAttemptCount() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.recordFailure("e-1", "x", T0);
+
+        assertThat(store.postponeText("e-1", "drop failed", T0.plusSeconds(60))).isTrue();
+
+        assertThat(row("e-1")).containsEntry("attempts", 1).containsEntry("last_error", "drop failed");
+        assertThat(due(T0.plusSeconds(59), 10)).isEmpty();
+        assertThat(due(T0.plusSeconds(60), 10)).hasSize(1);
     }
 
     /** 6-3 C 검토 N-2: 기록된 version 이 지금보다 커도(카메라 재등록으로 version 이 다시 세어짐) 다시 렌더링한다. */

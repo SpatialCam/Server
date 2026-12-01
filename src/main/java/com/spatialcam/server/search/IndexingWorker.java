@@ -149,6 +149,10 @@ public class IndexingWorker implements SmartLifecycle {
      * 길어진다 — 리뷰 S1). 크기는 {@value #MAX_STALL_ENTRIES} 로 묶는다(넘으면 비운다 — 판정이 늦어질 뿐 틀리지 않는다).
      */
     private final Map<String, Integer> stalls = new HashMap<>();
+    /** 이번 사이클에 텍스트 포기로 포인트째 지운 이벤트 — 같은 사이클의 이미지 쓰기는 PointNotFound·resetPoint 없이 바로 upsert. */
+    private final Set<String> droppedPoints = new HashSet<>();
+    /** 옛 text 벡터 삭제가 거부되어 미룬 이벤트(WARN 1회용, 크기 {@value #MAX_STALL_ENTRIES} 로 묶음). */
+    private final Set<String> dropWarned = new HashSet<>();
     /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
     private int textDim;
@@ -369,6 +373,7 @@ public class IndexingWorker implements SmartLifecycle {
 
         lastBatchFull = false;
         ledgerChanges = 0;
+        droppedPoints.clear();
         RagProperties.Indexing cfg = properties.indexing();
         // 이미지 쪽만 쉬는 중이면 이미지 할 일을 가져오지 않는다(텍스트는 계속 — S1)
         boolean imagesActive = cfg.images() && !now.isBefore(imagePausedUntil);
@@ -760,7 +765,8 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 포인트가 있으면 update_vectors, 없으면 upsert. 장부는 "있음" 인데 Qdrant 에 없으면 장부를 비우고 새로 만든다(실패 아님). */
     private void put(Task task, Map<String, float[]> named) {
-        if (!task.pointExists()) {
+        // 이번 사이클에 포인트를 지웠다면 update_vectors 의 PointNotFound → resetPoint 가 포기한 text 를 되살린다 → 바로 upsert
+        if (!task.pointExists() || droppedPoints.contains(task.eventId())) {
             qdrant.upsert(point(task), named);
             return;
         }
@@ -849,34 +855,52 @@ public class IndexingWorker implements SmartLifecycle {
      */
     private void eventFailed(Task task, String error) {
         int attempts = task.attempts() + 1;
-        boolean givingUp = attempts >= properties.maxAttempts();
-        if (givingUp && task.textHash() != null && !dropTextVector(task)) {
+        Instant next = clock.instant().plus(backoff(attempts));
+        if (attempts < properties.maxAttempts()) {
+            if (ledger.recordFailure(task.eventId(), error, next)) {
+                ledgerChanges++;
+            }
             return;
         }
-        if (ledger.recordFailure(task.eventId(), error, clock.instant().plus(backoff(attempts)))) {
+        // 포기: 옛 text 벡터를 먼저 지운다 — 장부의 hash 와 무관하게(Qdrant 쓰기는 됐는데 장부 기록이 실패한 경우도 벡터는 있다).
+        // 삭제는 멱등이라 벡터가 없어도 무해하다
+        try {
+            dropTextVector(task);
+        } catch (RagDependencyException e) {
+            Kind kind = e instanceof RagDependencyException.PointNotFound ? Kind.EVENT : IndexingFailures.classify(e);
+            if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
+                throw new DependencyDown(e.getMessage());   // 워커 전체가 쉰다 — 이벤트는 세지 않는다
+            }
+            // 요청 거부 등: 포기를 기록하면 옛 벡터가 영영 남는다 → attempts 를 올리지 않고 backoff 뒤 다시 지운다
+            if (dropWarned.size() >= MAX_STALL_ENTRIES) {
+                dropWarned.clear();
+            }
+            if (dropWarned.add(task.eventId())) {
+                log.warn("RAG indexing could not drop the old text vector of event {} ({}), retrying with backoff",
+                        task.eventId(), e.getMessage());
+            }
+            if (ledger.postponeText(task.eventId(), "drop failed: " + e.getMessage(), next)) {
+                ledgerChanges++;
+            }
+            return;
+        }
+        if (ledger.giveUpText(task.eventId(), error, next)) {   // 실패 기록 + text 기록 비우기, 한 문장
             ledgerChanges++;
         }
-        if (givingUp) {
-            if (task.textHash() != null) {
-                ledger.clearText(task.eventId());
-            }
-            log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
-        }
+        dropWarned.remove(task.eventId());
+        log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
     }
 
-    /** 포기하는 이벤트의 text 벡터 삭제 — 이미지 벡터가 있으면 text 만, 없으면 포인트째. Qdrant 오류면 false(기록하지 않고 다시). */
-    private boolean dropTextVector(Task task) {
-        try {
-            if (task.imageIndexed()) {
-                qdrant.deleteVectors(task.eventId(), List.of(QdrantClient.TEXT));
-            } else {
-                qdrant.delete(task.eventId());
-            }
-            return true;
-        } catch (RagDependencyException e) {
-            log.debug("RAG index: could not drop the text vector of event {} being given up: {}", task.eventId(),
-                    e.getMessage());
-            return false;
+    /**
+     * 포기하는 이벤트의 옛 text 벡터 삭제 — 이미지 벡터가 있으면 text 만, 없으면 포인트째(같은 사이클의 이미지 쓰기는
+     * {@link #droppedPoints} 로 upsert). 없는 포인트·벡터도 성공.
+     */
+    private void dropTextVector(Task task) {
+        if (task.imageIndexed()) {
+            qdrant.deleteVectors(task.eventId(), List.of(QdrantClient.TEXT));
+        } else {
+            qdrant.delete(task.eventId());
+            droppedPoints.add(task.eventId());
         }
     }
 

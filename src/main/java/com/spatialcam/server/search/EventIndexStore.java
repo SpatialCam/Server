@@ -166,13 +166,24 @@ public interface EventIndexStore {
     }
 
     /**
-     * text 기록만 비운다(hash·profile version·model·indexed_at·render version) — 실패 횟수(attempts)와 image 상태는 그대로.
-     * 텍스트를 포기하면서 Qdrant 의 옛 text 벡터를 지운 뒤 부른다(옛 이름으로 만든 벡터가 남지 않게 — 6-3 C 검토 S-2). attempts 가
-     * 남아 있어 포기 상태는 유지된다(태그 수정·resetPoint 만 되살린다).
+     * <b>text 작업을 포기</b>하는 마지막 실패를 한 문장으로 기록: {@link #recordFailure} 와 같이 attempts + 1·다음 시도·오류를 적고,
+     * 같은 문장에서 text 기록(hash·profile version·model·indexed_at·render version)을 비운다 — 둘 사이에 죽어도 장부가 "인덱싱됨"
+     * 으로 남지 않는다. 워커가 Qdrant 의 옛 text 벡터를 지운 뒤 부른다(옛 이름으로 만든 벡터가 남지 않게 — 6-3 C 검토 S-2).
+     * image 상태는 그대로.
+     * <p>포기 행은 attempts 가 상한이라 due 에 나오지 않는다 — 프로필 version·템플릿 버전(ko-3 등)이 바뀌어도 되살아나지 않고,
+     * {@link #resetPoint}·{@link #resetAll}·태그 수정(attempts 를 0 으로)만 되살린다.
      *
-     * @return 장부 행이 있었으면 true
+     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
      */
-    boolean clearText(String eventId);
+    boolean giveUpText(String eventId, String error, Instant nextAttemptAt);
+
+    /**
+     * text 작업을 attempts 를 올리지 않고 미룬다(다음 시도 시각·오류만) — 포기하면서 옛 벡터를 지우려다 Qdrant 가 요청을 거부했을 때:
+     * 포기를 기록하면 옛 벡터가 영영 남으므로 backoff 뒤 다시 지운다.
+     *
+     * @return 기록했으면 true, 이벤트가 없어 건너뛰었으면 false
+     */
+    boolean postponeText(String eventId, String error, Instant nextAttemptAt);
 
     /**
      * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서

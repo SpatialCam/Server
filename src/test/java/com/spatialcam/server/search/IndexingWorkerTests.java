@@ -223,9 +223,9 @@ class IndexingWorkerTests {
         assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("attempts", 5);
     }
 
-    /** 포기할 때 Qdrant 가 실패하면 실패도 기록하지 않는다 — 다음 사이클이 다시 해 결국 지운다. */
+    /** 포기하며 지우다 Qdrant 가 장애면 워커 전체가 쉬고(이벤트를 세지 않음), 회복 뒤 지우고 포기를 기록한다. */
     @Test
-    void aFailedDropIsRetriedBeforeGivingUp() {
+    void aDropDuringAnOutagePausesTheWorkerAndIsRedoneAfterwards() {
         String mom = profile("엄마");
         String fall = save(fall(mom));
         worker.cycle();
@@ -238,13 +238,83 @@ class IndexingWorkerTests {
         qdrant.beforeWrite = id -> {
             throw new RagDependencyException("qdrant", "delete", 503);
         };
-        worker.cycle();                                                          // 5번째 실패 — 지우기 실패
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);              // 5번째 실패 — 지우기가 장애
         assertThat(ledgerRow(fall)).containsEntry("attempts", 4);
+        assertThat(worker.pausedUntil()).isAfter(clock.instant());
         qdrant.beforeWrite = null;
         clock.advance(Duration.ofMinutes(11));
         worker.cycle();
         assertThat(ledgerRow(fall)).containsEntry("attempts", 5).containsEntry("text_hash", null);
         assertThat(qdrant.retrieve(fall)).isEmpty();
+    }
+
+    /** 지우기를 Qdrant 가 거부(4xx)하면 attempts 를 올리지 않고 backoff 뒤 다시 지운다 — 포기를 기록하면 옛 벡터가 영영 남는다. */
+    @Test
+    void aRejectedDropIsPostponedWithBackoff() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        embedder.failWhen.put("어머니", http("embedding", 422));
+        rename(mom, "어머니");
+        for (int i = 0; i < 4; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+        qdrant.failFor.put(fall, http("qdrant", 400));
+
+        worker.cycle();
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 4);
+        assertThat(((java.sql.Timestamp) ledgerRow(fall).get("next_attempt_at")).toInstant()).isAfter(clock.instant());
+        assertThat(qdrant.retrieve(fall)).isPresent();
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);                         // backoff 동안은 다시 안 함
+
+        qdrant.failFor.clear();
+        clock.advance(Duration.ofMinutes(11));
+        worker.cycle();
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 5).containsEntry("text_hash", null);
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+    }
+
+    /** 장부에는 hash 가 없는데(Qdrant 쓰기 뒤 장부 기록 실패) 벡터는 있는 경우도 포기할 때 지운다. */
+    @Test
+    void givingUpDropsAVectorTheLedgerDidNotKnowAbout() {
+        String fall = save(fall("unknown-1"));
+        worker.cycle();
+        db.sql("update event_index set text_hash = null, text_indexed_at = null, text_profile_version = null,"
+                + " text_model = null, text_render_version = null where event_id = :id").param("id", fall).update();
+        embedder.failWhen.put("등록되지 않은 사람이 넘어졌다", http("embedding", 422));
+
+        for (int i = 0; i < 5; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 5);
+    }
+
+    /** 같은 사이클에 텍스트를 포기(포인트째 삭제)하고 첫 이미지를 쓰면 upsert — PointNotFound·resetPoint 로 포기가 풀리지 않는다. */
+    @Test
+    void anImageWrittenInTheCycleThatGivesUpTheTextDoesNotReviveIt() throws IOException {
+        worker = imageWorker(true, 8);
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();                                                          // 텍스트만(클립 전)
+        embedder.failWhen.put("어머니", http("embedding", 422));
+        rename(mom, "어머니");
+        for (int i = 0; i < 4; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+        keyframe(fall, jpeg(640, 360));                                          // 5번째 사이클에 첫 이미지
+
+        worker.cycle();
+
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("frame");
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 5).containsEntry("text_hash", null);
+        assertThat(ledgerRow(fall).get("image_indexed_at")).isNotNull();
+        clock.advance(Duration.ofMinutes(11));
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);                         // 포기 유지
     }
 
     /**
@@ -1736,8 +1806,13 @@ class IndexingWorkerTests {
         }
 
         @Override
-        public boolean clearText(String eventId) {
-            return t.around(() -> d.clearText(eventId));
+        public boolean giveUpText(String eventId, String error, Instant nextAttemptAt) {
+            return t.around(() -> d.giveUpText(eventId, error, nextAttemptAt));
+        }
+
+        @Override
+        public boolean postponeText(String eventId, String error, Instant nextAttemptAt) {
+            return t.around(() -> d.postponeText(eventId, error, nextAttemptAt));
         }
 
         @Override
