@@ -1,6 +1,7 @@
 package com.spatialcam.server.storage;
 
 import java.nio.file.Path;
+import java.util.Optional;
 
 /**
  * 오브젝트 스토리지 포트. 클립 코드는 S3 SDK 를 모른다.
@@ -21,6 +22,14 @@ public interface ObjectStorage {
      *  영상 seek에 필요한 HTTP Range 요청도 스토리지가 그대로 처리
      */
     String downloadUrl(String key);
+
+    /**
+     * 오브젝트 바이트 전체(대표 프레임처럼 작은 것 — RAG 이미지 벡터, 6-2).
+     *
+     * @return 없는 key(또는 버킷)면 empty — 다시 해도 같은 결과(그 오브젝트 고유 문제)
+     * @throws ObjectStorageException 스토리지가 지금 요청을 받지 못함 (일시 장애 — 호출한 쪽이 나중에 다시)
+     */
+    Optional<byte[]> read(String key);
 
     /**
      * 오브젝트 삭제. 없는 key 도 성공(멱등) — 재시도가 안전하다.

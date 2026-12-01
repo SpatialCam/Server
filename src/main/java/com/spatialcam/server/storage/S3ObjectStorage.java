@@ -10,11 +10,13 @@ import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
 
 import java.nio.file.Path;
+import java.util.Optional;
 
 /**
  * S3 API 구현. MinIO / SeaweedFS / Garage / AWS S3 어디에 붙어도 같은 코드.
@@ -60,6 +62,18 @@ public class S3ObjectStorage implements ObjectStorage {
             s3.putObject(request(key, contentType), RequestBody.fromBytes(bytes));
         } catch (SdkException e) {
             throw new ObjectStorageException("put failed: " + key, e);
+        }
+    }
+
+    /** 없는 key·버킷 = empty(그 오브젝트 고유 — 다시 해도 같음), 그 밖의 SDK 오류(연결·timeout·5xx) = 일시 장애. */
+    @Override
+    public Optional<byte[]> read(String key) {
+        try {
+            return Optional.of(s3.getObjectAsBytes(b -> b.bucket(props.bucket()).key(key)).asByteArray());
+        } catch (NoSuchKeyException | NoSuchBucketException e) {
+            return Optional.empty();
+        } catch (SdkException e) {
+            throw new ObjectStorageException("read failed: " + key, e);
         }
     }
 
