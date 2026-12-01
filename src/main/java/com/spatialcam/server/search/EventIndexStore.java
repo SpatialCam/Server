@@ -60,11 +60,16 @@ public interface EventIndexStore {
      * @param keyframeKey    대표 프레임 오브젝트 키 (없으면 null)
      * @param attempts       text 작업의 연속 실패 횟수 — 다음 backoff 계산용
      * @param imageAttempts  image 작업의 연속 실패 횟수 — 다음 backoff 계산용
+     * @param box            주체 box {x, y, w, h}(원본 프레임 px) — person crop 용, 없으면 null
+     * @param frameWidth     원본 프레임 너비(V8, 0 = 모름 — 구 엣지·관측 단절)
+     * @param frameHeight    원본 프레임 높이(0 = 모름)
+     * @param phase          Loitering phase(payload, proto enum 이름 또는 숫자) — crop 대상 판정, 아니면 null
+     * @param transitEnd     Transit end(payload) — crop 대상 판정, 아니면 null
      */
     record Task(String eventId, String cameraId, int type, int classId, String episodeKey, Instant wallTime,
                 boolean needsText, boolean needsImage, boolean pointExists,
                 String textHash, String textModel, long textGeneration, String keyframeKey, int attempts,
-                int imageAttempts) {
+                int imageAttempts, int[] box, int frameWidth, int frameHeight, String phase, String transitEnd) {
     }
 
     /**

@@ -5,10 +5,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -24,6 +26,10 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
+
+import com.spatialcam.server.clip.ClipStored;
+import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.storage.ObjectStorageException;
 
 import com.spatialcam.server.event.EventRecorded;
 import com.spatialcam.server.search.EventIndexStore.Task;
@@ -66,9 +72,10 @@ import com.spatialcam.server.search.QdrantClient.IndexPoint;
  *       들어오면 같은 배치에서 판정된다 — 그 동안 새 이벤트의 인덱싱 지연은 최대 retry-max(10 min).</li>
  * </ul>
  *
- * <h2>범위 (6-1)</h2>
- * text 벡터만 쓴다. 이미지(frame / person, 6-2)는 장부 계약만 유지하고 할 일로 가져오지 않는다({@link #WITH_IMAGE}).
- * 이름 변경 재렌더링(6-3)은 장부에 text_profile_version 만 기록한다.
+ * <h2>범위 (6-2)</h2>
+ * text 벡터 + 이미지 벡터(대표 프레임 전체 = frame, 같은 프레임 이벤트의 주체 crop = person — {@link ImageCrop}).
+ * 이벤트당 Qdrant 쓰기 1회, text·image 의 실패 상태는 장부에서 따로(V13). 이미지는 설정
+ * {@code spatialcam.rag.indexing.images} 로 끌 수 있다(끄면 6-1 동작). 이름 변경 재렌더링(6-3)은 장부에 text_profile_version 만 기록한다.
  *
  * <h2>개인정보</h2>
  * 로그에는 event_id·횟수·상태 코드만. 문장·이름·검색어는 남기지 않는다(rag_design 12절).
@@ -78,9 +85,6 @@ import com.spatialcam.server.search.QdrantClient.IndexPoint;
 public class IndexingWorker implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(IndexingWorker.class);
-
-    /** 6-1: 이미지 벡터는 아직 쓰지 않는다 → image 만 남은 이벤트를 가져오지 않는다. 6-2 에서 true. */
-    static final boolean WITH_IMAGE = false;
 
     static final String THREAD_NAME = "rag-indexer";
 
@@ -94,6 +98,8 @@ public class IndexingWorker implements SmartLifecycle {
     private final KoreanSentenceRenderer renderer;
     private final EmbeddingClient embedding;
     private final QdrantClient qdrant;
+    /** 대표 프레임 읽기(이미지 벡터). */
+    private final ObjectStorage storage;
     private final RagProperties properties;
     private final RagStatus status;
     private final Clock clock;
@@ -120,22 +126,27 @@ public class IndexingWorker implements SmartLifecycle {
     /** 현재 임베딩 모델 — health 에서, 이후 임베딩 응답마다 갱신. 장부에 기록하고 same-hash 생략 판단에 쓴다. */
     private String textModel;
     private int textDim;
+    /** 현재 CLIP 모델·차원 — health 에서(이미지 응답마다 모델 갱신). 장부 image_model 에 기록. */
+    private String imageModel;
+    private int clipDim;
 
     /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시해야 한다(없으면 rag.enabled=true 기동이 "No default constructor" 로 실패). */
     @Autowired
     public IndexingWorker(EventIndexStore ledger, RenderInputStore inputs, KoreanSentenceRenderer renderer,
-                          EmbeddingClient embedding, QdrantClient qdrant, RagProperties properties, RagStatus status) {
-        this(ledger, inputs, renderer, embedding, qdrant, properties, status, Clock.systemUTC());
+                          EmbeddingClient embedding, QdrantClient qdrant, ObjectStorage storage, RagProperties properties,
+                          RagStatus status) {
+        this(ledger, inputs, renderer, embedding, qdrant, storage, properties, status, Clock.systemUTC());
     }
 
     IndexingWorker(EventIndexStore ledger, RenderInputStore inputs, KoreanSentenceRenderer renderer,
-                   EmbeddingClient embedding, QdrantClient qdrant, RagProperties properties, RagStatus status,
-                   Clock clock) {
+                   EmbeddingClient embedding, QdrantClient qdrant, ObjectStorage storage, RagProperties properties,
+                   RagStatus status, Clock clock) {
         this.ledger = ledger;
         this.inputs = inputs;
         this.renderer = renderer;
         this.embedding = embedding;
         this.qdrant = qdrant;
+        this.storage = storage;
         this.properties = properties;
         this.status = status;
         this.clock = clock;
@@ -148,6 +159,14 @@ public class IndexingWorker implements SmartLifecycle {
     public void on(EventRecorded e) {
         if (e.type() == KoreanSentenceRenderer.TYPE_LOITERING || e.type() == KoreanSentenceRenderer.TYPE_FALL
                 || e.type() == KoreanSentenceRenderer.TYPE_TRANSIT) {
+            wake();
+        }
+    }
+
+    /** 클립(대표 프레임)이 커밋됐다 → 이미지 할 일이 생겼을 수 있다. 메타보다 먼저 와도 됨(이벤트 행이 없으면 due 에 안 나오고 sweep 이 수렴). */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(ClipStored e) {
+        if (properties.indexing().images()) {
             wake();
         }
     }
@@ -263,7 +282,7 @@ public class IndexingWorker implements SmartLifecycle {
      * <ul>
      *   <li>장애로 쉬는 중(PAUSED·DEPENDENCY_DOWN·NOT_READY)·STOPPED·다 비움(IDLE)·배치가 덜 참 → 이어 붙이지 않는다.</li>
      *   <li>장부를 바꾼 건수가 0 이면 이어 붙이지 않는다 — 다음 due 가 같은 일을 또 가져올 것이기 때문(예: 세대 불일치로 기록이
-     *       모두 거부됨, 6-2 에서 WITH_IMAGE=true 일 때 아직 처리하지 않는 종류의 할 일만 남음).</li>
+     *       모두 거부됨).</li>
      *   <li>실패한 이벤트는 next_attempt_at 이 미래로 밀려 다음 due 에서 빠진다 — <b>retry-base &gt; 0 이 전제</b>
      *       (RagProperties 가 기동 시 검증). 포기한 이벤트도 due 에서 빠진다.</li>
      * </ul>
@@ -316,7 +335,8 @@ public class IndexingWorker implements SmartLifecycle {
         lastBatchFull = false;
         ledgerChanges = 0;
         try {
-            List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(), WITH_IMAGE);
+            List<Task> tasks = ledger.due(now, properties.indexing().batchSize(), properties.maxAttempts(),
+                    properties.indexing().images());
             lastBatchFull = tasks.size() >= properties.indexing().batchSize();
             if (tasks.isEmpty()) {
                 healthy();
@@ -375,18 +395,24 @@ public class IndexingWorker implements SmartLifecycle {
         }
         textModel = h.textModel();
         textDim = h.textDim();
+        imageModel = h.clipModel() == null || h.clipModel().isBlank() ? "unknown-clip" : h.clipModel();
+        clipDim = h.clipDim();
         status.ready();
         log.info("RAG index ready: alias={} collection={} text={} ({}d) clip={} ({}d)", qdrant.alias(), collection,
                 h.textModel(), h.textDim(), h.clipModel(), h.clipDim());
         return Init.READY;
     }
 
-    /** 렌더링 → (배치) 임베딩 → 이벤트별 Qdrant 쓰기 → 장부. 의존 장애면 {@link DependencyDown}. */
+    /**
+     * 렌더링 → (배치) 텍스트 임베딩 → 이미지 임베딩(이벤트별) → <b>이벤트당 Qdrant 쓰기 1회</b> → 장부. 의존 장애면 {@link DependencyDown}.
+     * 같은 이벤트의 text 와 image 를 따로 쓰면, 포인트가 없을 때 두 번째 upsert 가 첫 번째 벡터를 지운다(upsert = 포인트 교체, 7절)
+     * → 이번 사이클에 준비된 벡터를 이벤트별로 모아 한 번에 쓴다. 이미지 단계가 의존 장애로 멈추면 이미 준비한 텍스트는 쓰고 멈춘다.
+     */
     private void process(List<Task> tasks) {
         List<Prepared> toEmbed = new ArrayList<>();
         for (Task task : tasks) {
             if (!task.needsText()) {
-                continue;   // WITH_IMAGE = false 라 오지 않는다 (6-2 에서 이미지 처리)
+                continue;   // 이미지 할 일만 있는 이벤트(텍스트는 끝났거나 텍스트 쪽 backoff·포기 중)
             }
             Optional<RenderInput> input = inputs.load(task.eventId());   // DB 오류는 사이클 전체가 쉰다
             if (input.isEmpty()) {
@@ -412,16 +438,24 @@ public class IndexingWorker implements SmartLifecycle {
             }
             toEmbed.add(new Prepared(task, rendered, version));
         }
-        if (toEmbed.isEmpty()) {
-            return;
+        Map<Task, TextVector> text = new LinkedHashMap<>();
+        if (!toEmbed.isEmpty()) {
+            embed(toEmbed).forEach((p, v) -> text.put(p.task(), new TextVector(p, v)));
         }
-        write(embed(toEmbed));
+        Map<Task, Map<String, float[]>> images;
+        try {
+            images = images(tasks);
+        } catch (DependencyDown down) {
+            write(text, Map.of());   // 이미 준비한 텍스트는 버리지 않는다
+            throw down;
+        }
+        write(text, images);
     }
 
     /** 배치 임베딩. 배치가 실패하면 한 건씩 다시 보내 누구 탓인지(혹은 서비스 전체 문제인지) 가린다. */
     private Map<Prepared, float[]> embed(List<Prepared> batch) {
         Map<Prepared, float[]> out = new LinkedHashMap<>();
-        Outcomes outcomes = new Outcomes();
+        Outcomes outcomes = new Outcomes(IndexingWorker.this::eventFailed);
         try {
             EmbeddingClient.Vectors v = embedding.embedPassages(batch.stream().map(p -> p.rendered.sentence()).toList());
             noteModel(v);
@@ -458,31 +492,132 @@ public class IndexingWorker implements SmartLifecycle {
         return out;
     }
 
-    /** 이벤트별 Qdrant 쓰기 → 성공하면 장부. */
-    private void write(Map<Prepared, float[]> vectors) {
-        Outcomes outcomes = new Outcomes();
-        for (Map.Entry<Prepared, float[]> entry : vectors.entrySet()) {
-            Prepared p = entry.getKey();
-            Map<String, float[]> named = Map.of(QdrantClient.TEXT, entry.getValue());
+    /**
+     * 이미지 할 일(대표 프레임이 있는 이벤트, 사이클당 {@code image-batch-size} 개): 스토리지에서 읽기 → JPEG 크기 → person crop 박스
+     * ({@link ImageCrop}: 같은 프레임 이벤트·좌표 변환·생략 규칙) → 임베딩 1회(frame + crop). 상한을 넘는 나머지는 다음 사이클로
+     * (배치가 꽉 찬 것으로 보고 이어 붙인다).
+     * <ul>
+     *   <li>스토리지 장애(연결·timeout·5xx) = 의존 장애 — 워커 전체가 쉰다(이벤트를 실패로 세지 않는다).</li>
+     *   <li>오브젝트 없음·JPEG 아님 = 다시 해도 같은 결과 → {@link EventIndexStore#markImageSkipped}(텍스트는 계속).</li>
+     *   <li>임베딩 4xx·해석 불가 = 텍스트와 같은 판정(같은 단계 결과 비교) → 그 이벤트의 이미지 실패만 센다(V13).</li>
+     * </ul>
+     */
+    private Map<Task, Map<String, float[]>> images(List<Task> tasks) {
+        Map<Task, Map<String, float[]>> out = new LinkedHashMap<>();
+        RagProperties.Indexing cfg = properties.indexing();
+        if (!cfg.images()) {
+            return out;
+        }
+        Outcomes outcomes = new Outcomes(IndexingWorker.this::imageFailed);
+        int taken = 0;
+        for (Task task : tasks) {
+            if (!task.needsImage()) {
+                continue;
+            }
+            if (taken >= cfg.imageBatchSize()) {
+                lastBatchFull = true;   // 이미지 할 일이 더 있다 → 이어 붙인다
+                break;
+            }
+            taken++;
+            Optional<byte[]> jpeg;
             try {
-                if (p.task.pointExists()) {
+                jpeg = storage.read(task.keyframeKey());
+            } catch (ObjectStorageException e) {
+                throw new DependencyDown("object storage read failed: " + e.getClass().getSimpleName());
+            }
+            if (jpeg.isEmpty()) {
+                skipImage(task, "keyframe-missing");
+                continue;
+            }
+            Optional<ImageCrop.Size> size = ImageCrop.jpegSize(jpeg.get());
+            if (size.isEmpty()) {
+                skipImage(task, "keyframe-unreadable");
+                continue;
+            }
+            List<int[]> boxes = cropBox(task, size.get()).map(b -> List.of(b.toArray())).orElse(List.of());
+            try {
+                EmbeddingClient.ImageVectors v = embedding.embedImage(jpeg.get(), boxes);
+                noteImageModel(v);
+                Map<String, float[]> named = new LinkedHashMap<>();
+                named.put(QdrantClient.FRAME, checkClipDim(v.frame()));
+                if (!v.crops().isEmpty()) {
+                    named.put(QdrantClient.PERSON, checkClipDim(v.crops().get(0)));
+                }
+                out.put(task, named);
+                outcomes.succeeded();
+            } catch (RagDependencyException e) {
+                Kind kind = IndexingFailures.classify(e);
+                if (kind == Kind.DEPENDENCY || kind == Kind.REINITIALIZE) {
+                    throw new DependencyDown(e.getMessage());
+                }
+                outcomes.failed(task, kind, e.getMessage());
+            }
+        }
+        outcomes.settle();
+        return out;
+    }
+
+    /** person crop 박스 — 설정이 켜져 있고, 대표 프레임과 box 가 같은 프레임인 이벤트이고, 좌표를 믿을 수 있을 때만. */
+    private Optional<ImageCrop.Box> cropBox(Task task, ImageCrop.Size keyframe) {
+        if (!properties.indexing().personCrop() || !ImageCrop.sameFrame(task.type(), task.phase(), task.transitEnd())) {
+            return Optional.empty();
+        }
+        return ImageCrop.personBox(task.box(), task.frameWidth(), task.frameHeight(), keyframe);
+    }
+
+    /**
+     * 이벤트별 Qdrant 쓰기 1회(포인트가 있으면 update_vectors, 없으면 upsert) → 성공하면 장부(text·image 각각). 쓰기 실패는 같은
+     * 단계 결과 비교로 판정하고, 그 이벤트에서 쓰려던 쪽(text·image)의 실패로 센다.
+     */
+    private void write(Map<Task, TextVector> text, Map<Task, Map<String, float[]>> images) {
+        Set<Task> all = new LinkedHashSet<>(text.keySet());
+        all.addAll(images.keySet());
+        if (all.isEmpty()) {
+            return;
+        }
+        Outcomes outcomes = new Outcomes((task, error) -> {
+            if (text.containsKey(task)) {
+                eventFailed(task, error);
+            }
+            if (images.containsKey(task)) {
+                imageFailed(task, error);
+            }
+        });
+        for (Task task : all) {
+            Map<String, float[]> named = new LinkedHashMap<>();
+            TextVector t = text.get(task);
+            if (t != null) {
+                named.put(QdrantClient.TEXT, t.vector());
+            }
+            Map<String, float[]> image = images.get(task);
+            if (image != null) {
+                named.putAll(image);
+            }
+            try {
+                if (task.pointExists()) {
                     try {
-                        qdrant.updateVectors(p.task.eventId(), named);
+                        qdrant.updateVectors(task.eventId(), named);
                     } catch (RagDependencyException.PointNotFound gone) {
-                        // 장부는 "있음" 인데 Qdrant 에 없다(볼륨 유실·재구축) → 장부를 비우고 새로 만든다. 실패로 세지 않는다
-                        ledger.resetPoint(p.task.eventId());
-                        qdrant.upsert(point(p.task), named);
+                        // 장부는 "있음" 인데 Qdrant 에 없다(볼륨 유실·재구축) → 장부를 비우고 새로 만든다. 실패로 세지 않는다.
+                        // 이번에 쓰지 않은 쪽(text 나 image)은 리셋으로 다시 할 일이 된다
+                        ledger.resetPoint(task.eventId());
+                        qdrant.upsert(point(task), named);
                     }
                 } else {
-                    qdrant.upsert(point(p.task), named);
+                    qdrant.upsert(point(task), named);
                 }
                 outcomes.succeeded();
-                boolean recorded = ledger.markTextIndexed(p.task.eventId(), p.rendered.hash(), p.profileVersion,
-                        textModel, p.task.textGeneration(), clock.instant());
-                if (recorded) {
+                Instant now = clock.instant();
+                if (t != null) {
+                    if (ledger.markTextIndexed(task.eventId(), t.prepared().rendered.hash(), t.prepared().profileVersion,
+                            textModel, task.textGeneration(), now)) {
+                        ledgerChanges++;
+                    } else {
+                        log.debug("RAG index: event {} changed while indexing, will be redone", task.eventId());
+                    }
+                }
+                if (image != null && ledger.markImageIndexed(task.eventId(), imageModel, now)) {
                     ledgerChanges++;
-                } else {
-                    log.debug("RAG index: event {} changed while indexing, will be redone", p.task.eventId());
                 }
             } catch (RagDependencyException e) {
                 Kind kind = IndexingFailures.classify(e);
@@ -492,7 +627,7 @@ public class IndexingWorker implements SmartLifecycle {
                 if (kind == Kind.REINITIALIZE) {
                     throw DependencyDown.reinitialize(e.getMessage());
                 }
-                outcomes.failed(p.task, kind, e.getMessage());
+                outcomes.failed(task, kind, e.getMessage());
             }
         }
         outcomes.settle();
@@ -506,6 +641,21 @@ public class IndexingWorker implements SmartLifecycle {
         if (v.model() != null && !v.model().isBlank()) {
             textModel = v.model();
         }
+    }
+
+    private void noteImageModel(EmbeddingClient.ImageVectors v) {
+        if (v.model() != null && !v.model().isBlank()) {
+            imageModel = v.model();
+        }
+    }
+
+    /** 이미지 벡터 차원 확인 — 텍스트와 같은 차원 불일치 경로(CLIP 모델이 바뀐 것, 이벤트 탓 아님). */
+    private float[] checkClipDim(float[] v) {
+        if (v.length != clipDim) {
+            throw DependencyDown.dimensionMismatch("embedding clip dim changed to " + v.length
+                    + " (collection expects " + clipDim + ")");
+        }
+        return v;
     }
 
     /** 응답 벡터가 확인해 둔 차원과 다르면 임베딩 모델이 바뀐 것 — 이벤트 탓이 아니다. 차원 불일치로 처리. */
@@ -528,6 +678,25 @@ public class IndexingWorker implements SmartLifecycle {
         if (attempts >= properties.maxAttempts()) {
             log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
         }
+    }
+
+    /** 그 이벤트의 <b>이미지</b> 고유 실패: image_attempts + 1, 이미지 backoff(V13 — 텍스트 작업은 막지 않는다). 상한이면 WARN 1회. */
+    private void imageFailed(Task task, String error) {
+        int attempts = task.imageAttempts() + 1;
+        if (ledger.recordImageFailure(task.eventId(), error, clock.instant().plus(backoff(attempts)))) {
+            ledgerChanges++;
+        }
+        if (attempts >= properties.maxAttempts()) {
+            log.warn("RAG image indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
+        }
+    }
+
+    /** 이미지를 만들지 않기로 확정(다시 해도 같은 결과). 텍스트는 계속 인덱싱된다. */
+    private void skipImage(Task task, String reason) {
+        if (ledger.markImageSkipped(task.eventId(), reason)) {
+            ledgerChanges++;
+        }
+        log.info("RAG image indexing skipped event {}: {}", task.eventId(), reason);
     }
 
     /** 의존 장애: 워커 전체가 쉰다(지수 backoff, 상한 retryMax). 연속 장애의 첫 번째만 WARN(logFirst 일 때). */
@@ -605,6 +774,9 @@ public class IndexingWorker implements SmartLifecycle {
     private record Prepared(Task task, Rendered rendered, long profileVersion) {
     }
 
+    private record TextVector(Prepared prepared, float[] vector) {
+    }
+
     /** 의존 장애(또는 차원 불일치)로 이 사이클을 멈춘다. 이미 처리한 이벤트의 기록은 남는다. */
     private static final class DependencyDown extends RuntimeException {
 
@@ -641,8 +813,14 @@ public class IndexingWorker implements SmartLifecycle {
     private final class Outcomes {
 
         private final Map<Task, String> failed = new LinkedHashMap<>();
+        /** 이벤트 탓으로 판정된 실패를 적는 곳 — 텍스트(attempts) / 이미지(image_attempts) / 쓰기(쓰려던 쪽). */
+        private final java.util.function.BiConsumer<Task, String> record;
         private boolean anySuspect;
         private boolean anySuccess;
+
+        Outcomes(java.util.function.BiConsumer<Task, String> record) {
+            this.record = record;
+        }
 
         void failed(Task task, Kind kind, String error) {
             failed.put(task, error);
@@ -664,7 +842,7 @@ public class IndexingWorker implements SmartLifecycle {
             if (!anySuccess && anySuspect) {
                 throw new DependencyDown(first);
             }
-            failed.forEach(IndexingWorker.this::eventFailed);
+            failed.forEach(record);
         }
     }
 }

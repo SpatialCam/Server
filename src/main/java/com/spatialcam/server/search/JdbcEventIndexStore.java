@@ -55,7 +55,10 @@ public class JdbcEventIndexStore implements EventIndexStore {
                         and (x.image_next_attempt_at is null or x.image_next_attempt_at <= :now)) as needs_image,
                        (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
                        x.text_hash, x.text_model, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,
-                       coalesce(x.attempts, 0) as attempts, coalesce(x.image_attempts, 0) as image_attempts
+                       coalesce(x.attempts, 0) as attempts, coalesce(x.image_attempts, 0) as image_attempts,
+                       e.box_x, e.box_y, e.box_w, e.box_h,
+                       coalesce(e.frame_width, 0) as frame_width, coalesce(e.frame_height, 0) as frame_height,
+                       e.payload ->> 'phase' as phase, e.payload ->> 'end' as transit_end
                 from events e
                 left join event_index x on x.event_id = e.event_id
                 left join clips c on c.event_id = e.event_id
@@ -167,7 +170,12 @@ public class JdbcEventIndexStore implements EventIndexStore {
                         rs.getLong("text_generation"),
                         rs.getString("keyframe_key"),
                         rs.getInt("attempts"),
-                        rs.getInt("image_attempts")))
+                        rs.getInt("image_attempts"),
+                        box(rs),
+                        rs.getInt("frame_width"),
+                        rs.getInt("frame_height"),
+                        rs.getString("phase"),
+                        rs.getString("transit_end")))
                 .list();
     }
 
@@ -250,6 +258,19 @@ public class JdbcEventIndexStore implements EventIndexStore {
             b.setLength(b.length() - 1);
         }
         return b.toString();
+    }
+
+    /** box 네 칸이 모두 있을 때만(구 엣지·관측 단절은 비어 있을 수 있다). */
+    private static int[] box(ResultSet rs) throws SQLException {
+        int x = rs.getInt("box_x");
+        boolean missing = rs.wasNull();
+        int y = rs.getInt("box_y");
+        missing |= rs.wasNull();
+        int w = rs.getInt("box_w");
+        missing |= rs.wasNull();
+        int h = rs.getInt("box_h");
+        missing |= rs.wasNull();
+        return missing ? null : new int[] {x, y, w, h};
     }
 
     private static OffsetDateTime timestamp(Instant t) {

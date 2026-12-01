@@ -2,6 +2,9 @@ package com.spatialcam.server.search;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -29,6 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import javax.imageio.ImageIO;
+
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,6 +54,7 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.FallData;
 import com.spatialcam.edge.event.v1.LoiteringData;
 import com.spatialcam.edge.event.v1.LoiteringPhase;
+import com.spatialcam.edge.event.v1.Rect;
 import com.spatialcam.edge.event.v1.TransitData;
 import com.spatialcam.edge.event.v1.TransitEnd;
 import com.spatialcam.server.TestcontainersConfiguration;
@@ -63,6 +69,8 @@ import com.spatialcam.server.search.QdrantClient.ScoredPoint;
 import com.spatialcam.server.search.QdrantClient.SearchFilter;
 import com.spatialcam.server.search.QdrantClient.StoredPoint;
 import com.spatialcam.server.search.QdrantClient.VectorQuery;
+import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.storage.ObjectStorageException;
 import com.spatialcam.server.search.RagDependencyException.Reason;
 
 /**
@@ -95,6 +103,7 @@ class IndexingWorkerTests {
     RenderInputStore inputs;
     KoreanSentenceRenderer renderer;
     FakeEmbedder embedder;
+    FakeStorage storage;
     FlakyQdrant qdrant;
     MutableClock clock;
     RagStatus status;
@@ -115,6 +124,7 @@ class IndexingWorkerTests {
         inputs = new JdbcRenderInputStore(db);
         renderer = new KoreanSentenceRenderer();
         embedder = new FakeEmbedder(tracker);
+        storage = new FakeStorage();
         String alias = "w" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
         qdrant = new FlakyQdrant(QdrantClient.create(new RagProperties.Qdrant(qdrantUrl(), QdrantClientTests.KEY, alias,
                 Duration.ofSeconds(2), Duration.ofSeconds(10))), tracker);
@@ -130,6 +140,143 @@ class IndexingWorkerTests {
     }
 
     // ---------------------------------------------------------------- 정상 경로
+
+    // ---------------------------------------------------------------- 6-2 이미지 벡터
+
+    @Test
+    void textAndImagesOfANewEventAreWrittenInOnePoint() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1").setBox(Rect.newBuilder().setX(200).setY(100).setWidth(300).setHeight(500))
+                .setFrameWidth(1280).setFrameHeight(720));
+        keyframe(fall, jpeg(640, 360));
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        StoredPoint p = qdrant.retrieve(fall).orElseThrow();
+        assertThat(p.vectors()).containsOnlyKeys("text", "frame", "person");     // upsert 1회에 셋 다
+        assertThat(embedder.lastBoxes).singleElement().satisfies(b -> assertThat(b).containsExactly(100, 50, 150, 250));
+        assertThat(ledgerRow(fall)).containsEntry("image_model", "fake-clip").containsEntry("image_attempts", 0);
+        assertThat(ledgerRow(fall).get("image_indexed_at")).isNotNull();
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    @Test
+    void clipArrivingAfterTheTextIsAddedToTheSamePointKeepingTheText() throws IOException {
+        worker = imageWorker(true, 8);
+        String transit = save(transit().setBox(Rect.newBuilder().setX(0).setY(0).setWidth(400).setHeight(600))
+                .setFrameWidth(1280).setFrameHeight(720));
+        worker.cycle();                                                          // 클립 전: 텍스트만
+        float[] text = qdrant.retrieve(transit).orElseThrow().vectors().get("text");
+
+        keyframe(transit, jpeg(640, 360));                                       // 클립 도착
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        StoredPoint p = qdrant.retrieve(transit).orElseThrow();
+        assertThat(p.vectors()).containsOnlyKeys("text", "frame", "person");     // update_vectors 로 더함
+        assertThat(p.vectors().get("text")).containsExactly(text);
+        assertThat(embedder.passageCalls.get()).isEqualTo(1);                    // 텍스트는 다시 안 함
+    }
+
+    @Test
+    void eventsWhoseKeyframeIsALaterFrameGetTheFrameVectorOnly() throws IOException {
+        worker = imageWorker(true, 8);
+        String ended = save(base(EventType.EVENT_TYPE_LOITERING).setLoitering(LoiteringData.newBuilder()
+                        .setPhase(LoiteringPhase.LOITERING_PHASE_ENDED).setDwellSec(40f).setEpisodeId("ep-late"))
+                .setBox(Rect.newBuilder().setX(200).setY(100).setWidth(300).setHeight(500))
+                .setFrameWidth(1280).setFrameHeight(720));
+        keyframe(ended, jpeg(640, 360));
+
+        worker.cycle();
+
+        assertThat(embedder.lastBoxes).isEmpty();                                // box 는 마지막 관측, 대표 프레임은 수 초 뒤
+        assertThat(qdrant.retrieve(ended).orElseThrow().vectors()).containsOnlyKeys("text", "frame");
+    }
+
+    @Test
+    void personCropCanBeSwitchedOff() throws IOException {
+        worker = imageWorker(false, 8);
+        String fall = save(fall("unknown-1").setBox(Rect.newBuilder().setX(200).setY(100).setWidth(300).setHeight(500))
+                .setFrameWidth(1280).setFrameHeight(720));
+        keyframe(fall, jpeg(640, 360));
+
+        worker.cycle();
+
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("text", "frame");
+    }
+
+    @Test
+    void missingOrUnreadableKeyframesAreSkippedWhileTextIsIndexed() {
+        worker = imageWorker(true, 8);
+        String missing = save(fall("unknown-1"));
+        clipRow(missing, "keyframes/" + missing + ".jpg");                      // 행은 있는데 오브젝트 없음
+        String broken = save(fall("unknown-2"));
+        clipRow(broken, "keyframes/" + broken + ".jpg");
+        storage.put("keyframes/" + broken + ".jpg", new byte[] {1, 2, 3}, "image/jpeg");   // JPEG 아님
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(ledgerRow(missing)).containsEntry("image_skipped", "keyframe-missing").containsEntry("image_attempts", 0);
+        assertThat(ledgerRow(broken)).containsEntry("image_skipped", "keyframe-unreadable");
+        assertThat(indexedCount()).isEqualTo(2);                                 // 텍스트는 그대로 인덱싱
+        assertThat(embedder.imageCalls.get()).isZero();
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);                        // skip 은 다시 할 일이 아니다
+    }
+
+    @Test
+    void anImageRejectedByTheServiceCountsOnlyImageAttempts() throws IOException {
+        worker = imageWorker(true, 8);
+        String bad = save(fall("unknown-1"));
+        byte[] badJpeg = jpeg(320, 180);
+        keyframe(bad, badJpeg);
+        String good = save(fall("unknown-2"));
+        keyframe(good, jpeg(640, 360));
+        embedder.imageFailForLength.put(badJpeg.length, http("embedding", 422));
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(ledgerRow(bad)).containsEntry("image_attempts", 1).containsEntry("attempts", 0);
+        assertThat(ledgerRow(bad).get("text_indexed_at")).isNotNull();          // 텍스트는 같은 포인트에 쓰임
+        assertThat(qdrant.retrieve(bad).orElseThrow().vectors()).containsOnlyKeys("text");
+        assertThat(qdrant.retrieve(good).orElseThrow().vectors()).containsKeys("text", "frame");
+    }
+
+    @Test
+    void storageOutagePausesTheWorkerButKeepsThePreparedText() throws IOException {
+        worker = imageWorker(true, 8);
+        String fall = save(fall("unknown-1"));
+        keyframe(fall, jpeg(640, 360));
+        storage.down = true;
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();         // 텍스트는 써 두고 멈춘다
+        assertThat(ledgerRow(fall)).containsEntry("image_attempts", 0);           // 스토리지 장애는 이벤트 실패가 아니다
+        assertThat(worker.pausedUntil()).isAfter(clock.instant());
+
+        storage.down = false;
+        clock.advance(Duration.ofMinutes(11));
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsKeys("text", "frame");
+    }
+
+    @Test
+    void imagesBeyondTheCycleLimitWaitForTheNextCycle() throws IOException {
+        worker = imageWorker(true, 1);
+        String a = save(fall("unknown-1"));
+        keyframe(a, jpeg(640, 360));
+        String b = save(fall("unknown-2"));
+        keyframe(b, jpeg(640, 360));
+
+        worker.cycle();
+        assertThat(embedder.imageCalls.get()).isEqualTo(1);
+        assertThat(indexedCount()).isEqualTo(2);                                 // 텍스트는 상한과 무관
+
+        worker.cycle();
+        assertThat(embedder.imageCalls.get()).isEqualTo(2);
+        assertThat(qdrant.retrieve(a).orElseThrow().vectors()).containsKey("frame");
+        assertThat(qdrant.retrieve(b).orElseThrow().vectors()).containsKey("frame");
+    }
 
     @Test
     void firstReadyCreatesTheCollectionAndIndexesTextOnlyForIndexableTypes() {
@@ -891,13 +1038,24 @@ class IndexingWorkerTests {
 
     private IndexingWorker newWorker(Duration sweep, int batch, RenderInputStore in, KoreanSentenceRenderer r,
                                      Duration chainDelay) {
+        return newWorker(sweep, batch, in, r, chainDelay, false, true, 8);   // 6-1 테스트: 이미지 끔
+    }
+
+    /** 이미지 벡터를 켠 워커(6-2). */
+    private IndexingWorker imageWorker(boolean personCrop, int imageBatch) {
+        return newWorker(Duration.ofMinutes(5), 32, inputs, renderer, Duration.ZERO, true, personCrop, imageBatch);
+    }
+
+    private IndexingWorker newWorker(Duration sweep, int batch, RenderInputStore in, KoreanSentenceRenderer r,
+                                     Duration chainDelay, boolean images, boolean personCrop, int imageBatch) {
         RagProperties props = new RagProperties(true, false, 5,
                 new RagProperties.Embedding(URI.create("http://unused"), Duration.ofSeconds(1), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
                 new RagProperties.Qdrant(URI.create("http://unused"), null, qdrant.alias(), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
-                new RagProperties.Indexing(Duration.ZERO, sweep, batch, RETRY_BASE, RETRY_MAX, 5, chainDelay));
-        return new IndexingWorker(ledger, in, r, embedder, qdrant, props, status, clock);
+                new RagProperties.Indexing(Duration.ZERO, sweep, batch, RETRY_BASE, RETRY_MAX, 5, chainDelay,
+                        images, personCrop, imageBatch));
+        return new IndexingWorker(ledger, in, r, embedder, qdrant, storage, props, status, clock);
     }
 
     /** 장부 due() 를 부른 시각들(nanoTime) — 사이클이 실제로 일을 가져간 횟수. */
@@ -952,6 +1110,28 @@ class IndexingWorkerTests {
     private EventDTO.Builder loitering(String episode) {
         return base(EventType.EVENT_TYPE_LOITERING).setLoitering(LoiteringData.newBuilder()
                 .setPhase(LoiteringPhase.LOITERING_PHASE_STARTED).setDwellSec(20f).setEpisodeId(episode));
+    }
+
+    /** 클립 행 + 스토리지의 대표 프레임. */
+    private void keyframe(String eventId, byte[] jpeg) {
+        String key = "keyframes/" + eventId + ".jpg";
+        storage.put(key, jpeg, "image/jpeg");
+        clipRow(eventId, key);
+    }
+
+    private void clipRow(String eventId, String keyframeKey) {
+        db.sql("""
+                        insert into clips (event_id, camera_id, object_key, content_type, size_bytes, keyframe_key)
+                        values (:id, :camera, :key, 'video/mp4', 1, :keyframe)
+                        """)
+                .param("id", eventId).param("camera", CAMERA).param("key", "clips/" + eventId + ".mp4")
+                .param("keyframe", keyframeKey).update();
+    }
+
+    private static byte[] jpeg(int w, int h) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB), "jpeg", out);
+        return out.toByteArray();
     }
 
     /** 6-3 태그 수정 계약(포트 javadoc). */
@@ -1131,6 +1311,29 @@ class IndexingWorkerTests {
             });
         }
 
+        final AtomicInteger imageCalls = new AtomicInteger();
+        /** 마지막 이미지 호출의 crop 박스(이미지 px). */
+        volatile List<int[]> lastBoxes = List.of();
+        /** 이 바이트 길이의 JPEG 를 받으면 이 예외로 실패(이벤트별 이미지 실패 흉내). */
+        final Map<Integer, RagDependencyException> imageFailForLength = new ConcurrentHashMap<>();
+
+        @Override
+        public ImageVectors embedImage(byte[] jpeg, List<int[]> boxes) {
+            return tracker.around(() -> {
+                imageCalls.incrementAndGet();
+                if (down != null) {
+                    throw down;
+                }
+                RagDependencyException fail = imageFailForLength.get(jpeg.length);
+                if (fail != null) {
+                    throw fail;
+                }
+                lastBoxes = List.copyOf(boxes);
+                return new ImageVectors("fake-clip", 3, vector("frame:" + jpeg.length, 3),
+                        boxes.stream().map(b -> vector("crop:" + java.util.Arrays.toString(b), 3)).toList());
+            });
+        }
+
         /** 질의 → 그 질의가 "의미상 같은" 문장 — 검색 테스트가 순위를 결정적으로 만들려고(없으면 질의 자체의 해시 벡터). */
         final Map<String, String> queryMeans = new ConcurrentHashMap<>();
         final AtomicInteger queryCalls = new AtomicInteger();
@@ -1263,6 +1466,41 @@ class IndexingWorkerTests {
         @Override
         public List<List<ScoredPoint>> queryBatch(List<VectorQuery> queries) {
             return delegate.queryBatch(queries);
+        }
+    }
+
+    /** 메모리 오브젝트 스토리지 — 대표 프레임 읽기만 쓴다. down 이면 일시 장애. */
+    static final class FakeStorage implements ObjectStorage {
+
+        final Map<String, byte[]> objects = new ConcurrentHashMap<>();
+        volatile boolean down;
+
+        @Override
+        public void put(String key, java.nio.file.Path file, String contentType) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void put(String key, byte[] bytes, String contentType) {
+            objects.put(key, bytes);
+        }
+
+        @Override
+        public String downloadUrl(String key) {
+            return "http://unused/" + key;
+        }
+
+        @Override
+        public Optional<byte[]> read(String key) {
+            if (down) {
+                throw new ObjectStorageException("read failed: " + key, new IOException("storage down"));
+            }
+            return Optional.ofNullable(objects.get(key));
+        }
+
+        @Override
+        public void delete(String key) {
+            objects.remove(key);
         }
     }
 

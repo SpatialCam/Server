@@ -59,11 +59,17 @@ public record RagProperties(
             @DefaultValue("5s") Duration retryBase,
             @DefaultValue("10m") Duration retryMax,
             @DefaultValue("5") int maxDimensionMismatches,
-            @DefaultValue("150ms") Duration chainDelay) {
+            @DefaultValue("150ms") Duration chainDelay,
+            @DefaultValue("true") boolean images,
+            @DefaultValue("true") boolean personCrop,
+            @DefaultValue("8") int imageBatchSize) {
 
         public Indexing {
             if (batchSize < 1) {
                 throw new IllegalArgumentException("spatialcam.rag.indexing.batch-size must be >= 1");
+            }
+            if (imageBatchSize < 1) {
+                throw new IllegalArgumentException("spatialcam.rag.indexing.image-batch-size must be >= 1");
             }
             // 하한은 1 ms — sweep 스케줄러는 ms 로 내려 쓰고(toMillis) 장부 next_attempt_at 은 µs 라, 1 ns 같은 값은
             // "0 보다 큼" 을 통과해도 실제로는 0(바쁜 루프)이 된다
