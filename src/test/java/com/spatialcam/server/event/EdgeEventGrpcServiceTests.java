@@ -243,6 +243,26 @@ class EdgeEventGrpcServiceTests {
         assertStatus(() -> send(noId), Status.Code.INVALID_ARGUMENT);
     }
 
+    // ---------------------------------------------------------------- 3-1. 본문 camera_id ≠ 인증된 기기 → PERMISSION_DENIED
+
+    /** 계약 1절 4번: 인증은 됐는데 남의 camera_id 를 실은 레코드 — 엣지는 그 레코드만 dead-letter. 저장하지 않는다. */
+    @Test
+    void eventForAnotherCameraIsPermissionDeniedAndNotStored() {
+        String id = uniqueId();
+        EventDTO foreign = fallEvent(id).toBuilder().setCameraId("cam-someone-else").build();
+
+        assertStatus(() -> send(foreign), Status.Code.PERMISSION_DENIED);
+
+        assertThat(rowCount(id)).isZero();
+    }
+
+    @Test
+    void malformedEventIsStillInvalidArgumentBeforeTheCameraCheck() {
+        EventDTO noIdForeign = fallEvent("").toBuilder().clearEventId().setCameraId("cam-someone-else").build();
+
+        assertStatus(() -> send(noIdForeign), Status.Code.INVALID_ARGUMENT);   // 형식 검사가 먼저 — 순서 고정
+    }
+
     // ---------------------------------------------------------------- 4. DB 장애 → UNAVAILABLE → 재전송으로 결국 1행
 
     @Test

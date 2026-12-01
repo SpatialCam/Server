@@ -30,6 +30,7 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.edge.event.v1.UnknownData;
 import com.spatialcam.server.TestcontainersConfiguration;
 import com.spatialcam.server.clip.ClipStored;
+import com.spatialcam.server.device.DeviceTestCredentials;
 import com.spatialcam.server.event.EdgeEventGrpcService;
 import com.spatialcam.server.profile.ProfileService;
 import com.spatialcam.server.unknown.UnknownEvents;
@@ -193,10 +194,10 @@ class StreamTests {
     void newEventReachesOnlyTheOwner() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
             String eventId = "test-" + UUID.randomUUID();
-            // 엣지가 SendMetadata 로 보낸 것과 같은 경로 (gRPC 서버의 전송 단계만 건너뜀)
-            grpc.sendMetadata(EventDTO.newBuilder().setEventId(eventId).setCameraId(cameraA)
-                    .setType(EventType.EVENT_TYPE_FALL).setWallTimeUnixMs(System.currentTimeMillis()).build(),
-                    new NoopObserver());
+            // 엣지가 SendMetadata 로 보낸 것과 같은 경로 (gRPC 서버의 전송 단계만 건너뜀 — 기기 인증 뒤의 Context 는 직접 넣는다)
+            DeviceTestCredentials.runAs(cameraA, () -> grpc.sendMetadata(EventDTO.newBuilder().setEventId(eventId)
+                    .setCameraId(cameraA).setType(EventType.EVENT_TYPE_FALL)
+                    .setWallTimeUnixMs(System.currentTimeMillis()).build(), new NoopObserver()));
 
             assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
                     .contains("\"eventId\":\"" + eventId + "\"").contains("\"type\":\"FALL\"");

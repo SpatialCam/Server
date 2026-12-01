@@ -1,5 +1,7 @@
 package com.spatialcam.server.event;
 
+import java.util.Optional;
+
 import org.springframework.context.ApplicationEventPublisher;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -11,6 +13,8 @@ import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
 import com.spatialcam.edge.event.v1.EventDTO;
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.clip.ClipReceiver;
+import com.spatialcam.server.device.DeviceContext;
+import com.spatialcam.server.device.DeviceContext.AuthenticatedDevice;
 import com.spatialcam.server.unknown.UnknownIngest;
 
 import io.grpc.Status;
@@ -32,6 +36,9 @@ import io.grpc.stub.StreamObserver;
  * <p>UnknownDetected 이벤트는 저장 후 {@link UnknownIngest} 가 후보 목록에 올린다(ack 전, DB 만 — 스냅샷 업로드는 비동기).
  *
  * <p>StreamVideoClip(client-streaming)은 스트림마다 {@link ClipReceiver} 가 만든 수신기에 맡긴다.
+ *
+ * <p>기기 인증은 이 서비스에 오기 전에 끝났다(DeviceAuthInterceptor). 여기서는 본문 camera_id 가 인증된 기기와 같은지만
+ * 본다({@link DeviceContext#checkCamera}) — 형식 검사(INVALID_ARGUMENT) 뒤, 저장 전.
  */
 @Slf4j
 @Service
@@ -53,6 +60,15 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
                     request.getEventId(), request.getCameraId(), problem);
             responseObserver.onError(
                     Status.INVALID_ARGUMENT.withDescription(problem).asRuntimeException());
+            return;
+        }
+
+        // 본문 camera_id = 인증된 기기여야 한다 (다르면 PERMISSION_DENIED — 엣지는 이 레코드만 dead-letter)
+        Optional<Status> denied = DeviceContext.checkCamera(request.getCameraId());
+        if (denied.isPresent()) {
+            log.warn("rejected event id='{}': {} (authenticated camera='{}')", request.getEventId(),
+                    denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));
+            responseObserver.onError(denied.get().asRuntimeException());
             return;
         }
 

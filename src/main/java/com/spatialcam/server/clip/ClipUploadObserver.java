@@ -5,11 +5,14 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Optional;
 
 import com.google.protobuf.ByteString;
 import com.spatialcam.edge.event.v1.Ack;
 import com.spatialcam.edge.event.v1.ClipChunk;
 import com.spatialcam.edge.event.v1.ClipHeader;
+import com.spatialcam.server.device.DeviceContext;
+import com.spatialcam.server.device.DeviceContext.AuthenticatedDevice;
 import com.spatialcam.server.grpc.StorageFailures;
 
 import io.grpc.Status;
@@ -22,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
  * <pre>
  *   [대기] --header--> [수신 중] --data*--> [수신 중] --onCompleted--> 검증 → 커밋 → ack
  *      \--data--> 거부        \--header--> 거부        \--onError(취소/끊김)--> 정리만
+ *      \--header(camera_id ≠ 인증된 기기)--> PERMISSION_DENIED (스테이징 파일 없음)
  * </pre>
  *
  * <p>받는 대로 디스크(스테이징 파일)에 쓰고, 스트림이 끝나 바이트 수가 맞을 때만 오브젝트
@@ -81,6 +85,15 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
         }
         if (h.getEventId().isBlank()) {
             reject("event_id is empty");
+            return;
+        }
+        // 헤더 camera_id = 인증된 기기여야 한다 — 스테이징 파일을 만들기 전, data 를 하나도 받기 전에 끊는다.
+        // (콜백은 interceptor 가 붙인 gRPC Context 안에서 불린다)
+        Optional<Status> denied = DeviceContext.checkCamera(h.getCameraId());
+        if (denied.isPresent()) {
+            log.warn("rejected clip (event_id={}): {} (authenticated camera='{}')", h.getEventId(),
+                    denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));
+            fail(denied.get());
             return;
         }
         if (h.getTotalBytes() <= 0) {

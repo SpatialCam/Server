@@ -151,6 +151,20 @@ class ClipUploadTests {
         assertStagingEmpty();
     }
 
+    /** 헤더의 camera_id 가 인증된 기기와 다르면 PERMISSION_DENIED — 스테이징 파일도 만들지 않고 data 전에 끊는다. */
+    @Test
+    void headerForAnotherCameraIsPermissionDeniedAndNothingIsStored() throws IOException {
+        String id = uniqueId();
+        byte[] video = randomBytes(200_000);
+
+        assertStatus(() -> upload(header(id, video.length).setCameraId("cam-someone-else").build(), video, video.length),
+                Status.Code.PERMISSION_DENIED);
+
+        assertThat(clipRows(id)).isZero();
+        assertNoObject("clips/" + id + ".mp4");
+        assertStagingEmpty();
+    }
+
     @Test
     void dataBeforeHeaderIsRejected() {
         var call = openStream();
