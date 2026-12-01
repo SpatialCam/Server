@@ -1349,6 +1349,25 @@ class IndexingWorkerTests {
             });
         }
 
+        /** CLIP 질의만 실패시킨다(텍스트 질의는 그대로) — 검색 degrade 시험. */
+        volatile RagDependencyException clipDown;
+        final AtomicInteger clipQueryCalls = new AtomicInteger();
+
+        /** CLIP 질의 → "clip:" + (의미상 같은 문장 또는 질의) 의 해시 벡터(3d) — 이미지 벡터를 같은 규칙으로 넣으면 1위가 된다. */
+        @Override
+        public float[] embedClipQuery(String query) {
+            return tracker.around(() -> {
+                clipQueryCalls.incrementAndGet();
+                if (down != null) {
+                    throw down;
+                }
+                if (clipDown != null) {
+                    throw clipDown;
+                }
+                return vector("clip:" + queryMeans.getOrDefault(query, query), 3);
+            });
+        }
+
         static float[] vector(String s, int dim) {
             try {
                 byte[] h = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));

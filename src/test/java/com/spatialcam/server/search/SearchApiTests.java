@@ -436,6 +436,49 @@ class SearchApiTests {
         assertThat(search(admin, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(403);
     }
 
+    // ---------------------------------------------------------------- 6-2 이미지 신호
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void imageSignalsJoinTheRankingThroughRrf() throws Exception {
+        String plain = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String pictured = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        indexed(plain, pictured);
+        // 대표 프레임 벡터가 질의의 CLIP 벡터와 같은 이벤트(워커가 만든 포인트에 더함 — 텍스트는 보존)
+        qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME,
+                FakeEmbedder.vector("clip:" + "사람이 넘어졌다.", 3)));
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람"))
+                .getBody().get("items");
+
+        assertThat(items.get(0)).containsEntry("eventId", pictured)
+                .containsEntry("matchedBy", List.of("text", "frame"));               // 두 신호 합 → 1위
+        assertThat(items.stream().filter(i -> plain.equals(i.get("eventId"))).findFirst().orElseThrow())
+                .containsEntry("matchedBy", List.of("text"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void clipQueryFailureFallsBackToTextOnly(CapturedOutput output) throws Exception {
+        String pictured = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        indexed(pictured);
+        qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME, FakeEmbedder.vector("clip:사람이 넘어졌다.", 3)));
+        embedder.clipDown = new RagDependencyException("embedding", "embed-clip-text", 503);
+        try {
+            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+
+            assertThat(res.getStatusCode().value()).isEqualTo(200);                // 이미지 신호 때문에 검색을 막지 않는다
+            List<Map<String, Object>> items = (List<Map<String, Object>>) res.getBody().get("items");
+            assertThat(items).singleElement().satisfies(i -> assertThat(i).containsEntry("eventId", pictured)
+                    .containsEntry("matchedBy", List.of("text")));
+            assertThat(output).contains("image search signals unavailable").doesNotContain("넘어진");
+        } finally {
+            embedder.clipDown = null;
+        }
+        search(alice, Map.of("query", "넘어진 사람"));
+        assertThat(output).contains("image search signals recovered");
+    }
+
     @Test
     void statusIsEnabledForUsersRegardlessOfTheIndexerAndForbiddenToTheAdmin() {
         String admin = (String) http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
