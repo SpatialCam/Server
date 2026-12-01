@@ -5,7 +5,7 @@
 | 파일 | 용도 |
 |---|---|
 | `spatialcam.conf` | EC2 운영 초안. 엣지 gRPC(`edge.<도메인>` → 127.0.0.1:50051, grpc_pass 만)와 대시보드(`app.<도메인>` → 127.0.0.1:8080, proxy_pass 만)를 **별도 server 블록**으로. 모르는 SNI 는 handshake 거부. limit_req 는 블록별 |
-| `laptop-test.conf` | 노트북 TLS 시험(자체 서명). 엣지 세션과 같이 하는 단계 — 아래 절차 |
+| `laptop-test.conf` | 노트북 TLS 통합 시험(자체 서명). 운영과 같은 구조(기본 + edge + app 블록)를 `edge.localhost`/`app.localhost`:8443 으로 — 아래 절차 |
 
 ## 운영 체크리스트 (EC2)
 
@@ -15,26 +15,77 @@
 - 보안 그룹: 443(·80) 만 연다. 50051·8080 은 열지 않는다.
 - `client_max_body_size 600m` 는 `spatialcam.clip.max-size`(512MB)보다 커야 한다 — 바꾸면 둘 다.
 - `grpc_read_timeout`/`grpc_send_timeout` 60 s ≥ 엣지 deadline(일반 2 s, 클립 10 s).
+- edge 블록의 `error_page 502 503 504 / 429` → trailers-only grpc-status(14 / 8)는 지우지 않는다 — 없으면 앱 재시작·과부하 때 클립이 dead-letter 된다(아래 절).
+  edge 블록에 `deny`·`auth_*`·`return 403` 을 넣지 않는다(403 → 메타 7 = dead-letter. 클립은 엣지 분류 덕에 보관되지만 메타는 잃는다).
 - 로그: nginx `error_log` 를 debug 로 올리지 않는다, 앱의 `io.grpc.netty` 를 DEBUG 로 올리지 않는다 — 둘 다 헤더(x-device-secret)를 찍는다.
 - 인증서 갱신: `certbot renew` (systemd timer) + `nginx -s reload`.
 
+## nginx 가 직접 만드는 오류와 엣지 분류 (`error_page` → gRPC trailers-only)
+
+엣지 클립 업로드는 client-streaming 이다. nginx 가 **grpc-status 없이** 오류(502·503·504·429·403·404·400·500·413)를 직접 내면, 본문이
+남은 스트림이라 응답 뒤에 RST_STREAM(NO_ERROR)이 따라가고, 엣지 gRPC(1.30)는 HTTP 코드와 관계없이 **13 INTERNAL(→ dead-letter)** 로
+보고한다. unary(메타)는 본문을 다 보낸 뒤라 HTTP → gRPC 매핑(502→14, 403→7, 404→12, 400→13, 500→2)이 그대로 된다.
+그래서 edge 블록은 **일시 오류만** trailers-only 응답(`204` + `grpc-status` 헤더)으로 바꾼다 — gRPC 는 HTTP status 보다 grpc-status 를 우선한다.
+
+| nginx 가 내는 경우 | 메타(unary) | 클립(stream), 수정 없음 | 클립, `error_page` 적용 |
+|---|---|---|---|
+| upstream 꺼짐·timeout (502/504) | 14 보관 | **13 dead** | 14 보관 |
+| limit_conn (503) | 14 보관 | **13 dead** | 14 보관 |
+| limit_req (429) | 14 보관 | **13 dead** | 8 보관 |
+| 403 / 404 / 400 / 500 / 413 | 7 / 12 / 13 / 2 / (메타는 작아 통과) — 전부 dead | **13 dead** | 바꾸지 않음 — 이 설정이 그런 코드를 내지 않는지 시스템 테스트로 본다 |
+
+근거: 노트북 TLS 시험(2026-12-01) [실측-MX450] — 앱 재시작 1분 40초 동안 클립 29개 dead(수정 전), 오류 주입 블록에서 수정 전·후 비교.
+표의 "13 dead" 는 엣지 `feat/grpc-auth` efee38f 기준이다. 엣지 `15feb65` 부터는 클립 경로의 13 을 일시 장애로 보고 보관·재시도한다 —
+설정 실수(403 deny·경로 오타 404·크기 제한 413)에도 클립은 남는다. 두 방어선은 각각 따로 확인했다: 앱 60 s 다운에서 nginx 수정 + 엣지 분류 →
+클립 transient 25·dead 0, nginx 수정 없이 엣지 분류만 → 클립 13 이 23건 왔지만 dead 0 (같은 시험 R5·R6). 메타 경로는 바꾸지 않았다(403/404/400/500 이면 그 이벤트는 dead).
+`nginx -s reload` 는 기존 h2 연결을 닫는데, 엣지는 이것을 14 "Socket closed" 로 받아 보관한다(같은 시험).
+
 ## 노트북 TLS 시험 (자체 서명) — 엣지 세션과 같이
 
-목적: TLS handshake + h2(ALPN), metadata(x-camera-id / x-device-secret) 전달, UNAUTHENTICATED / PERMISSION_DENIED / RESOURCE_EXHAUSTED trailer 가 그대로 엣지에 가는지, 큰 클립(수백 MB) 스트림, upstream 이 꺼졌을 때 엣지가 UNAVAILABLE 로 받는지(nginx 502 → gRPC 14).
+목적: TLS + h2(ALPN), metadata 전달, 상태 코드가 nginx 를 거쳐도 그대로 엣지에 가는지(큰 클립 도중 조기 거부 포함), upstream 꺼짐·과부하,
+nginx 가 직접 내는 코드, edge/app 블록 분리(교차 자격 증명), 대시보드(REST·SSE)가 같은 nginx 에서 동작하는지. 수치는 `[실측-MX450]` 로만 적는다.
 
-1. 인증서(git 제외 `.local/tls/`, 0600):
+| 항목 | 값 |
+|---|---|
+| nginx | Docker `nginx:stable`(1.30.8), `-p 127.0.0.1:8443:8443` 만 (WSL mirrored 네트워킹에서 0.0.0.0 은 LAN 노출) |
+| 이름 | `edge.localhost`(엣지), `app.localhost`(대시보드) — 같은 8443, SNI/Host 로 블록 분리 |
+| 앱 | 기본값 그대로(`GRPC_ADDRESS=127.0.0.1`, 기기 인증 켬, reflection 끔) + `SERVER_ADDRESS=127.0.0.1`. Docker Desktop 컨테이너는 `host.docker.internal` 로 WSL 의 127.0.0.1 bind 에 닿는다(실측) |
+| 엣지 | `GRPC_SERVER_ADDRESS=127.0.0.1:8443 GRPC_TLS=1 GRPC_TLS_CA_FILE=<절대 경로>/.local/tls/ca.crt GRPC_TLS_SERVER_NAME=edge.localhost` — override 가 SNI·인증서 검증·`:authority` 셋 다에 쓰인다(nginx 로그로 확인) |
+
+1. 인증서(git 제외 `.local/tls/`, 키 0600):
    ```bash
-   mkdir -p .local/tls && cd .local/tls
-   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=spatialcam-test-ca" -keyout ca.key -out ca.crt
-   openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
-   printf "subjectAltName=DNS:localhost,IP:127.0.0.1\n" > san.ext
+   mkdir -p .local/tls && cd .local/tls && umask 077
+   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=spatialcam-test-ca" \
+     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout ca.key -out ca.crt
+   openssl req -newkey rsa:2048 -nodes -subj "/CN=edge.localhost" -keyout server.key -out server.csr
+   printf "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:edge.localhost,DNS:app.localhost\n" > san.ext
    openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile san.ext -out server.crt
-   chmod 600 *.key
+   chmod 644 ca.crt server.crt
    ```
-2. 서버: `GRPC_ADDRESS=0.0.0.0` 로 bootRun(컨테이너 안 nginx 가 붙어야 함 — 기기 인증은 켜진 채로). 개발용 카메라는 admin API 로 출고(`POST /api/admin/cameras`) 후 비밀번호를 엣지 `DEVICE_SECRET_FILE`(0600)에.
-3. nginx: `docker run --rm -p 8443:8443 --add-host=host.docker.internal:host-gateway -v $PWD/deploy/nginx/laptop-test.conf:/etc/nginx/conf.d/default.conf:ro -v $PWD/.local/tls:/etc/nginx/tls:ro nginx:stable`
-   - **미확인**: Docker Desktop 컨테이너에서 WSL 의 bootRun(0.0.0.0:50051)에 `host.docker.internal` 로 닿는지. 안 되면 WSL 안 native nginx 로 같은 conf 를 쓴다(upstream 을 127.0.0.1:50051 로).
-4. 엣지: `GRPC_TLS=1 GRPC_TLS_CA_FILE=<.local/tls/ca.crt 경로> GRPC_TLS_SERVER_NAME=localhost`, 서버 주소 `localhost:8443`.
-5. 확인: 정상 전송 / 틀린 비밀번호(UNAUTHENTICATED, 엣지 보관+긴 backoff) / 남의 camera_id(PERMISSION_DENIED, 그 레코드만 dead-letter) / 큰 클립 / bootRun 내림(UNAVAILABLE, 보관). 수치는 `[실측-MX450]` 로만 적는다.
-   - **큰 클립 전송 중 upstream 조기 거부**: 수백 MB 클립을 보내는 도중 앱이 먼저 끊는 경우 — 틀린 비밀번호(헤더 시점 UNAUTHENTICATED), 남의 camera_id(클립 헤더 직후 PERMISSION_DENIED) — 가 nginx 를 거쳐도 **같은 코드**로 엣지에 가는지. nginx 가 남은 본문 때문에 502(→ 엣지 UNAVAILABLE)로 바꾸면 엣지 분류가 틀어진다(UNAUTHENTICATED 는 보관이라 같은 결과지만 PERMISSION_DENIED 가 UNAVAILABLE 이 되면 그 레코드가 영원히 재시도된다).
-   - **bind 주소 표기**: 앱 기동 로그의 gRPC 주소가 `127.0.0.1` 대신 `localhost` 로 찍힐 수 있다(Spring gRPC 의 NettyAddress 가 InetAddress 를 이름으로 되돌려 쓰는 것으로 보임 — 미확인). 실제 listen 이 IPv4 loopback 인지 `ss -ltnp | grep 50051` 로 확인.
+2. 서버: `docker compose up -d postgres s3`, 시험 전용 DB(예: `spatialcam_tlstest`)·버킷(`S3_BUCKET`)을 따로 — 거부·대량 probe·큰 클립이 개발 DB 에 섞이지 않게.
+   메모리를 아끼려면 `./gradlew bootJar && ./gradlew --stop` 후 `java -Xmx1g -jar build/libs/server-0.0.1-SNAPSHOT.jar`(작업 디렉터리는 레포 루트).
+   `JWT_SECRET` 을 고정해 두면 앱 재시작 시험 뒤에도 브라우저 로그인이 유지된다.
+   카메라 출고: `POST /api/admin/cameras` → 비밀번호를 엣지 `DEVICE_SECRET_FILE`(0600, 엣지 실행 사용자 소유)에. 비밀번호는 argv·로그에 남기지 않는다.
+3. nginx:
+   ```bash
+   docker run -d --name sc-tls-nginx -p 127.0.0.1:8443:8443 --add-host=host.docker.internal:host-gateway \
+     -v $PWD/deploy/nginx/laptop-test.conf:/etc/nginx/conf.d/default.conf:ro -v $PWD/.local/tls:/etc/nginx/tls:ro nginx:stable
+   docker logs -f sc-tls-nginx     # access 로그(stdout): server_name, sni, host, status, grpc-status(h=헤더 / t=trailer), req_len
+   ```
+   확인: `openssl s_client -connect 127.0.0.1:8443 -servername edge.localhost -alpn h2 -CAfile .local/tls/ca.crt` → `ALPN protocol: h2`, `Verify return code: 0`.
+   SNI 없이·모르는 이름 → alert 112(unrecognized name). `ss -ltnp | grep -E ':(50051|8080)\b'` → `[::ffff:127.0.0.1]` 만.
+4. 브라우저: `https://app.localhost:8443`(Windows Chrome·Edge 는 hosts 없이 해석, 자체 서명 경고는 통과). curl 은 `--resolve app.localhost:8443:127.0.0.1 --cacert .local/tls/ca.crt`.
+5. 시험 항목(2026-12-01 결과, 엣지 `feat/grpc-auth` + 서버 `bc8fbb6`):
+   - 정상 전송(dog1): 이벤트·클립 전부 저장, `last_seen_at` 갱신, SSE 로 즉시 표시.
+   - 틀린 비밀번호(시작부터 / 실행 중 서버에서 hash 교체 → 복구): 이벤트·클립 보관, dead 0, 복구 후 배출. hash 를 바꾸면 서버 캐시가 즉시 반영(TTL 대기 없음).
+   - 남의 camera_id(본문): 7, 그 레코드만 dead.
+   - **큰 클립 도중 조기 거부**(64 MB·300 MB): 틀린 비밀번호 16, 남의 camera_id 7 이 nginx 를 거쳐도 그대로 — nginx 도 약 1 MB 이내에서 본문 수신을 멈춘다(`req_len`).
+   - upstream(앱) 내림: `error_page` 없이는 클립 dead(위 표) → 수정 후 14 보관.
+   - 과부하: 순차 200건은 거절 없이 약 10 r/s 로 늦춰짐(nodelay 없음). 병렬 홍수는 16·8(서버 bcrypt 상한) 만, 13·2 없음.
+   - nginx 가 직접 내는 코드: 별도 포트의 오류 주입 server 블록(`.local` 에 둔다, 커밋 안 함)에서 `return 403` 등으로 — 결과는 위 표.
+   - 교차: app 블록 + 기기 헤더 → 401, edge 블록 + 사용자 JWT·쿠키 → 16, edge 블록 REST 경로 → nginx 404(upstream 미도달), 모르는 Host → 444.
+     SNI=edge + Host=app 은 Host 기준으로 app 블록이 처리한다(421 아님) — 경계는 Host, 자격 증명은 섞이지 않는다.
+   - 로그인 계열 limit: 빠른 로그인 7번째부터 429. `/api/auth/me` 는 제한 대상 아님.
+   - 끝에 로그 전체에서 비밀번호 문자열 grep → 0건.
+   - 노트북 한계: Docker 경로라 앱이 보는 peer 가 Docker 게이트웨이(172.17.0.1)여서 `X-Real-IP` 는 믿지 않는다(EC2 의 native nginx 는 127.0.0.1).
+     nginx → 앱 홉이 Docker Desktop 포워딩을 지나 요청당 수십 ms 가 더 든다 — 이 시험의 지연을 EC2 TLS 비용으로 쓰지 않는다.
