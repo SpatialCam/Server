@@ -578,6 +578,77 @@ class SearchApiTests {
         assertThat(search(alice, Map.of("query", "강아지")).getBody()).containsEntry("noMatch", false);   // 기본
     }
 
+    /** 검토 S3: CLIP 질의가 degrade 되면 text 신호만으로 판정한다(frame·person 임계는 쓰이지 않음). */
+    @Test
+    void aDegradedImageQueryIsJudgedByTheTextSignalAlone() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+        setThresholds(new SearchThresholds(1, -1, -1, new SearchThresholds.Signals(1, -1, -1)));
+        embedder.clipDown = new RagDependencyException("embedding", "embed-clip-text", 503);
+        try {
+            assertThat(search(alice, Map.of("query", "강아지")).getBody()).containsEntry("noMatch", true);
+        } finally {
+            embedder.clipDown = null;
+            setThresholds(SearchThresholds.NONE);
+        }
+    }
+
+    /** 검토 S3: 1위가 image 신호에만 나와도(text 벡터 없음) 그 신호의 cosine 으로 통과한다. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aTopResultFoundOnlyByImageSignalsPassesOnThoseSignals() throws Exception {
+        String pictured = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        String plain = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(pictured, plain);
+        float[] clip = FakeEmbedder.vector("clip:" + "강아지", 3);
+        qdrantClient.deleteVectors(pictured, List.of(QdrantClient.TEXT));
+        qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME, clip, QdrantClient.PERSON, clip));
+        setThresholds(new SearchThresholds(1, 0.9, 0.9, new SearchThresholds.Signals(1, 0.9, 0.9)));
+        try {
+            Map<String, Object> body = search(alice, Map.of("query", "강아지")).getBody();
+
+            assertThat(body).containsEntry("noMatch", false);
+            List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
+            assertThat(items.get(0)).containsEntry("eventId", pictured)
+                    .containsEntry("matchedBy", List.of("frame", "person"));
+        } finally {
+            setThresholds(SearchThresholds.NONE);
+        }
+    }
+
+    /** 검토 S7: 필터만 질의도 같은 이름의 남의 이벤트는 안 나온다(양방향). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aNameAloneIsIsolatedByOwnerToo() {
+        String aliceMom = profile(camA, "엄마");
+        String bobMom = profile(camB, "엄마");
+        String mine = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(aliceMom));
+        String bobs = save(fall(camB, "2026-11-24T18:00:00+09:00").setProfileId(bobMom));
+
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마")).getBody().get("items")))
+                .containsExactly(mine);
+        assertThat(ids((List<Map<String, Object>>) search(bob, Map.of("query", "엄마")).getBody().get("items")))
+                .containsExactly(bobs);
+    }
+
+    /** 검토 S7: 실제 삭제 API(DELETE /api/profiles/{id}) 뒤에는 그 이름이 더는 이름이 아니다 — 요청마다 읽으므로 바로. */
+    @Test
+    void aDeletedProfileStopsBeingANameRightAway() {
+        String mom = profile(camA, "엄마");
+        save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(mom));
+        assertThat(interpreted(alice, "엄마")).containsEntry("people", List.of("엄마"));
+
+        assertThat(http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+
+        assertThat(interpreted(alice, "엄마")).containsEntry("people", List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> interpreted(String token, String query) {
+        return (Map<String, Object>) search(token, Map.of("query", query)).getBody().get("interpreted");
+    }
+
     private void setThresholds(SearchThresholds t) {
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(searchService, "thresholds", t);
     }

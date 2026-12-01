@@ -24,19 +24,22 @@ public class JdbcSearchStore implements SearchStore {
      * 전부 나오고, 접기(episode 마다 최신 1건)·최신순을 한 문장으로 끝낸다. 시각은 events_camera_time_idx 로 좁힌다.
      * 시간대는 hour_kst 와 같은 정의 — Asia/Seoul 기준 시.
      */
+    /** 인덱싱·검색 대상 type(proto LOITERING / FALL / TRANSIT — rag_design 4절). */
+    static final String INDEXED_TYPES = "(1, 2, 3)";
+
     private static final String NEWEST = """
             select event_id, episode_key from (
                 select e.event_id, e.wall_time, %1$s as episode_key,
                        row_number() over (partition by %1$s order by e.wall_time desc, e.event_id desc) as rn
                 from events e
                 where e.camera_id in (:cameras)
-                  and e.type in (1, 2, 3)
+                  and e.type in %2$s
                   %%s
             ) x
             where rn = 1
             order by wall_time desc, event_id desc
             limit :limit
-            """.formatted(JdbcEventIndexStore.EPISODE_KEY);
+            """.formatted(JdbcEventIndexStore.EPISODE_KEY, INDEXED_TYPES);
 
     /**
      * 사람 조건의 참여 행(6-3 A, 별칭 pp = event_participants). 두 단계:
@@ -63,12 +66,12 @@ public class JdbcSearchStore implements SearchStore {
     private static final String EVENTS_WITH_PEOPLE = """
             select pp.event_id, max(pp.wall_time) as w
             %s
-              and exists (select 1 from events e where e.event_id = pp.event_id and e.type in (1, 2, 3))
+              and exists (select 1 from events e where e.event_id = pp.event_id and e.type in %s)
               %%s
             group by pp.event_id
             order by w desc, pp.event_id desc
             limit :limit
-            """.formatted(PERSON_ROWS);
+            """.formatted(PERSON_ROWS, INDEXED_TYPES);
 
     private static final String PROFILE_NAMES = """
             select p.name, p.profile_id

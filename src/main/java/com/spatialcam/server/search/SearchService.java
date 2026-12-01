@@ -173,6 +173,7 @@ public class SearchService {
     @Autowired(required = false)
     void thresholds(SearchThresholds thresholds) {
         this.thresholds = thresholds == null ? SearchThresholds.NONE : thresholds;
+        this.thresholds.oddities().forEach(w -> log.warn("search config: {}", w));   // 거부하지 않는다 — 6-4 조정 중일 수 있다
     }
 
     @PreDestroy
@@ -308,7 +309,7 @@ public class SearchService {
         List<Item> items = present(ownerId, fold(fuse(names, signals)));
         if (!items.isEmpty() && !thresholds.forQuery(parsed).passes(cosines(names, signals, items.get(0).event().eventId()))) {
             log.info("search: top result below the threshold, answering no match (relaxed={})",
-                    parsed.hasTimeCondition() || parsed.hasPeople());
+                    SearchThresholds.relaxed(parsed));
             return List.of();
         }
         return items;

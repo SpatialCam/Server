@@ -470,6 +470,36 @@ class QueryParserTests {
         assertThat(p.hasDateRange()).isTrue();
     }
 
+    /** 검토 M1: \p{Z} 공백뿐인 이름(NBSP·U+2007·U+202F)은 빈 이름 — 빈 needle 로 무한 루프에 빠지지 않는다. */
+    @Test
+    void namesMadeOfUnicodeSpacesAreIgnoredAndTerminate() {
+        ParsedQuery p = assertTimeoutPreemptively(Duration.ofSeconds(2),
+                () -> withNames("어제 넘어진 사람", "\u00a0", "\u2007\u202f", " ", ""));
+        assertThat(p.people()).isEmpty();
+        assertThat(p.text()).isEqualTo("넘어진 사람");
+    }
+
+    /** 검토 S5: 조사 보강 — 하나 또는 둘 연쇄. */
+    @Test
+    void moreParticlesAndTwoInARowGoWithTheName() {
+        assertThat(withNames("엄마한테도 간 강아지", "엄마").text()).isEqualTo("간 강아지");
+        assertThat(withNames("아빠까지는 넘어짐", "아빠").text()).isEqualTo("넘어짐");
+        assertThat(withNames("민수처럼 누운 사람", "민수").people()).containsExactly("민수");
+        assertThat(withNames("지수만 나온 장면", "지수").text()).isEqualTo("나온 장면");
+        assertThat(withNames("엄마로 보이는 사람", "엄마").people()).containsExactly("엄마");
+        assertThat(withNames("엄마였다", "엄마").people()).isEmpty();               // 서술격은 한계(이름 아님)
+    }
+
+    /** 검토 S6: 이름·질의 양쪽 NFC, 영문 대소문자 무시 — 결과의 이름은 등록된 표기 그대로. */
+    @Test
+    void namesMatchAcrossNormalizationFormsAndLetterCase() {
+        String decomposed = java.text.Normalizer.normalize("엄마", java.text.Normalizer.Form.NFD);
+        assertThat(withNames("엄마 넘어짐", decomposed).people()).containsExactly(decomposed);
+        assertThat(withNames(decomposed + " 넘어짐", "엄마").people()).containsExactly("엄마");
+        assertThat(withNames("jisu fell", "Jisu").people()).containsExactly("Jisu");
+        assertThat(withNames("jisu fell", "Jisu").text()).isEqualTo("fell");
+    }
+
     @Test
     void withoutNamesNothingChanges() {
         assertThat(new QueryParser().parse("엄마 넘어진 사람", NAME_REF).people()).isEmpty();

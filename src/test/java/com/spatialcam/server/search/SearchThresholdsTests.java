@@ -55,6 +55,43 @@ class SearchThresholdsTests {
         assertThat(new SearchThresholds(0, 0, 0, null).relaxed().text()).isEqualTo(-1);
     }
 
+    /** 검토 S1: 어색한 설정은 기동 WARN 대상(거부하지 않음). */
+    @Test
+    void oddConfigurationsAreReported() {
+        assertThat(SearchThresholds.NONE.oddities()).isEmpty();
+        assertThat(T.oddities()).isEmpty();
+        assertThat(new SearchThresholds(0.8, -1, -1, null).oddities()).singleElement()
+                .satisfies(w -> assertThat(w).startsWith("threshold mixes"));
+        assertThat(new SearchThresholds(0.5, 0.3, 0.3, new SearchThresholds.Signals(0.6, 0.2, 0.2)).oddities())
+                .anySatisfy(w -> assertThat(w).contains("stricter"));
+        assertThat(new SearchThresholds(0.5, 0.3, 0.3, new SearchThresholds.Signals(0.4, -1, 0.2)).oddities())
+                .anySatisfy(w -> assertThat(w).startsWith("threshold.relaxed mixes"));
+    }
+
+    /** 검토 S4: 프로퍼티 바인딩(기본 −1, 부분 설정)과 범위 밖 값의 기동 실패. */
+    @Test
+    void propertiesBindAndOutOfRangeValuesFailStartup() {
+        org.springframework.boot.test.context.runner.ApplicationContextRunner runner =
+                new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                        .withUserConfiguration(Props.class);
+        runner.run(ctx -> assertThat(ctx.getBean(SearchThresholds.class)).isEqualTo(SearchThresholds.NONE));
+        runner.withPropertyValues("spatialcam.rag.threshold.text=0.8", "spatialcam.rag.threshold.relaxed.frame=0.2")
+                .run(ctx -> {
+                    SearchThresholds t = ctx.getBean(SearchThresholds.class);
+                    assertThat(t.text()).isEqualTo(0.8);
+                    assertThat(t.frame()).isEqualTo(-1);
+                    assertThat(t.relaxed().frame()).isEqualTo(0.2);
+                    assertThat(t.relaxed().text()).isEqualTo(-1);
+                });
+        runner.withPropertyValues("spatialcam.rag.threshold.person=1.5").run(ctx -> assertThat(ctx).hasFailed());
+        runner.withPropertyValues("spatialcam.rag.threshold.relaxed.text=-2").run(ctx -> assertThat(ctx).hasFailed());
+    }
+
+    @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
+    @org.springframework.boot.context.properties.EnableConfigurationProperties(SearchThresholds.class)
+    static class Props {
+    }
+
     @Test
     void cosinesAreTakenPerSignalForOneEvent() {
         List<List<QdrantClient.ScoredPoint>> signals = List.of(

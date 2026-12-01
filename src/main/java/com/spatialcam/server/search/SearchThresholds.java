@@ -41,9 +41,37 @@ public record SearchThresholds(
         return new Signals(text, frame, person);
     }
 
-    /** 이 질의에 쓸 임계 — 시간·사람 조건이 있으면 τ′. */
+    /** 이 질의에 τ′ 를 쓰는가 — 시간·사람 조건이 있다. */
+    public static boolean relaxed(ParsedQuery q) {
+        return q.hasTimeCondition() || q.hasPeople();
+    }
+
+    /** 이 질의에 쓸 임계. */
     public Signals forQuery(ParsedQuery q) {
-        return q.hasTimeCondition() || q.hasPeople() ? relaxed : strict();
+        return relaxed(q) ? relaxed : strict();
+    }
+
+    /**
+     * 설정이 어색한 곳(기동 WARN 용 — 거부하지 않는다): 한 묶음 안에서 −1(끔)과 값이 섞임(어떤 신호만 꺼져 그 신호로 항상 통과),
+     * τ′ 가 τ 보다 엄격함(조건을 단 질의가 더 자주 noMatch). 없으면 빈 목록.
+     */
+    public java.util.List<String> oddities() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (mixed(text, frame, person)) {
+            out.add("threshold mixes -1 (off) with values — a signal left at -1 always passes");
+        }
+        if (mixed(relaxed.text, relaxed.frame, relaxed.person)) {
+            out.add("threshold.relaxed mixes -1 (off) with values — a signal left at -1 always passes");
+        }
+        if (relaxed.text > text || relaxed.frame > frame || relaxed.person > person) {
+            out.add("threshold.relaxed is stricter than threshold for some signal — conditioned queries would match less");
+        }
+        return out;
+    }
+
+    private static boolean mixed(double a, double b, double c) {
+        long off = java.util.stream.DoubleStream.of(a, b, c).filter(v -> v == -1).count();
+        return off > 0 && off < 3;
     }
 
     /** 신호별 임계 묶음. */

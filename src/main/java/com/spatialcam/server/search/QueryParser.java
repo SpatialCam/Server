@@ -30,8 +30,8 @@ import org.springframework.stereotype.Component;
  *   <li><b>순수 함수</b>: 기준 시각을 인자로 받는다({@link #parse(String, Instant)}). 평가용 referenceTime 의 허용 여부
  *       (eval-mode)와 형식 오류(offset 없음 → 400)는 컨트롤러가 판단하고, 여기에는 이미 확정된 시각만 들어온다.
  *       {@link #parse(String)} 은 주입된 시계(운영: 현재 시각)를 쓴다.</li>
- *   <li><b>정규화</b>: 전각 ASCII(U+FF01–FF5E, "３시"·"１１／３")를 반각으로, 모든 공백 문자(\p{Z}: NBSP·전각 공백 등)를 보통
- *       공백으로. NFKC 는 쓰지 않는다 — 호환 자모를 조합형으로 바꿔("ㅋㅋ", "ㄱㅏ방"→"가방") 문장과 앞말 검사를 망가뜨린다.
+ *   <li><b>정규화</b>: NFC, 전각 ASCII(U+FF01–FF5E, "３시"·"１１／３")를 반각으로, 모든 공백 문자(\p{Z}: NBSP·전각 공백 등)를
+ *       보통 공백으로. 이름 비교는 같은 정규화 + 영문 대소문자 무시. NFKC 는 쓰지 않는다 — 호환 자모를 조합형으로 바꿔("ㅋㅋ", "ㄱㅏ방"→"가방") 문장과 앞말 검사를 망가뜨린다.
  *       한글·자모는 그대로 둔다.</li>
  *   <li><b>접속어</b>: 지운 시간 표현에 바로 붙은 접속 조사("어제랑", "아침이나")만 같이 지운다 — 따로 떨어진 낱말은 이름일 수
  *       있다("이나").</li>
@@ -81,12 +81,17 @@ public class QueryParser {
     /** 이름·내용어가 될 수 없는 접속어 — 떨어진 낱말이어도 남은 문장에서 지운다("어제 그리고 오늘" → 필터만). */
     private static final Set<String> STANDALONE_CONNECTIVES = Set.of("그리고", "또는", "및", "아니면", "혹은");
 
+    /** 이름 뒤에 붙는 조사 하나(긴 것부터). */
+    private static final String PARTICLE = "에게서|한테서|이랑|하고|에게|한테|께서|까지|부터|으로|처럼|보다|이가|이는|이도|이를|이의|이와|이나|랑|가|는|은|을|를|와|과|의|도|만|께|로|이";
+
     /**
-     * 이름 바로 뒤에 붙을 수 있는 조사(선택) + 낱말 끝. 긴 것부터 — 정규식이 짧은 것에서 낱말 끝을 못 찾으면 다음 후보로 되돌아간다.
-     * 조사가 아닌 글자가 이어지면(다른 낱말의 일부) 이름으로 보지 않는다.
+     * 이름 바로 뒤에 붙을 수 있는 조사(없음·하나·둘 연쇄 — "엄마한테도", "아빠까지는") + 낱말 끝. 정규식이 짧은 후보에서 낱말 끝을 못
+     * 찾으면 다음 후보로 되돌아간다. 조사가 아닌 글자가 이어지면(다른 낱말의 일부) 이름으로 보지 않는다.
+     * <p>한계: 세 개 이상 연쇄, 서술격("엄마였다"), 호격("엄마야")은 조사로 보지 않는다 — 그 질의는 이름이 잡히지 않고 의미 검색만
+     * 한다(사람 필터 없음, interpreted.people 로 사용자가 확인).
      */
     private static final Pattern NAME_TAIL = Pattern.compile(
-            "(?:이랑|하고|에게|한테|께서|이가|이는|이도|이를|이의|이와|랑|가|는|은|을|를|와|과|의|도|이)?(?![\\p{L}\\p{N}])");
+            "(?:(?:" + PARTICLE + ")(?:" + PARTICLE + ")?)?(?![\\p{L}\\p{N}])");
 
     /** 2월 29일을 찾으러 거슬러 올라갈 최대 해 — 직전 윤년은 최대 8년 전(1900·2100 같은 해 포함). */
     private static final int LEAP_SEARCH_YEARS = 8;
@@ -242,7 +247,7 @@ public class QueryParser {
             return List.of();
         }
         List<String> byLength = names.stream()
-                .filter(n -> n != null && !n.isBlank())
+                .filter(n -> n != null && !normalize(n).strip().isEmpty())   // \\p{Z} 공백뿐인 이름도 빈 이름(M1)
                 .distinct()
                 .sorted(java.util.Comparator.comparingInt((String n) -> normalize(n).strip().length()).reversed()
                         .thenComparing(java.util.Comparator.naturalOrder()))
@@ -250,7 +255,10 @@ public class QueryParser {
         java.util.TreeMap<Integer, String> found = new java.util.TreeMap<>();
         for (String name : byLength) {
             String n = normalize(name).strip();
-            for (int at = q.indexOf(n); at >= 0; at = q.indexOf(n, at + 1)) {
+            if (n.isEmpty()) {
+                continue;   // 빈 needle 은 indexOf 가 끝에서 멈추지 않는다 — 위 필터와 함께 이중으로 막는다
+            }
+            for (int at = indexOfIgnoreCase(q, n, 0); at >= 0; at = indexOfIgnoreCase(q, n, at + 1)) {
                 int end = at + n.length();
                 if (anyTaken(taken, at, end) || gluedToAWord(q, taken, at)) {
                     continue;
@@ -268,19 +276,32 @@ public class QueryParser {
         return found.values().stream().distinct().toList();
     }
 
+    /** 대소문자 무시(영문 이름 — "Jisu" = "jisu") 부분 문자열 위치. 길이가 바뀌는 소문자화 대신 regionMatches 로 위치를 보존한다. */
+    private static int indexOfIgnoreCase(String q, String needle, int from) {
+        for (int i = Math.max(from, 0); i + needle.length() <= q.length(); i++) {
+            if (q.regionMatches(true, i, needle, 0, needle.length())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     // ---------------------------------------------------------------- 정규화·나머지 문장
 
     /**
      * 전각 ASCII(U+FF01–FF5E)를 반각으로, Unicode 공백(\p{Z}: NBSP, 전각 공백 …)을 보통 공백으로. 한글·자모·그 밖의 문자는
      * 그대로(NFKC 를 쓰지 않는 이유는 클래스 설명). 검색 서비스도 빈 질의 판정에 같은 정규화를 쓴다.
      */
-    static String normalize(String query) {
+    public static String normalize(String query) {
         if (query == null) {
             return "";
         }
-        StringBuilder b = new StringBuilder(query.length());
-        for (int i = 0; i < query.length(); i++) {
-            char c = query.charAt(i);
+        // NFC: 조합형 자모(U+1100…)로 입력된 한글을 완성형으로 — 이름과 질의가 같은 글자로 비교되게(S6). 호환 자모(ㄱ U+3131)는 NFC 가
+        // 바꾸지 않는다(NFKC 와 다름)
+        String nfc = java.text.Normalizer.normalize(query, java.text.Normalizer.Form.NFC);
+        StringBuilder b = new StringBuilder(nfc.length());
+        for (int i = 0; i < nfc.length(); i++) {
+            char c = nfc.charAt(i);
             b.append(c >= '！' && c <= '～' ? (char) (c - 0xFEE0) : c);
         }
         return b.toString().replaceAll("\\p{Z}", " ");

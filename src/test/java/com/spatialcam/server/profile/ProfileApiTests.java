@@ -392,6 +392,21 @@ class ProfileApiTests {
                 .body(Map.of("name", "x")).retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(404);
     }
 
+    /** 6-3 A 검토 M1: 유니코드 공백(NBSP·U+2007·U+202F)뿐인 이름은 빈 이름 — 만들기·이름 변경 모두 400. */
+    @Test
+    void namesMadeOfUnicodeSpacesAreRejected() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        assertThat(post("/api/profiles", Map.of("name", "\u00a0\u2007\u202f", "unknownEventIds", List.of(a)))
+                .getStatusCode().value()).isEqualTo(400);
+        ResponseEntity<Map> created = post("/api/profiles", Map.of("name", "\u00a0엄마\u202f", "unknownEventIds", List.of(a)));
+        assertThat(created.getStatusCode().value()).isEqualTo(201);
+        assertThat(created.getBody()).containsEntry("name", "엄마");                   // 저장도 정규화된 값
+        String id = (String) created.getBody().get("profileId");
+
+        assertThat(http.patch().uri("/api/profiles/" + id).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", "\u00a0")).retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(400);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** 이 테스트의 사용자가 cameraId 를 소유한 상태를 만든다 (출고 + claim 이 남기는 상태). */
