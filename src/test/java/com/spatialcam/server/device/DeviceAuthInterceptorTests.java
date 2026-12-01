@@ -35,6 +35,9 @@ import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -54,6 +57,7 @@ class DeviceAuthInterceptorTests {
     final List<String> seen = new CopyOnWriteArrayList<>();      // 서비스가 본 기기 (DeviceContext)
     final AtomicInteger chunks = new AtomicInteger();            // 서비스가 받은 클립 메시지 수
     final AtomicInteger checks = new AtomicInteger();            // 검증기 호출 수
+    final List<String> innerHeaders = new CopyOnWriteArrayList<>();   // 안쪽 interceptor 가 본 metadata 키
     volatile BiFunction<String, String, Outcome> verdict = (id, secret) -> Outcome.AUTHENTICATED;
 
     Server server;
@@ -220,6 +224,121 @@ class DeviceAuthInterceptorTests {
         assertThat(output.getAll()).contains("peer=127.0.0.1").doesNotContain("forged");
     }
 
+    // ---------------------------------------------------------------- 리뷰 후속: 경계 (실제 interceptor 경로, wire 위)
+
+    /** 비밀번호는 인증에서 끝난다 — 안쪽 interceptor·서비스는 x-device-secret 을 볼 수 없다(개발용 끔에서도). */
+    @Test
+    void theSecretIsNotVisibleInsideAfterAuthentication() throws Exception {
+        start(true);
+        send(attach(CAMERA, SECRET));
+        assertThat(innerHeaders).singleElement().asString()
+                .contains(DeviceAuthInterceptor.CAMERA_ID.name()).doesNotContain(DeviceAuthInterceptor.DEVICE_SECRET.name());
+
+        stop();
+        innerHeaders.clear();
+        start(false);
+        send(attach(CAMERA, SECRET));
+        assertThat(innerHeaders).singleElement().asString().doesNotContain(DeviceAuthInterceptor.DEVICE_SECRET.name());
+    }
+
+    /** 결정 C 를 wire 에서: 실제 검증기의 동시 검사 상한(1)이 차 있으면 RESOURCE_EXHAUSTED. */
+    @Test
+    void saturatedRealAuthenticatorIsResourceExhaustedOnTheWire() throws Exception {
+        DeviceAuthenticatorTests.CountingEncoder encoder = new DeviceAuthenticatorTests.CountingEncoder(new PlainEncoder());
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        encoder.block = () -> {
+            inside.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        start(realAuthenticator(new DeviceAuthenticatorTests.FakeStore(), encoder),
+                new LastSeenRecorder(new DeviceAuthenticatorTests.FakeStore(), Duration.ofSeconds(60)), true);
+        var holder = EdgeEventServiceGrpc.newFutureStub(channel).withInterceptors(attach("cam-holder", SECRET))
+                .withDeadlineAfter(10, TimeUnit.SECONDS)
+                .sendMetadata(EventDTO.newBuilder().setEventId("e-h").setCameraId("cam-holder").build());
+        assertThat(inside.await(10, TimeUnit.SECONDS)).isTrue();     // 유일한 검사 자리를 차지함
+
+        assertStatus(() -> send(attach(CAMERA, SECRET)), Status.Code.RESOURCE_EXHAUSTED,
+                DeviceAuthInterceptor.OVERLOADED_DETAIL);
+
+        release.countDown();
+        assertThatThrownBy(() -> holder.get(10, TimeUnit.SECONDS))  // 없는 기기 — 자리를 돌려받고 UNAUTHENTICATED
+                .hasCauseInstanceOf(StatusRuntimeException.class)
+                .satisfies(e -> assertThat(Status.fromThrowable(e.getCause()).getCode())
+                        .isEqualTo(Status.Code.UNAUTHENTICATED));
+    }
+
+    /** DataAccessException 이 아닌 런타임 예외도 UNAVAILABLE — UNKNOWN 이면 엣지가 레코드를 dead-letter 로 보낸다. */
+    @Test
+    void anyRuntimeFailureWhileCheckingIsUnavailable() throws Exception {
+        DeviceAuthenticatorTests.FakeStore store = new DeviceAuthenticatorTests.FakeStore();
+        store.failure = new IllegalStateException("pool closed");
+        start(realAuthenticator(store, new DeviceAuthenticatorTests.CountingEncoder(new PlainEncoder())),
+                new LastSeenRecorder(store, Duration.ofSeconds(60)), true);
+
+        assertStatus(() -> send(attach(CAMERA, SECRET)), Status.Code.UNAVAILABLE, DeviceAuthInterceptor.UNAVAILABLE_DETAIL);
+    }
+
+    /** Error(OOM 등)도 엣지에는 UNAVAILABLE 로 먼저 닫는다(그 뒤 다시 던짐). */
+    @Test
+    void errorsWhileCheckingAreUnavailableToTheEdge() throws Exception {
+        DeviceCredentialStore failing = new DeviceCredentialStore() {
+            @Override
+            public java.util.Optional<String> secretHash(String cameraId) {
+                throw new SimulatedError();
+            }
+
+            @Override
+            public boolean touchLastSeen(String cameraId, java.time.Instant now, Duration minInterval) {
+                return false;
+            }
+        };
+        start(new DeviceAuthenticator(failing, new PlainEncoder(), new DeviceAuthProperties(true, Duration.ofMinutes(1),
+                16, 1, Duration.ZERO, Duration.ofSeconds(60))), new LastSeenRecorder(failing, Duration.ofSeconds(60)), true);
+
+        assertStatus(() -> send(attach(CAMERA, SECRET)), Status.Code.UNAVAILABLE, DeviceAuthInterceptor.UNAVAILABLE_DETAIL);
+    }
+
+    /** last_seen 기록이 실패해도(DB) 인증된 call 은 막히지 않는다. */
+    @Test
+    void lastSeenFailureDoesNotBlockTheCall() throws Exception {
+        AtomicInteger touches = new AtomicInteger();
+        DeviceCredentialStore lastSeenDown = new DeviceCredentialStore() {
+            @Override
+            public java.util.Optional<String> secretHash(String cameraId) {
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public boolean touchLastSeen(String cameraId, java.time.Instant now, Duration minInterval) {
+                touches.incrementAndGet();
+                throw new DataAccessResourceFailureException("db down");
+            }
+        };
+        DeviceAuthenticator authenticator = new DeviceAuthenticator(lastSeenDown, new PlainEncoder(),
+                new DeviceAuthProperties(true, Duration.ofMinutes(1), 16, 1, Duration.ZERO, Duration.ofSeconds(60))) {
+            @Override
+            public Outcome authenticate(String cameraId, String secret) {
+                return Outcome.AUTHENTICATED;
+            }
+        };
+        start(authenticator, new LastSeenRecorder(lastSeenDown, Duration.ofSeconds(60)), true);
+
+        assertThat(send(attach(CAMERA, SECRET)).getAccepted()).isTrue();
+        assertThat(touches.get()).isEqualTo(1);
+        assertThat(seen).containsExactly(CAMERA);
+    }
+
+    private static final class SimulatedError extends Error {
+        SimulatedError() {
+            super("simulated", null, false, false);
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private void start(boolean enabled) throws Exception {
@@ -232,11 +351,33 @@ class DeviceAuthInterceptorTests {
                 return verdict.apply(cameraId, secret);
             }
         };
-        DeviceAuthInterceptor interceptor = new DeviceAuthInterceptor(authenticator,
-                new LastSeenRecorder(new DeviceAuthenticatorTests.FakeStore(), Duration.ofSeconds(60)), enabled);
-        server = ServerBuilder.forPort(0).addService(ServerInterceptors.intercept(new RecordingService(), interceptor))
+        start(authenticator, new LastSeenRecorder(new DeviceAuthenticatorTests.FakeStore(), Duration.ofSeconds(60)),
+                enabled);
+    }
+
+    /** 실제 interceptor 를 가장 바깥에, 안쪽에는 metadata 를 기록하는 interceptor 를 둔다(Spring 조립과 같은 순서). */
+    private void start(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled) throws Exception {
+        DeviceAuthInterceptor interceptor = new DeviceAuthInterceptor(authenticator, lastSeen, enabled);
+        ServerInterceptor innerRecorder = new ServerInterceptor() {
+            @Override
+            public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call, Metadata headers,
+                                                                         ServerCallHandler<ReqT, RespT> next) {
+                innerHeaders.add(headers.keys().toString());
+                return next.startCall(call, headers);
+            }
+        };
+        // ServerInterceptors.intercept: 마지막 인자가 가장 바깥(먼저 호출)
+        server = ServerBuilder.forPort(0)
+                .addService(ServerInterceptors.intercept(new RecordingService(), innerRecorder, interceptor))
                 .build().start();
         channel = ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+    }
+
+    /** 실제 검증기(형식 검사·캐시·Semaphore) — 상한·장애를 wire 에서 본다. */
+    private DeviceAuthenticator realAuthenticator(DeviceAuthenticatorTests.FakeStore store,
+                                                  DeviceAuthenticatorTests.CountingEncoder encoder) {
+        return new DeviceAuthenticator(store, encoder, new DeviceAuthProperties(true, Duration.ofMinutes(1), 16, 1,
+                Duration.ZERO, Duration.ofSeconds(60)));
     }
 
     private Ack send(ClientInterceptor... interceptors) {

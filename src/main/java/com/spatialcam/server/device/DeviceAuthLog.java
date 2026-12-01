@@ -63,7 +63,7 @@ final class DeviceAuthLog {
         }
     }
 
-    void unavailable(RuntimeException e) {
+    void unavailable(Throwable e) {
         Report r = unavailable.record("-");
         if (r.first()) {
             // 메시지는 남기지 않는다 — 어떤 값이 섞일지 보장할 수 없다

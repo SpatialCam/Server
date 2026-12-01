@@ -1,6 +1,11 @@
 package com.spatialcam.server.device;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -64,5 +69,30 @@ class DeviceAuthConfigTests {
     void disablingIsRefusedWhenNoAddressIsSet() {
         runner.withPropertyValues("spatialcam.grpc.device-auth.enabled=false")      // 주소 없음 = 전체 인터페이스
                 .run(ctx -> assertThat(ctx).hasFailed());
+    }
+
+    /** gRPC 를 서블릿(8080)으로도 내면 bind 주소 검사 밖이다 — 인증 끔과 함께 쓸 수 없다. */
+    @Test
+    void disablingIsRefusedTogetherWithGrpcOverServlet() {
+        runner.withPropertyValues("spatialcam.grpc.device-auth.enabled=false", "spring.grpc.server.address=127.0.0.1",
+                        "spring.grpc.server.servlet.enabled=true")
+                .run(ctx -> assertThat(ctx).getFailure().rootCause()
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("spring.grpc.server.servlet.enabled=true"));
+    }
+
+    /** 기동 후 확인(GrpcServerStartedEvent): 실제 TCP listen socket 이 하나라도 loopback 이 아니면 기동 실패. */
+    @Test
+    void listenSocketsMustAllBeLoopbackWhenDisabled() {
+        DeviceAuthConfig.requireLoopback(List.of(new InetSocketAddress("127.0.0.1", 50051),
+                new InetSocketAddress("::1", 50051), new SocketAddress() { }));   // TCP 가 아닌 주소(in-process 등)는 통과
+
+        for (InetSocketAddress open : List.of(new InetSocketAddress("0.0.0.0", 50051),
+                new InetSocketAddress("192.168.0.10", 50051), new InetSocketAddress(50051))) {
+            assertThatThrownBy(() -> DeviceAuthConfig.requireLoopback(List.of(new InetSocketAddress("127.0.0.1", 1), open)))
+                    .as(open.toString())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("reachable from other hosts");
+        }
     }
 }

@@ -40,6 +40,7 @@ import com.spatialcam.server.device.DeviceTestCredentials;
 import com.spatialcam.server.storage.S3Properties;
 
 import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -165,6 +166,55 @@ class ClipUploadTests {
         assertStagingEmpty();
     }
 
+    /**
+     * 리뷰 후속: 한 채널(HTTP/2 연결 하나) 위에서 동시에 열린 클립 스트림은 call 마다 자기 자격 증명으로 판정된다 — 연결이나
+     * 앞선 call 의 신원이 다른 call 에 새지 않는다. B 로 인증하고 A 의 camera_id 를 실은 스트림만 PERMISSION_DENIED.
+     */
+    @Test
+    void concurrentStreamsOnOneChannelAreJudgedByTheirOwnCredentials() throws Exception {
+        String camB = "cam-test-b";
+        String secretB = "Y2FtLXRlc3QtYi1zZWNyZXQx";
+        DeviceTestCredentials.provision(jdbc, passwordEncoder, camB, secretB);
+        ManagedChannel shared = ManagedChannelBuilder.forAddress("127.0.0.1", GRPC_PORT).usePlaintext().build();
+        try {
+            EdgeEventServiceGrpc.EdgeEventServiceStub stub = EdgeEventServiceGrpc.newStub(shared);
+            String idA = uniqueId();
+            String idB = uniqueId();
+            String idX = uniqueId();
+            byte[] video = randomBytes(300_000);
+            Call a = openStream(stub.withInterceptors(DeviceTestCredentials.attach(DeviceTestCredentials.CAMERA,
+                    DeviceTestCredentials.SECRET)));
+            Call b = openStream(stub.withInterceptors(DeviceTestCredentials.attach(camB, secretB)));
+            Call x = openStream(stub.withInterceptors(DeviceTestCredentials.attach(camB, secretB)));
+
+            a.requests.onNext(ClipChunk.newBuilder().setHeader(header(idA, video.length)).build());
+            b.requests.onNext(ClipChunk.newBuilder().setHeader(header(idB, video.length).setCameraId(camB)).build());
+            x.requests.onNext(ClipChunk.newBuilder().setHeader(header(idX, video.length)).build());   // cam-test 를 사칭
+            for (int off = 0; off < video.length; off += CHUNK) {                                       // 조각을 번갈아
+                int n = Math.min(CHUNK, video.length - off);
+                a.requests.onNext(ClipChunk.newBuilder().setData(ByteString.copyFrom(video, off, n)).build());
+                b.requests.onNext(ClipChunk.newBuilder().setData(ByteString.copyFrom(video, off, n)).build());
+                x.requests.onNext(ClipChunk.newBuilder().setData(ByteString.copyFrom(video, off, n)).build());
+            }
+            a.requests.onCompleted();
+            b.requests.onCompleted();
+            x.requests.onCompleted();
+
+            assertThat(a.await().getAccepted()).isTrue();
+            assertThat(b.await().getAccepted()).isTrue();
+            assertStatus(x::await, Status.Code.PERMISSION_DENIED);
+            assertThat(clipCamera(idA)).isEqualTo(DeviceTestCredentials.CAMERA);
+            assertThat(clipCamera(idB)).isEqualTo(camB);
+            assertThat(clipRows(idX)).isZero();
+        } finally {
+            shared.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private String clipCamera(String eventId) {
+        return jdbc.sql("select camera_id from clips where event_id = ?").param(eventId).query(String.class).single();
+    }
+
     @Test
     void dataBeforeHeaderIsRejected() {
         var call = openStream();
@@ -243,8 +293,12 @@ class ClipUploadTests {
     }
 
     private Call openStream() {
+        return openStream(EdgeEventServiceGrpc.newStub(channel));
+    }
+
+    private Call openStream(EdgeEventServiceGrpc.EdgeEventServiceStub stub) {
         var result = new CompletableFuture<Ack>();
-        StreamObserver<ClipChunk> requests = EdgeEventServiceGrpc.newStub(channel)
+        StreamObserver<ClipChunk> requests = stub
                 .withDeadlineAfter(30, TimeUnit.SECONDS)
                 .streamVideoClip(new StreamObserver<>() {
                     private Ack ack;

@@ -86,6 +86,7 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call, Metadata headers,
                                                                  ServerCallHandler<ReqT, RespT> next) {
         if (!enabled) {
+            headers.discardAll(DEVICE_SECRET);   // 개발 모드에서도 안쪽으로 넘기지 않는다
             return Contexts.interceptCall(Context.current().withValue(DeviceContext.KEY, AuthenticatedDevice.UNVERIFIED),
                     call, headers, next);
         }
@@ -93,15 +94,22 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
         Outcome outcome;
         try {
             outcome = authenticator.authenticate(cameraId, headers.get(DEVICE_SECRET));
-        } catch (RuntimeException e) {
-            // DB 장애 등 — 기기 탓이 아니다. UNKNOWN/INTERNAL 이면 엣지가 dead-letter 로 보내므로 일시 장애로 낸다
-            log.unavailable(e);
-            return close(call, Status.UNAVAILABLE.withDescription(UNAVAILABLE_DETAIL));
+        } catch (Throwable t) {
+            // DB 장애 등 — 기기 탓이 아니다. UNKNOWN/INTERNAL 이면 엣지가 dead-letter 로 보내므로 일시 장애로 낸다.
+            // Error(OOM 등)도 먼저 UNAVAILABLE 로 닫고(엣지에 UNKNOWN 이 가지 않게) 그 다음 다시 던진다
+            log.unavailable(t);
+            ServerCall.Listener<ReqT> closed = close(call, Status.UNAVAILABLE.withDescription(UNAVAILABLE_DETAIL));
+            if (t instanceof Error error) {
+                throw error;
+            }
+            return closed;
         }
         switch (outcome) {
             case AUTHENTICATED -> {
                 log.authenticated(cameraId);
                 lastSeen.seen(cameraId);   // 기기마다 간격에 한 번만 DB 에 쓴다, 실패는 삼킨다
+                // 비밀번호는 여기서 끝 — 안쪽 interceptor·서비스·예외 핸들러가 metadata 로 다시 볼 수 없게 지운다
+                headers.discardAll(DEVICE_SECRET);
                 Context ctx = Context.current().withValue(DeviceContext.KEY, new AuthenticatedDevice(cameraId));
                 return Contexts.interceptCall(ctx, call, headers, next);
             }

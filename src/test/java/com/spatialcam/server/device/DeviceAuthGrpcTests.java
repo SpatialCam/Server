@@ -53,6 +53,8 @@ import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.health.v1.HealthCheckRequest;
+import io.grpc.health.v1.HealthGrpc;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
 
@@ -202,6 +204,16 @@ class DeviceAuthGrpcTests {
                 .withDeadlineAfter(10, TimeUnit.SECONDS).getProfileChanges(req).getVersion()).isEqualTo(7);
     }
 
+    /** 면제 목록 없음 — Spring 이 자동으로 거는 health 서비스도 기기 자격 증명이 있어야 한다. */
+    @Test
+    void healthServiceRequiresDeviceCredentialsToo() {
+        HealthCheckRequest req = HealthCheckRequest.getDefaultInstance();
+
+        assertUnauthenticated(() -> HealthGrpc.newBlockingStub(channel).withDeadlineAfter(10, TimeUnit.SECONDS).check(req));
+        assertThat(HealthGrpc.newBlockingStub(channel).withInterceptors(attach(camera, secret))
+                .withDeadlineAfter(10, TimeUnit.SECONDS).check(req).getStatus()).isNotNull();
+    }
+
     /** 사용자 결정 A: reflection(서비스 목록 노출)은 등록되지 않는다. */
     @Test
     void reflectionIsNotRegistered() {
@@ -255,6 +267,26 @@ class DeviceAuthGrpcTests {
                     .retrieve().toBodilessEntity();
             assertThat(res.getStatusCode().value()).as(path).isEqualTo(401);
         }
+    }
+
+    /**
+     * 경로 혼선: REST 포트(8080)에 gRPC 경로로 보낸 요청은 gRPC 서비스에 닿지 않는다(gRPC 는 Netty 50051 에만 있다).
+     * 유효한 기기 자격 증명을 실어도 마찬가지 — 저장되지 않는다.
+     */
+    @Test
+    void grpcPathOnTheRestPortNeverReachesTheService() {
+        String id = "e-" + UUID.randomUUID();
+        byte[] message = event(id, camera).toByteArray();
+        byte[] framed = new byte[5 + message.length];                 // gRPC 프레임: 압축 플래그 1 + 길이 4 + 본문
+        java.nio.ByteBuffer.wrap(framed).put((byte) 0).putInt(message.length).put(message);
+
+        ResponseEntity<byte[]> res = http.post().uri("/" + EdgeEventServiceGrpc.getSendMetadataMethod().getFullMethodName())
+                .contentType(MediaType.parseMediaType("application/grpc"))
+                .header("x-camera-id", camera).header("x-device-secret", secret)
+                .body(framed).retrieve().toEntity(byte[].class);
+
+        assertThat(res.getStatusCode().is2xxSuccessful()).as("status %s", res.getStatusCode()).isFalse();
+        assertThat(eventCount(id)).isZero();
     }
 
     /** (b) 유효한 사용자 JWT(헤더·쿠키)는 gRPC 에서 아무 효력이 없다 — 기기 자격 증명만 통한다. */
