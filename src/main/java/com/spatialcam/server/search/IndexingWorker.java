@@ -100,6 +100,12 @@ public class IndexingWorker implements SmartLifecycle {
 
     private final AtomicBoolean wakePending = new AtomicBoolean();
     private volatile ScheduledExecutorService executor;
+    /**
+     * 이어 붙인 다음 사이클이 이 시각(nanoTime) 전에는 돌지 않는다 — 이어 붙일 때만 now + chain-delay 로 기록한다(runCycle).
+     * 워커 스레드만 쓰고, wake 를 부르는 스레드(gRPC AFTER_COMMIT 등)가 읽는다. 평시(백로그 없음)에는 이미 지난 시각이라 wake 는
+     * 바로 돈다.
+     */
+    private volatile long gapUntilNanos = System.nanoTime();
 
     // ---- 아래는 워커 스레드만 읽고 쓴다 (테스트는 cycle() 을 직접 부르고 executor 를 띄우지 않는다)
     private int dependencyFailures;
@@ -146,42 +152,78 @@ public class IndexingWorker implements SmartLifecycle {
         }
     }
 
-    /** 워커 스레드에 한 사이클을 맡긴다. 이미 맡겨 둔 사이클이 있으면 합친다(알림 폭주가 큐를 쌓지 않게). */
+    /**
+     * 워커 스레드에 한 사이클을 맡긴다. 이미 맡겨 둔 사이클이 있으면 합친다(알림 폭주가 큐를 쌓지 않게).
+     * 이어 붙인 사이클의 간격(gapUntilNanos) 안이면 간격이 끝난 뒤에 돈다 — 그 밖에서는 바로 돈다(평시 알림 지연 그대로).
+     */
     public void wake() {
         wakeAfter(0);
     }
 
-    /** {@link #wake()} 와 같되 delayMillis 뒤에 — 이어 붙이기가 쓴다. 맡겨 둔 것이 있으면 합친다(그것이 먼저 돈다). */
-    private void wakeAfter(long delayMillis) {
+    /** {@link #wake()} 와 같되 delayNanos 뒤에 — 이어 붙이기가 쓴다. 맡겨 둔 것이 있으면 합친다(그것이 먼저 돈다). */
+    private void wakeAfter(long delayNanos) {
         ScheduledExecutorService ex = executor;
         if (ex == null || !wakePending.compareAndSet(false, true)) {
             return;
         }
-        Runnable run = () -> {
-            wakePending.set(false);
-            runCycle();
-        };
+        schedule(ex, Math.max(delayNanos, gapUntilNanos - System.nanoTime()));
+    }
+
+    /** 맡겨 둔 wake 를 delayNanos 뒤에 돌린다(wakePending 은 이미 true). 종료 중이면 표시를 지운다. */
+    private void schedule(ScheduledExecutorService ex, long delayNanos) {
         try {
-            if (delayMillis <= 0) {
-                ex.execute(run);
+            if (delayNanos <= 0) {
+                ex.execute(this::runWake);
             } else {
-                ex.schedule(run, delayMillis, TimeUnit.MILLISECONDS);
+                ex.schedule(this::runWake, delayNanos, TimeUnit.NANOSECONDS);
             }
         } catch (RejectedExecutionException stopping) {
             wakePending.set(false);
         }
     }
 
+    /**
+     * 맡겨 둔 wake 의 실행(워커 스레드). 간격을 여기서 한 번 더 본다 — 사이클 <b>도중</b> 들어온 wake 는 간격이 기록되기 전에
+     * "바로" 로 예약됐고, 끝난 사이클의 이어 붙이기 요청은 그것과 합쳐져 버려지므로, 여기서 보지 않으면 간격 없이 이어 붙는다
+     * (88f3a8e reviewer S1). 간격 안이면 남은 시간 뒤로 다시 예약한다(wakePending 은 그대로 — 합치기 유지).
+     */
+    private void runWake() {
+        long wait = gapUntilNanos - System.nanoTime();
+        if (wait > 0) {
+            ScheduledExecutorService ex = executor;
+            if (ex != null) {
+                schedule(ex, wait);
+                return;
+            }
+        }
+        wakePending.set(false);
+        if (wait <= 0) {
+            runCycle();
+        }
+    }
+
+    /**
+     * 주기 sweep. 이어 붙인 사이클의 간격 안이면 건너뛴다 — 간격 뒤로 예약된 wake 가 반드시 있다(이어 붙이기는 간격을 기록한 뒤
+     * 곧바로 wake 를 맡기고, 합쳐져 버려졌다면 이미 맡겨 둔 wake 가 {@link #runWake()} 에서 간격을 지킨다).
+     */
+    private void sweep() {
+        if (gapUntilNanos - System.nanoTime() > 0) {
+            return;
+        }
+        runCycle();
+    }
+
     @Override
     public void start() {
         wakePending.set(false);
+        gapUntilNanos = System.nanoTime();   // nanoTime 의 원점은 임의 — 0 으로 두면 "간격 안" 으로 읽힐 수 있다
         ScheduledExecutorService ex = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, THREAD_NAME);
             t.setDaemon(true);
             return t;
         });
         RagProperties.Indexing cfg = properties.indexing();
-        ex.scheduleWithFixedDelay(this::runCycle, cfg.startDelay().toMillis(), cfg.sweepInterval().toMillis(),
+        ex.scheduleWithFixedDelay(this::sweep, cfg.startDelay().toMillis(), cfg.sweepInterval().toMillis(),
                 TimeUnit.MILLISECONDS);
         executor = ex;
     }
@@ -213,6 +255,10 @@ public class IndexingWorker implements SmartLifecycle {
      * 기다리지 않고 chain-delay(기본 150 ms) 뒤 같은 executor 에 다음 사이클을 맡긴다(wake 합치기 경로, 단일 스레드 유지). 이게
      * 없으면 백로그가 sweep 주기에 묶여 배치 32건/30 s ≈ 1 건/s 로만 줄었다(실측: 배치 하나는 ≈ 1 s). 간격을 두는 이유는
      * 임베딩 서비스가 질의·문장 임베딩을 같은 잠금으로 처리해서, 쉬지 않고 이어 붙이면 백필 동안 검색 질의가 줄을 서기 때문.
+     * <p><b>간격은 보장한다</b>: 이어 붙일 때 gapUntilNanos = now + chain-delay 를 기록하고, 그 전에는 어떤 경로(이어 붙이기·사이클
+     * 도중 들어온 알림 wake·sweep)로도 다음 사이클이 돌지 않는다({@link #wakeAfter}, {@link #runWake()}, {@link #sweep()}).
+     * 간격은 이어 붙인 직후에만 생긴다 — 백로그가 없을 때 알림 wake 는 지금처럼 바로 돈다. 백필 중 들어온 새 이벤트는 어차피
+     * 다음 이어 붙인 사이클의 due 에 들어가므로 알림이 간격만큼 미뤄져도 인덱싱 시점은 같다.
      * <p>바쁜 루프가 없다는 근거(전제를 함께 적는다):
      * <ul>
      *   <li>장애로 쉬는 중(PAUSED·DEPENDENCY_DOWN·NOT_READY)·STOPPED·다 비움(IDLE)·배치가 덜 참 → 이어 붙이지 않는다.</li>
@@ -226,7 +272,9 @@ public class IndexingWorker implements SmartLifecycle {
         try {
             cyclesRun.incrementAndGet();
             if (cycle() == Cycle.WORKED && lastBatchFull && ledgerChanges > 0) {
-                wakeAfter(properties.indexing().chainDelay().toMillis());
+                long gap = properties.indexing().chainDelay().toNanos();
+                gapUntilNanos = System.nanoTime() + gap;   // wake 를 맡기기 전에 — 합쳐질 wake 도 이 간격을 본다
+                wakeAfter(gap);
             }
         } catch (RuntimeException e) {
             // 메시지는 남기지 않는다 — 어떤 값이 섞일지 보장할 수 없다. (종료 중 interrupt 로 1회 날 수 있다)
@@ -539,6 +587,15 @@ public class IndexingWorker implements SmartLifecycle {
     /** 실행한 사이클 수 — 테스트·진단용. */
     int cyclesRun() {
         return cyclesRun.get();
+    }
+
+    /**
+     * 테스트·진단용: 워커 스레드에서 확인한다 — 지금 도는 사이클이 없고(단일 스레드라 이 확인이 도는 동안은 없다) 맡겨 둔 wake 도
+     * 없는가. true 면 다음 sweep 전까지 더 도는 사이클이 없다(이어 붙이기·간격 뒤 wake 모두 wakePending 으로 드러난다).
+     */
+    boolean settled() throws Exception {
+        ScheduledExecutorService ex = executor;
+        return ex != null && ex.submit(() -> !wakePending.get()).get(10, TimeUnit.SECONDS);
     }
 
     // ---------------------------------------------------------------- 보조 타입

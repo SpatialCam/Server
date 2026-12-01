@@ -24,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -645,8 +646,7 @@ class IndexingWorkerTests {
         worker = newWorker(Duration.ofHours(1), 2);
         worker.start();
 
-        awaitCondition(() -> indexedCount() == 10 && dueCalls().size() >= 6);
-        Thread.sleep(300);                                            // 그 뒤로 더 도는 사이클이 없어야 한다
+        awaitSettled(() -> indexedCount() == 10);                     // 다 비웠고, 맡겨 둔 사이클도 없다
         worker.stop();
 
         assertThat(indexedCount()).isEqualTo(10);                    // 첫 sweep 1번 + 이어 붙인 사이클들
@@ -674,6 +674,74 @@ class IndexingWorkerTests {
     }
 
     /**
+     * 88f3a8e reviewer S1: 사이클 <b>도중</b> 들어온 알림 wake 가 간격을 없애지 못한다. 고치기 전에는 그 wake 가 "바로" 로
+     * 먼저 예약되고 끝난 사이클의 이어 붙이기 요청이 합치기로 버려져, 다음 사이클이 간격 없이(사이클 길이 ≈ 수십 ms 뒤) 돌았다.
+     */
+    @Test
+    void wakesDuringACycleDoNotShortenTheChainDelay() throws Exception {
+        for (int i = 0; i < 8; i++) {
+            save(transit());
+        }
+        embedder.delayMs = 30;                                        // 사이클이 간격보다 훨씬 짧다 — 간격이 사라지면 드러난다
+        Duration chain = Duration.ofMillis(300);
+        worker = newWorker(Duration.ofHours(1), 2, chain);
+        worker.start();
+        AtomicBoolean notifying = new AtomicBoolean(true);
+        Thread notifier = new Thread(() -> {
+            while (notifying.get()) {
+                worker.on(new EventRecorded("x", CAMERA, KoreanSentenceRenderer.TYPE_TRANSIT));
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        });
+        notifier.start();
+        try {
+            awaitCondition(() -> indexedCount() == 8 && dueCalls().size() >= 5);
+        } finally {
+            notifying.set(false);
+            notifier.join();
+        }
+        worker.stop();
+
+        // 일한 사이클 4번(첫 sweep + 이어 붙인 3번) + 이어 붙인 빈 사이클 1번. 그 뒤는 간격 밖의 알림 wake 라 대상이 아니다
+        List<Long> at = dueCalls().subList(0, 5);
+        for (int i = 1; i < at.size(); i++) {
+            long gap = at.get(i) - at.get(i - 1);
+            assertThat(gap).as("gap %d = %d ms", i, TimeUnit.NANOSECONDS.toMillis(gap)).isGreaterThanOrEqualTo(chain.toNanos());
+        }
+    }
+
+    /**
+     * 간격은 이어 붙인 직후에만 생긴다 — 백로그를 다 비운 뒤 들어온 알림은 chain-delay 를 기다리지 않고 바로 돈다
+     * (평시 인덱싱 지연이 늘지 않는다).
+     */
+    @Test
+    void notificationsAfterTheBacklogDoNotWaitForTheChainDelay() throws Exception {
+        for (int i = 0; i < 4; i++) {
+            save(transit());
+        }
+        Duration chain = Duration.ofSeconds(1);
+        worker = newWorker(Duration.ofHours(1), 2, chain);
+        worker.start();
+        awaitSettled(() -> indexedCount() == 4);
+        assertThat(dueCalls()).hasSize(3);                            // 일 2번 + 이어 붙인 빈 사이클 1번
+
+        String later = save(transit());
+        long notified = System.nanoTime();
+        worker.on(new EventRecorded(later, CAMERA, KoreanSentenceRenderer.TYPE_TRANSIT));
+        awaitCondition(() -> dueCalls().size() == 4);
+        long latency = dueCalls().get(3) - notified;
+        awaitCondition(() -> !ledgerRows(later).isEmpty());
+        worker.stop();
+
+        assertThat(TimeUnit.NANOSECONDS.toMillis(latency)).as("notification → cycle").isLessThan(chain.toMillis() / 2);
+        assertThat(ledgerRow(later).get("text_indexed_at")).isNotNull();
+    }
+
+    /**
      * reviewer S3: 배치가 꽉 찼어도 장부를 하나도 바꾸지 못했으면 이어 붙이지 않는다(다음 due 가 같은 일을 또 가져오므로 —
      * 예: 기록이 모두 세대 불일치로 거부됨, 6-2 에서 아직 처리하지 않는 종류의 할 일만 남음).
      */
@@ -684,8 +752,7 @@ class IndexingWorkerTests {
         qdrant.beforeWrite = this::tagEdited;                         // 기록 직전마다 태그 수정 → 기록이 모두 거부됨
         worker = newWorker(Duration.ofHours(1), 2);
         worker.start();
-        awaitCondition(() -> embedder.passageCalls.get() >= 1);
-        Thread.sleep(500);
+        awaitSettled(() -> embedder.passageCalls.get() >= 1);
         worker.stop();
 
         assertThat(indexedCount()).isZero();
@@ -702,8 +769,7 @@ class IndexingWorkerTests {
         embedder.failWhen.put("다.", http("embedding", 503));
         worker = newWorker(Duration.ofHours(1), 2);
         worker.start();
-        awaitCondition(() -> embedder.passageCalls.get() >= 1);   // 첫 사이클(초기화 포함)이 임베딩까지 감
-        Thread.sleep(500);                                         // 그 뒤로 이어 붙는 사이클이 없어야 한다
+        awaitSettled(() -> embedder.passageCalls.get() >= 1);     // 첫 사이클(초기화 포함)이 임베딩까지 갔고, 맡겨 둔 사이클 없음
         worker.stop();
 
         assertThat(embedder.passageCalls.get()).isEqualTo(1);
@@ -720,6 +786,20 @@ class IndexingWorkerTests {
         assertThat(done.getAsBoolean()).as("condition within 20 s").isTrue();
     }
 
+    /**
+     * done 이 참이 되고 워커가 쉬는 상태(도는 사이클·맡겨 둔 wake 없음 — 워커 스레드에서 확인)가 될 때까지 기다린다.
+     * "더 돌지 않음" 을 sleep 대신 이것으로 증명한다: 쉬는 상태면 다음 sweep(이 테스트들에선 1시간) 전까지 사이클이 없다.
+     */
+    private void awaitSettled(java.util.function.BooleanSupplier done) throws InterruptedException {
+        awaitCondition(() -> {
+            try {
+                return done.getAsBoolean() && worker.settled();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+    }
+
     /** 배치가 이벤트 고유 실패뿐이어도 바쁘게 돌지 않는다 — 실패한 이벤트는 backoff 로 due 에서 빠진다. */
     @Test
     void eventFailuresDoNotSpinTheChain() throws Exception {
@@ -727,8 +807,7 @@ class IndexingWorkerTests {
         embedder.failWhen.put("넘어졌다", http("embedding", 422));
         worker = newWorker(Duration.ofHours(1), 1);                   // 배치 1 = 꽉 참 → 한 번 이어 붙임
         worker.start();
-        awaitCondition(() -> !ledgerRows(poison).isEmpty());          // 첫 실패가 기록됨
-        Thread.sleep(500);                                             // 이어 붙은 사이클은 due 가 비어 멈춘다
+        awaitSettled(() -> !ledgerRows(poison).isEmpty());            // 첫 실패 기록 → 이어 붙은 사이클은 due 가 비어 멈춘다
         worker.stop();
 
         assertThat(embedder.passageCalls.get()).isEqualTo(1);
