@@ -666,6 +666,47 @@ class SearchApiTests {
         assertThat(interpreted(alice, "엄마")).containsEntry("people", List.of());
     }
 
+    /**
+     * 6-3 C 검토 S-3: 실제 프로필 API(이름 변경·삭제 → ProfileService → ProfileChanged AFTER_COMMIT)만으로 워커가 깨어 문장을 다시
+     * 쓴다 — sweep 은 1시간이라 이 시험에서는 리스너만이 깨운다.
+     */
+    @Test
+    void renamingAndDeletingAProfileReRendersItsEventsThroughTheListener() throws Exception {
+        String mom = profile(camA, "엄마");
+        String fall = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(mom));
+        indexed(fall);
+        String named = textHash(fall);
+
+        assertThat(http.patch().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("name", "어머니"))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(200);
+        String renamed = awaitHashChange(fall, named);
+        assertThat(renamed).isEqualTo(KoreanSentenceRenderer.hash("어머니가 넘어졌다."));
+
+        assertThat(http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+        // 지운 사람은 이름 없이 — 엣지가 보낸 id 는 남아 있어 "등록되지 않은 사람"(이름은 문장에서 빠진다)
+        assertThat(awaitHashChange(fall, renamed)).isEqualTo(KoreanSentenceRenderer.hash("등록되지 않은 사람이 넘어졌다."));
+    }
+
+    private String textHash(String eventId) {
+        return jdbc.sql("select text_hash from event_index where event_id = :id").param("id", eventId)
+                .query(String.class).optional().orElse(null);
+    }
+
+    /** 워커를 직접 깨우지 않고 기다린다(리스너 확인). */
+    private String awaitHashChange(String eventId, String before) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            String now = textHash(eventId);
+            if (now != null && !now.equals(before)) {
+                return now;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("the sentence was not re-rendered in time");
+    }
+
     @SuppressWarnings("unchecked")
     private Map<String, Object> interpreted(String token, String query) {
         return (Map<String, Object>) search(token, Map.of("query", query)).getBody().get("interpreted");

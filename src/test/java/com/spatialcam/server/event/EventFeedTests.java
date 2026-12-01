@@ -64,6 +64,9 @@ class EventFeedTests {
     @Autowired
     EventFeedStore feedStore;
 
+    @Autowired
+    EventFeedService feedService;
+
     private String alice;
     private String bob;
     private String aliceName;
@@ -338,6 +341,32 @@ class EventFeedTests {
         String candidate = unknownEvent(cameraA, base.minusSeconds(60), "unknown-7", false);   // 같은 로컬 id 의 감지
         register(alice, "엄마", candidate);
         assertThat(itemOf(alice, fall)).containsEntry("description", "엄마가 소파 위에서 넘어졌다. 강아지가 함께 있었다.");
+    }
+
+    /** 6-3 E 검토 공백: 배회·이동 문장, 삭제한 사람의 이름은 설명에서 빠짐, 검색 결과(byIds)도 같은 설명. */
+    @Test
+    void descriptionsCoverLoiteringTransitDeletedPeopleAndSearchResults() {
+        String loitering = "test-" + UUID.randomUUID();
+        assertThat(events.saveIfAbsent(new EventRecord(loitering, cameraA, 1, 1, 0, null, null, null, null, null, false,
+                "{\"phase\":\"LOITERING_PHASE_ENDED\",\"dwell_sec\":400}", base, new byte[] {1}, List.of(),
+                List.of(new EventRecord.Place(59, null, 1))))).isTrue();
+        String transit = "test-" + UUID.randomUUID();
+        assertThat(events.saveIfAbsent(new EventRecord(transit, cameraA, 3, 1, 15, null, null, null, null, null, false,
+                "{\"end\":\"TRANSIT_END_SETTLED\"}", base.minusSeconds(1), new byte[] {1}, List.of(),
+                List.of(new EventRecord.Place(60, null, 1))))).isTrue();
+        String candidate = unknownEvent(cameraA, base.minusSeconds(120), "unknown-9", false);
+        String fall = event(cameraA, FALL, base.minusSeconds(2), null, "unknown-9");
+        String mom = register(alice, "엄마", candidate);
+
+        assertThat(itemOf(alice, loitering)).containsEntry("description", "사람이 침대 위에서 오래 머문 뒤 자리를 떠났다.");
+        assertThat(itemOf(alice, transit)).containsEntry("description", "고양이가 식탁 위로 이동해 멈췄다.");
+        assertThat(itemOf(alice, fall)).containsEntry("description", "엄마가 넘어졌다.");
+        assertThat(feedService.byIds(userId(aliceName), List.of(fall)))
+                .singleElement().satisfies(r -> assertThat(r.description()).isEqualTo("엄마가 넘어졌다."));
+
+        http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity();
+        assertThat(itemOf(alice, fall)).containsEntry("description", "등록되지 않은 사람이 넘어졌다.");   // 이름은 바로 빠진다
     }
 
     @Test

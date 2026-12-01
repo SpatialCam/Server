@@ -184,6 +184,33 @@ class KoreanSentenceRendererTests {
         assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(999, 1)))).isEqualTo("엄마가 넘어졌다.");
     }
 
+    /** E-2: 사람에게 "위" 는 앉거나 눕는 가구만 — 식탁·냉장고 ON 은 건너뛰고 다음 후보. 반려동물은 제한 없음. */
+    @Test
+    void peopleAreOnlyOnSeatsAndBedsWhilePetsCanBeOnAnything() {
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(60, 1), place(62, 2))))
+                .isEqualTo("엄마가 TV 앞에서 넘어졌다.");                                  // 식탁 위 → 건너뜀
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(72, 1)))).isEqualTo("엄마가 넘어졌다.");
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(61, 1)))).isEqualTo("엄마가 변기 위에서 넘어졌다.");
+        assertThat(sentence(withPlaces(input(2, MOM, List.of()), place(60, 2)))).isEqualTo("엄마가 식탁 앞에서 넘어졌다.");
+        Party cat = new Party(15, null, null, null);
+        assertThat(sentence(withPlaces(input(2, cat, List.of()), place(60, 1)))).isEqualTo("고양이가 식탁 위에서 넘어졌다.");
+    }
+
+    @Test
+    void aCutObservationKeepsThePlace() {
+        assertThat(sentence(withPlaces(loitering(MOM, Phase.ENDED, 100.0, true), place(57, 1))))
+                .isEqualTo("엄마가 소파 위에서 카메라가 끊길 때까지 한자리에 머물러 있었다.");
+    }
+
+    /** 동반 + 가구 위치도 결정적 — 동반 순서가 달라도 같은 hash. */
+    @Test
+    void companionsAndPlacesTogetherAreDeterministic() {
+        Rendered a = renderer.render(withPlaces(input(2, MOM, List.of(DAD, new Party(16, null, null, null))), place(57, 1)));
+        Rendered b = renderer.render(withPlaces(input(2, MOM, List.of(new Party(16, null, null, null), DAD)), place(57, 1)));
+        assertThat(a).isEqualTo(b);
+        assertThat(a.sentence()).isEqualTo("엄마가 소파 위에서 넘어졌다. 아빠, 강아지가 함께 있었다.");
+    }
+
     @Test
     void inputToStringNeverShowsNames() {
         RenderInput in = input(2, MOM, List.of(DAD));

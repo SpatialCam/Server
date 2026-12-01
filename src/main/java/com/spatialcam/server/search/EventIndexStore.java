@@ -166,6 +166,15 @@ public interface EventIndexStore {
     }
 
     /**
+     * text 기록만 비운다(hash·profile version·model·indexed_at·render version) — 실패 횟수(attempts)와 image 상태는 그대로.
+     * 텍스트를 포기하면서 Qdrant 의 옛 text 벡터를 지운 뒤 부른다(옛 이름으로 만든 벡터가 남지 않게 — 6-3 C 검토 S-2). attempts 가
+     * 남아 있어 포기 상태는 유지된다(태그 수정·resetPoint 만 되살린다).
+     *
+     * @return 장부 행이 있었으면 true
+     */
+    boolean clearText(String eventId);
+
+    /**
      * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서
      * needsText·needsImage 가 다시 나오고 pointExists = false(upsert 로 다시 만든다). 세대 번호는 유지한다.
      *

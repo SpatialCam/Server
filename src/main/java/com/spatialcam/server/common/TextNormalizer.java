@@ -41,7 +41,8 @@ public final class TextNormalizer {
             char c = s.charAt(i);
             b.append(c >= '！' && c <= '～' ? (char) (c - 0xFEE0) : c);
         }
-        return SPACES.matcher(b).replaceAll(" ");
+        // 보이지 않는 글자를 지우거나 전각을 바꾼 뒤 새로 붙은 조합(자모 사이의 U+200D 를 지운 경우 등)도 완성형으로
+        return Normalizer.normalize(SPACES.matcher(b).replaceAll(" "), Normalizer.Form.NFC);
     }
 
     /**

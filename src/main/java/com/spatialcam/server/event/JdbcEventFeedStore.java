@@ -46,7 +46,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 삭제된 사람의 UNKNOWN_DETECTED 는 피드에 없다({@link #NOT_AN_ERASED_PERSON}).
      */
     private static final String FEED = """
-            select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time, e.semantic_tag,
+            select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
                    %1$s as local_id,
                    who.name as person_name,
                    c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key,
@@ -99,7 +99,6 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getInt("type"),
                         rs.getInt("class_id"),
                         instant(rs, "wall_time"),
-                        rs.getString("semantic_tag"),
                         rs.getString("local_id"),
                         rs.getString("person_name"),
                         rs.getString("object_key"),

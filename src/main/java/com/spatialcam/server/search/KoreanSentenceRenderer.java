@@ -57,6 +57,14 @@ public class KoreanSentenceRenderer {
             Map.entry(60, "식탁"), Map.entry(62, "TV"), Map.entry(72, "냉장고"), Map.entry(69, "오븐"),
             Map.entry(71, "싱크대"), Map.entry(61, "변기"), Map.entry(68, "전자레인지"));
 
+    /**
+     * 사람이 "위에" 있을 수 있는 가구(앉거나 눕는 것) — 소파·의자·침대·벤치·변기. 엣지는 일반 ON 규칙으로 사람에게도 식탁·냉장고·
+     * 오븐·싱크대 ON 을 낼 수 있다(식탁 뒤에 서서 아랫몸이 가려진 사람 — 엣지 확인 af10b8f). "엄마가 식탁 위에서 넘어졌다" 는
+     * 틀린 문장이라 주체가 사람이면 이 밖의 ON 은 건너뛰고 다음 후보를 본다(서버 방어선 — 옛 엣지·PLACE_CLASSES 설정 대비).
+     * 반려동물은 제한 없음(식탁·싱크대 위 고양이는 실제로 있다). IN_FRONT 는 모든 가구.
+     */
+    static final java.util.Set<Integer> PERSON_ON_PLACES = java.util.Set.of(57, 56, 59, 13, 61);
+
     /** 체류 길이 표현의 경계(초): 잠깐 < 30 s ≤ 한동안 < 5 min ≤ 오래. */
     static final double BRIEF_UNDER_SEC = 30;
     static final double WHILE_UNDER_SEC = 300;
@@ -74,7 +82,7 @@ public class KoreanSentenceRenderer {
      */
     public Rendered render(RenderInput in) {
         String subject = KoreanJosa.I_GA.attachTo(subjectWord(in.subject()));
-        RenderInput.Place place = place(in.places());
+        RenderInput.Place place = place(in.places(), in.subject().classId() == CLASS_PERSON);
         String at = place == null ? "" : placeName(place) + (place.relation() == RELATION_ON ? " 위에서 " : " 앞에서 ");
         String predicate = switch (in.type()) {
             case TYPE_FALL -> at + "넘어졌다.";
@@ -106,10 +114,17 @@ public class KoreanSentenceRenderer {
         }
     }
 
-    /** 문장에 쓸 가구 위치: 아는 가구·아는 관계 중 첫 하나(엣지가 확실한 순으로 싣는다). 없으면 null. */
-    static RenderInput.Place place(List<RenderInput.Place> places) {
+    /**
+     * 문장에 쓸 가구 위치: 아는 가구·아는 관계 중 첫 하나(엣지가 확실한 순으로 싣는다). 주체가 사람이면 ON 은
+     * {@link #PERSON_ON_PLACES} 만. 없으면 null.
+     */
+    static RenderInput.Place place(List<RenderInput.Place> places, boolean person) {
         for (RenderInput.Place p : places) {
-            if (PLACE_NAMES.containsKey(p.classId()) && (p.relation() == RELATION_ON || p.relation() == RELATION_IN_FRONT)) {
+            if (!PLACE_NAMES.containsKey(p.classId())) {
+                continue;
+            }
+            if (p.relation() == RELATION_IN_FRONT
+                    || (p.relation() == RELATION_ON && (!person || PERSON_ON_PLACES.contains(p.classId())))) {
                 return p;
             }
         }

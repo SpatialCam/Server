@@ -179,7 +179,97 @@ class IndexingWorkerTests {
         assertThat(profileVersion(named)).isEqualTo(version);
     }
 
-    /** 6-3 E: 템플릿 버전이 다른 문장은 다시 렌더링 — 지금 버전 문장과 같으면 기록만(임베딩 없음), 가구 위치가 생기면 재임베딩. */
+    /** 6-3 C 검토 S-2: 다시 렌더링을 포기하면 옛 문장(지운·바뀐 이름)의 text 벡터를 지운다 — 이미지 벡터가 없으면 포인트째. */
+    @Test
+    void givingUpAReRenderDropsTheOldTextPoint() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        assertThat(qdrant.retrieve(fall)).isPresent();
+        embedder.failWhen.put("어머니", http("embedding", 422));                   // 새 문장만 거부
+        rename(mom, "어머니");
+
+        for (int i = 1; i <= 5; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+            assertThat(ledgerRow(fall)).containsEntry("attempts", i);
+            if (i < 5) {
+                assertThat(qdrant.retrieve(fall)).isPresent();                      // 포기 전에는 옛 벡터 유지(검색 공백 없음)
+            }
+        }
+
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("text_indexed_at", null);
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);                         // 포기 상태는 유지
+    }
+
+    @Test
+    void givingUpAReRenderKeepsTheImageVectors() throws IOException {
+        worker = imageWorker(true, 8);
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        keyframe(fall, jpeg(640, 360));
+        worker.cycle();
+        embedder.failWhen.put("어머니", http("embedding", 422));
+        rename(mom, "어머니");
+
+        for (int i = 0; i < 5; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsOnlyKeys("frame");
+        assertThat(ledgerRow(fall).get("image_indexed_at")).isNotNull();
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("attempts", 5);
+    }
+
+    /** 포기할 때 Qdrant 가 실패하면 실패도 기록하지 않는다 — 다음 사이클이 다시 해 결국 지운다. */
+    @Test
+    void aFailedDropIsRetriedBeforeGivingUp() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        embedder.failWhen.put("어머니", http("embedding", 422));
+        rename(mom, "어머니");
+        for (int i = 0; i < 4; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+        qdrant.beforeWrite = id -> {
+            throw new RagDependencyException("qdrant", "delete", 503);
+        };
+        worker.cycle();                                                          // 5번째 실패 — 지우기 실패
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 4);
+        qdrant.beforeWrite = null;
+        clock.advance(Duration.ofMinutes(11));
+        worker.cycle();
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 5).containsEntry("text_hash", null);
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+    }
+
+    /**
+     * 6-3 E 검토 E-1: 실제 배포 경로 — 이전 템플릿(ko-1)의 hash·버전으로 기록된 이벤트는 모두 다시 렌더링되어 재임베딩되고(hash 가
+     * 버전을 포함), 현재 버전이 기록된 뒤에는 더 할 일이 없다.
+     */
+    @Test
+    void aTemplateUpgradeReEmbedsEverySentenceOnce() {
+        String a = save(fall("unknown-1"));
+        String b = save(fall("unknown-2").addPlaces(com.spatialcam.edge.event.v1.PlaceObject.newBuilder()
+                .setClassId(57).setRelation(com.spatialcam.edge.event.v1.PlaceRelation.PLACE_RELATION_ON)));
+        worker.cycle();
+        db.sql("update event_index set text_render_version = 'ko-1', text_hash = 'hash-from-ko-1'").update();   // 배포 전 상태
+        int calls = embedder.passageCalls.get();
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(embedder.passageCalls.get()).isEqualTo(calls + 1);            // 두 문장을 한 배치로 재임베딩
+        assertThat(ledgerRow(a)).containsEntry("text_render_version", KoreanSentenceRenderer.RENDER_VERSION)
+                .containsEntry("text_hash", KoreanSentenceRenderer.hash("등록되지 않은 사람이 넘어졌다."));
+        assertThat(ledgerRow(b)).containsEntry("text_hash", KoreanSentenceRenderer.hash("등록되지 않은 사람이 소파 위에서 넘어졌다."));
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    /** 6-3 E: 기록된 템플릿 버전만 다르고 문장 hash 가 이미 현재 것이면(같은 서버의 재기록) 임베딩 없이 기록만. */
     @Test
     void aTemplateChangeReRendersAndReEmbedsOnlyChangedSentences() {
         String plain = save(fall("unknown-1"));
@@ -1646,6 +1736,11 @@ class IndexingWorkerTests {
         }
 
         @Override
+        public boolean clearText(String eventId) {
+            return t.around(() -> d.clearText(eventId));
+        }
+
+        @Override
         public int resetAll() {
             return t.around(d::resetAll);
         }
@@ -1887,7 +1982,10 @@ class IndexingWorkerTests {
 
         @Override
         public void delete(String eventId) {
-            delegate.delete(eventId);
+            tracker.around(() -> {
+                inject(eventId);
+                delegate.delete(eventId);
+            });
         }
 
         @Override

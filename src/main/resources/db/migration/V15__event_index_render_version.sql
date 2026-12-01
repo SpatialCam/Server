@@ -2,7 +2,12 @@
 --
 -- text_hash 는 sha256(RENDER_VERSION + 문장)이라 템플릿을 바꾸면(RENDER_VERSION 증가) 같은 이벤트도 hash 가 달라진다. 그런데 due 는
 -- SQL 이라 hash 를 다시 계산할 수 없다 → 어떤 템플릿으로 렌더링했는지를 따로 적어 두고, 현재 RENDER_VERSION 과 다르면 텍스트 할
--- 일로 낸다(6-3 C 의 프로필 version 비교와 같은 경로 — 다시 렌더링해 hash 가 같으면 기록만, 다르면 재임베딩).
+-- 일로 낸다(6-3 C 의 프로필 version 비교와 같은 due 경로). hash 가 버전을 포함하므로 버전이 바뀌면 전부 재임베딩된다.
+--
+-- 롤백 복구: 이 컬럼을 모르는 이전 서버로 되돌리거나 다시 이 버전으로 올릴 때는 각각 한 번
+--   update event_index set text_indexed_at = null, text_render_version = null;
+-- — 이전 서버는 text_indexed_at 만 보고, 다시 올린 서버는 이전 서버가 남긴 옛 text_render_version 을 믿기 때문(둘 다 비워야 그
+-- 서버의 템플릿으로 다시 렌더링된다). 컬럼은 남겨 둬도 된다(이전 서버는 읽지 않는다).
 --
 -- 기존 행은 null → 배포 직후 한 번 모든 인덱싱 이벤트가 다시 렌더링된다(RENDER_VERSION ko-1 → ko-2 의 의도된 1회 비용 — D5 실측
 -- 텍스트 전체 재처리 2,685건 ≈ 163 s, 그동안 질의 p95 ≈ 1.65 s [실측-노트북]). backfill 없음.

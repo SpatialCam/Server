@@ -35,7 +35,10 @@ public class EventFeedService {
 
     /** 사람이 처음 감지된 이벤트(UNKNOWN_DETECTED)의 설명 — 렌더러의 표기("등록되지 않은 사람")와 같은 말(사용자 결정 ②). */
     static final String UNKNOWN_DETECTED_DESCRIPTION = "등록되지 않은 사람이 감지되었다.";
-    private static final int TYPE_UNKNOWN_DETECTED = 4;
+    private static final int TYPE_UNKNOWN_DETECTED = EventType.EVENT_TYPE_UNKNOWN_DETECTED_VALUE;
+    private static final Set<Integer> RENDERED_TYPES = Set.of(EventType.EVENT_TYPE_LOITERING_VALUE,
+            EventType.EVENT_TYPE_FALL_VALUE, EventType.EVENT_TYPE_TRANSIT_VALUE);
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(EventFeedService.class);
 
     private final EventFeedStore store;
     private final ObjectStorage storage;
@@ -85,11 +88,18 @@ public class EventFeedService {
      */
     private Map<String, String> descriptions(Collection<EventFeedStore.FeedRow> rows) {
         List<String> indexed = rows.stream()
-                .filter(r -> r.type() >= 1 && r.type() <= 3)
+                .filter(r -> RENDERED_TYPES.contains(r.type()))
                 .map(EventFeedStore.FeedRow::eventId).toList();
         Map<String, String> out = new java.util.HashMap<>();
         if (!indexed.isEmpty()) {
-            renderInputs.loadAll(indexed).forEach((id, in) -> out.put(id, renderer.render(in).sentence()));
+            renderInputs.loadAll(indexed).forEach((id, in) -> {
+                try {
+                    out.put(id, renderer.render(in).sentence());
+                } catch (RuntimeException e) {
+                    // 한 이벤트의 데이터 때문에 페이지 전체가 500 이 되지 않게 — 그 항목만 설명 없음. 문장·이름은 로그에 없음
+                    log.warn("feed: could not render the description of event {}: {}", id, e.getClass().getSimpleName());
+                }
+            });
         }
         rows.stream().filter(r -> r.type() == TYPE_UNKNOWN_DETECTED)
                 .forEach(r -> out.put(r.eventId(), UNKNOWN_DETECTED_DESCRIPTION));

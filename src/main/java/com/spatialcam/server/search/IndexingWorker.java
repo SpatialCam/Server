@@ -840,14 +840,43 @@ public class IndexingWorker implements SmartLifecycle {
 
     // ---------------------------------------------------------------- 실패 기록
 
-    /** 그 이벤트 고유의 실패: attempts + 1, 이벤트별 backoff. 상한에 닿으면 WARN 1회(이후 due 에서 빠진다). */
+    /**
+     * 그 이벤트 고유의 실패: attempts + 1, 이벤트별 backoff. 상한에 닿으면 WARN 1회(이후 due 에서 빠진다).
+     * <p><b>포기할 때 옛 text 벡터를 지운다</b>(6-3 C 검토 S-2): 다시 렌더링하려던 이벤트(이름 변경·삭제·템플릿 변경)를 포기하면
+     * Qdrant 에는 옛 문장의 벡터 — 지운 사람의 이름이 들어간 문장일 수 있다 — 가 남고, 포기한 이벤트는 version 이 다시 올라도 due
+     * 에 나오지 않아 영영 안 고쳐진다. 그래서 포기하는 순간 text 벡터를 지우고(이미지 벡터가 없으면 포인트째) 장부의 text 기록을
+     * 비운다. Qdrant 가 실패하면 실패도 기록하지 않는다 — 다음 사이클이 다시 시도해 결국 지우거나 성공한다.
+     */
     private void eventFailed(Task task, String error) {
         int attempts = task.attempts() + 1;
+        boolean givingUp = attempts >= properties.maxAttempts();
+        if (givingUp && task.textHash() != null && !dropTextVector(task)) {
+            return;
+        }
         if (ledger.recordFailure(task.eventId(), error, clock.instant().plus(backoff(attempts)))) {
             ledgerChanges++;
         }
-        if (attempts >= properties.maxAttempts()) {
+        if (givingUp) {
+            if (task.textHash() != null) {
+                ledger.clearText(task.eventId());
+            }
             log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
+        }
+    }
+
+    /** 포기하는 이벤트의 text 벡터 삭제 — 이미지 벡터가 있으면 text 만, 없으면 포인트째. Qdrant 오류면 false(기록하지 않고 다시). */
+    private boolean dropTextVector(Task task) {
+        try {
+            if (task.imageIndexed()) {
+                qdrant.deleteVectors(task.eventId(), List.of(QdrantClient.TEXT));
+            } else {
+                qdrant.delete(task.eventId());
+            }
+            return true;
+        } catch (RagDependencyException e) {
+            log.debug("RAG index: could not drop the text vector of event {} being given up: {}", task.eventId(),
+                    e.getMessage());
+            return false;
         }
     }
 
