@@ -151,7 +151,7 @@ public class EventFeedService {
      * @param clip        클립이 아직 안 왔으면 null (도착하면 event.updated 신호)
      * @param snapshotUrl UNKNOWN_DETECTED 이벤트의 사람 사진(스냅샷) 링크 — 클립 대신 이것이 있다. 업로드 전·없음·다른 종류면 null.
      *                    후보 목록(/api/unknowns)과 같은 링크 규칙(로컬 서명, 시간 제한). 저장되면 SSE event.updated(클립 도착과 같은 신호).
-     *                    프로필을 지워도 그 사람의 감지 사진은 남아 보인다(프로필 tombstone 은 프로필 썸네일만 지운다 — markDeleted 주석)
+     *                    프로필을 지우면 그 사람의 감지 사진은 지워지고(DetectionEraser) 그 사람의 UNKNOWN_DETECTED 항목도 피드에서 빠진다
      * @param unread      읽음 지점 이후에 서버가 받은 이벤트
      * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
      */

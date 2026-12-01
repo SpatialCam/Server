@@ -3,6 +3,7 @@ package com.spatialcam.server.profile;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.springframework.scheduling.annotation.Scheduled;
@@ -92,6 +93,8 @@ public class DetectionEraser {
 
     /**
      * raw(EventDTO)에서 UnknownData 의 얼굴 사진·Re-ID 벡터만 뺀다. 나머지 필드(모르는 필드 포함)는 protobuf 가 그대로 보존.
+     * <b>proto 에 생체 정보 필드가 새로 생기면(예: 얼굴 crop 추가) 여기서도 지워야 한다</b> — 지금은 UnknownData.snapshot_jpeg·embedding
+     * 두 개뿐(SceneObject 는 id 문자열만).
      * 지울 것이 없으면 같은 배열을 돌려준다. 해석할 수 없는 raw 는 생체 정보가 들어 있을 수 있으므로 빈 바이트로 바꾼다
      * (그 이벤트의 정형 컬럼 — 종류·시각·카메라 — 은 events 행에 남는다).
      */
@@ -116,33 +119,55 @@ public class DetectionEraser {
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void on(ProfileChanged e) {
         if (e.kind() == ProfileChanged.Kind.DELETED) {
-            purger.execute(this::purgeQuietly);
+            try {
+                purger.execute(this::purgeQuietly);
+            } catch (RejectedExecutionException ex) {
+                // 종료 중 — 다음 기동의 sweep 이 지운다(키가 남아 있으므로)
+                log.debug("snapshot purge not scheduled (shutting down)");
+            }
         }
     }
 
-    /** 기동 직후 1회(이미 삭제된 프로필의 데이터) + 주기 재시도. */
+    /**
+     * 기동 직후 1회(이미 삭제된 프로필의 데이터) + 주기 재시도. 1단계는 감지마다 따로 — 한 감지가 계속 실패해도 나머지는 진행하고
+     * (그 감지는 다음 주기에 다시), 2단계(스토리지 삭제)는 1단계 성패와 무관하게 돈다.
+     */
     @Scheduled(initialDelayString = "${spatialcam.profile.erase-initial-delay-ms:10000}",
                fixedDelayString = "${spatialcam.profile.erase-sweep-ms:30000}")
     public void sweep() {
+        eraseDetectionsOfDeletedProfiles();
+        purgeQuietly();
+    }
+
+    private void eraseDetectionsOfDeletedProfiles() {
+        int erased = 0;
+        int failed = 0;
         try {
             List<String> pending;
-            int erased = 0;
+            int progressed;
             do {
                 pending = store.detectionsToErase(SWEEP_BATCH);
+                progressed = 0;
                 for (String eventId : pending) {
-                    tx.executeWithoutResult(s -> eraseDetection(eventId));   // 감지마다 한 트랜잭션
-                    erased++;
+                    try {
+                        tx.executeWithoutResult(s -> eraseDetection(eventId));   // 감지마다 한 트랜잭션
+                        erased++;
+                        progressed++;
+                    } catch (RuntimeException e) {
+                        failed++;   // 이 감지만 건너뛴다 — 다음 주기에 다시
+                        log.warn("detection {}: erase failed: {}", eventId, e.getClass().getSimpleName());
+                    }
                 }
-            } while (pending.size() == SWEEP_BATCH);
-            if (erased > 0) {
-                log.info("erased face data of {} detection(s) linked to deleted profiles", erased);
-            }
+                // 꽉 찬 배치에서 하나라도 진행했을 때만 다음 배치 — 같은 실패 감지들만 남으면 이번 주기는 끝(바쁜 루프 없음)
+            } while (pending.size() == SWEEP_BATCH && progressed > 0);
         } catch (RuntimeException e) {
-            // DB 일시 장애 등 — 다음 주기에 다시
+            // 조회 자체 실패(DB 일시 장애 등) — 다음 주기에 다시
             log.warn("detection erase sweep failed: {}", e.getClass().getSimpleName());
-            return;
         }
-        purgeQuietly();
+        if (erased > 0 || failed > 0) {
+            log.info("erased face data of {} detection(s) linked to deleted profiles ({} failed, retried next sweep)",
+                    erased, failed);
+        }
     }
 
     private void purgeQuietly() {

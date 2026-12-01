@@ -367,6 +367,9 @@ class EventFeedTests {
         assertThat(itemOf(alice, fall)).containsEntry("personName", null);   // 사건 기록은 남고 이름만 빠진다
         assertThat(unreadCount(alice)).isEqualTo(unreadBefore - 1);
         assertThat(seenIds(alice, List.of(momsDetection))).isEqualTo(404);   // 피드에 없는 항목 = 없는 항목
+        // 검색 결과 표시(byIds — 피드와 같은 SQL)에서도 빠진다
+        assertThat(feedStore.byIds(userId(aliceName), List.of(momsDetection, fall))).extracting(EventFeedStore.FeedRow::eventId)
+                .containsExactly(fall);
         // 감지 행은 남는다(as-of 근거) — 같은 로컬 id 의 나중 이벤트가 더 오래된 링크로 되돌아가지 않는다
         assertThat(jdbc.sql("select count(*) from unknowns where event_id = ?").param(momsDetection)
                 .query(Integer.class).single()).isEqualTo(1);

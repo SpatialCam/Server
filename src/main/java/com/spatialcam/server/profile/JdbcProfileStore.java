@@ -206,9 +206,17 @@ public class JdbcProfileStore implements ProfileStore {
                 .update();
     }
 
+    /**
+     * 키가 비어 있어도 materializer 의 키 규칙(snapshots/&lt;event_id&gt;.jpg)으로 채운다 — 업로드(put)는 성공했는데 키를 적기 전에
+     * timeout·종료된 경우 스토리지에 사진이 키 없이 남는다. 채워 두면 purge 가 항상 그 키로 DeleteObject 를 보낸다(없으면 그냥 성공).
+     */
     @Override
     public void markDetectionErased(String eventId) {
-        jdbc.sql("update unknowns set snapshot_status = 'deleted', embedding = null where event_id = :id")
+        jdbc.sql("""
+                        update unknowns set snapshot_status = 'deleted', embedding = null,
+                                            snapshot_key = coalesce(snapshot_key, 'snapshots/' || event_id || '.jpg')
+                        where event_id = :id
+                        """)
                 .param("id", eventId)
                 .update();
     }

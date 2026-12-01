@@ -90,19 +90,30 @@ public class JdbcUnknownStore implements UnknownStore {
     }
 
     @Override
-    public void markSnapshotStored(String eventId, String objectKey) {
-        jdbc.sql("""
+    public boolean markSnapshotStored(String eventId, String objectKey) {
+        return jdbc.sql("""
                         update unknowns set snapshot_status = 'stored', snapshot_key = :key
-                        where event_id = :eventId
+                        where event_id = :eventId and snapshot_status = 'pending'
                         """)
                 .param("key", objectKey)
+                .param("eventId", eventId)
+                .update() == 1;
+    }
+
+    @Override
+    public void markSnapshotAbsent(String eventId) {
+        jdbc.sql("update unknowns set snapshot_status = 'absent' where event_id = :eventId and snapshot_status = 'pending'")
                 .param("eventId", eventId)
                 .update();
     }
 
     @Override
-    public void markSnapshotAbsent(String eventId) {
-        jdbc.sql("update unknowns set snapshot_status = 'absent' where event_id = :eventId")
+    public void keepSnapshotForPurge(String eventId, String objectKey) {
+        jdbc.sql("""
+                        update unknowns set snapshot_key = :key
+                        where event_id = :eventId and snapshot_status = 'deleted' and snapshot_key is null
+                        """)
+                .param("key", objectKey)
                 .param("eventId", eventId)
                 .update();
     }

@@ -94,8 +94,18 @@ class ProfileErasureTests {
     private RestClient http;
     private String camera;
 
+    /** 가입한 사용자 + 그 사용자의 카메라. */
+    private record Owner(RestClient http, String camera) {
+    }
+
     @BeforeEach
     void setUp() {
+        Owner me = newOwner();
+        http = me.http();
+        camera = me.camera();
+    }
+
+    private Owner newOwner() {
         RestClient anonymous = RestClient.builder().baseUrl("http://localhost:" + port)
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
         String username = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
@@ -104,13 +114,13 @@ class ProfileErasureTests {
                 .retrieve().toBodilessEntity();
         String token = (String) anonymous.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("username", username, "password", PASSWORD)).retrieve().body(Map.class).get("access_token");
-        http = anonymous.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token).build();
-        camera = "cam-" + UUID.randomUUID();
+        String cameraId = "cam-" + UUID.randomUUID();
         jdbc.sql("""
                         insert into cameras (camera_id, secret_hash, owner_id, claimed_at)
                         values (:camera, '{noop}unused', (select id from users where username = :user), now())
                         """)
-                .param("camera", camera).param("user", username).update();
+                .param("camera", cameraId).param("user", username).update();
+        return new Owner(anonymous.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token).build(), cameraId);
     }
 
     @Test
@@ -191,10 +201,70 @@ class ProfileErasureTests {
         assertThat(snapshotKey(id)).isNull();
     }
 
+    @Test
+    void uploadThatOverwroteAnErasedDetectionConvergesBySweep() throws Exception {
+        String id = detection("unknown-6", false);
+        String person = register("지수", id);
+        http.delete().uri("/api/profiles/" + person).retrieve().toBodilessEntity();
+        String key = "snapshots/" + id + ".jpg";
+
+        // 이제 업로드 쪽은 지우기로 확정된 감지를 덮어쓰지 못한다
+        storage.put(key, new byte[] {(byte) 0xFF, (byte) 0xD8, 5}, "image/jpeg");
+        assertThat(unknowns.markSnapshotStored(id, key)).isFalse();
+        assertThat(status(id)).isEqualTo("deleted");
+
+        // 이 보강 전의 경합이 남긴 상태(삭제 커밋 뒤 업로드가 stored 로 덮어씀)도 sweep 이 수렴시킨다
+        jdbc.sql("update unknowns set snapshot_status = 'stored', snapshot_key = ? where event_id = ?").params(key, id).update();
+        eraser.sweep();
+
+        assertThat(status(id)).isEqualTo("deleted");
+        assertNoObject(key);
+        assertThat(snapshotKey(id)).isNull();
+    }
+
+    @Test
+    void photoUploadedWithoutItsKeyBeingRecordedIsStillPurged() {
+        // put 은 성공했는데 키를 적기 전에 timeout·종료 — 스토리지에 키 없는 사진이 남은 상태
+        String id = detection("unknown-7", false);
+        String key = "snapshots/" + id + ".jpg";
+        storage.put(key, new byte[] {(byte) 0xFF, (byte) 0xD8, 6}, "image/jpeg");
+        assertThat(snapshotKey(id)).isNull();
+        String person = register("현우", id);
+
+        http.delete().uri("/api/profiles/" + person).retrieve().toBodilessEntity();
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertNoObject(key);
+            assertThat(snapshotKey(id)).isNull();
+        });
+    }
+
+    @Test
+    void anotherUsersPersonIsNeverTouched() throws Exception {
+        Owner bob = newOwner();
+        String bobsDetection = detection(bob.camera(), "unknown-8", true);
+        byte[] bobsRaw = raw(bobsDetection);
+        register(bob.http(), "엄마", bobsDetection);
+        String mine = detection("unknown-8", true);   // 같은 로컬 id·같은 이름이어도 다른 사용자의 다른 카메라
+        String myMom = register("엄마", mine);
+
+        http.delete().uri("/api/profiles/" + myMom).retrieve().toBodilessEntity();
+        eraser.sweep();
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertNoObject("snapshots/" + mine + ".jpg"));
+        assertThat(status(bobsDetection)).isEqualTo("stored");
+        assertThat(objectExists("snapshots/" + bobsDetection + ".jpg")).isTrue();
+        assertThat(raw(bobsDetection)).isEqualTo(bobsRaw);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** 수신 경로의 상태: UnknownDetected events 행(raw 에 사진·벡터) + unknowns 행 (+ stored 면 업로드된 사진). */
     private String detection(String localId, boolean uploaded) {
+        return detection(camera, localId, uploaded);
+    }
+
+    private String detection(String cameraId, String localId, boolean uploaded) {
         String id = "test-" + UUID.randomUUID();
         Instant at = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         byte[] jpeg = {(byte) 0xFF, (byte) 0xD8, 9, 8, 7, (byte) 0xFF, (byte) 0xD9};
@@ -205,12 +275,12 @@ class ProfileErasureTests {
         for (float f : embedding) {
             u.addEmbedding(f);
         }
-        byte[] raw = EventDTO.newBuilder().setEventId(id).setCameraId(camera)
+        byte[] raw = EventDTO.newBuilder().setEventId(id).setCameraId(cameraId)
                 .setType(EventType.EVENT_TYPE_UNKNOWN_DETECTED).setProfileId(localId)
                 .setWallTimeUnixMs(at.toEpochMilli()).setUnknown(u).build().toByteArray();
-        assertThat(events.saveIfAbsent(new EventRecord(id, camera, EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber(), 1, 0,
+        assertThat(events.saveIfAbsent(new EventRecord(id, cameraId, EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber(), 1, 0,
                 null, null, null, null, localId, false, null, at, raw, List.of()))).isTrue();
-        unknowns.insertIfAbsent(new UnknownDetection(id, camera, localId, at, embedding, -1f, null));
+        unknowns.insertIfAbsent(new UnknownDetection(id, cameraId, localId, at, embedding, -1f, null));
         if (uploaded) {
             String key = "snapshots/" + id + ".jpg";
             storage.put(key, jpeg, "image/jpeg");
@@ -220,7 +290,11 @@ class ProfileErasureTests {
     }
 
     private String register(String name, String... unknownEventIds) {
-        ResponseEntity<Map> res = http.post().uri("/api/profiles").contentType(MediaType.APPLICATION_JSON)
+        return register(http, name, unknownEventIds);
+    }
+
+    private String register(RestClient client, String name, String... unknownEventIds) {
+        ResponseEntity<Map> res = client.post().uri("/api/profiles").contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("name", name, "unknownEventIds", List.of(unknownEventIds))).retrieve().toEntity(Map.class);
         assertThat(res.getStatusCode().value()).as("register %s", res.getBody()).isEqualTo(201);
         return (String) res.getBody().get("profileId");

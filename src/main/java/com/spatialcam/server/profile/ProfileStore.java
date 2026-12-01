@@ -61,7 +61,10 @@ public interface ProfileStore {
     /** events.raw 를 바꾼다(얼굴 사진·Re-ID 벡터를 뺀 직렬화). */
     void replaceRaw(String eventId, byte[] raw);
 
-    /** 감지의 얼굴 사진을 지우기로 확정: snapshot_status = 'deleted', embedding = null. snapshot_key 는 스토리지 삭제 뒤에 지운다. */
+    /**
+     * 감지의 얼굴 사진을 지우기로 확정: snapshot_status = 'deleted', embedding = null. snapshot_key 는 스토리지 삭제 뒤에 지운다 —
+     * 비어 있으면 업로드 키 규칙으로 채워 둔다(업로드 성공 뒤 키를 못 적은 고아 사진도 지워지게).
+     */
     void markDetectionErased(String eventId);
 
     /** 삭제된 프로필에 묶였는데 아직 지우지 않은 감지(이 기능 이전에 삭제된 프로필, 또는 업로드와 겹친 경우). */

@@ -116,7 +116,16 @@ public class SnapshotMaterializer {
 
         String key = "snapshots/" + eventId + ".jpg";
         storage.put(key, jpeg.toByteArray(), "image/jpeg");
-        unknowns.markSnapshotStored(eventId, key);
+        if (!unknowns.markSnapshotStored(eventId, key)) {
+            // 업로드하는 사이 그 사람이 지워짐(상태 'deleted') — 방금 올린 사진을 바로 지운다. 못 지우면 키를 남겨 삭제 sweep 이 지우게
+            try {
+                storage.delete(key);
+            } catch (ObjectStorageException e) {
+                unknowns.keepSnapshotForPurge(eventId, key);
+            }
+            log.info("snapshot discarded event_id={} (person deleted while uploading)", eventId);
+            return;
+        }
         log.info("snapshot stored event_id={} ({} bytes)", eventId, jpeg.size());
         // 화면이 썸네일을 채우게 신호. 업로더 스레드라 수신 경로와 무관 — 실패는 위 catch(RuntimeException)가 로그만 남긴다
         events.publishEvent(new UnknownEvents.SnapshotStored(eventId, event.getCameraId()));
