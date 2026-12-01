@@ -171,8 +171,11 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
                         header.getEventId(), e.getMessage());
                 fail(Status.UNAVAILABLE.withDescription("storage temporarily unavailable").withCause(e));
             } else {
+                // 재전송해도 같은 결과(서버 결함·데이터 문제) → UNKNOWN: 엣지가 그 클립만 dead-letter 하고 다음으로 진행한다.
+                // INTERNAL 을 쓰지 않는다 — 엣지는 클립 경로의 INTERNAL 을 nginx 가 스트림을 RST 로 끊은 경우(일시 장애)로
+                // 보고 재시도하므로(엣지 15feb65), 결정적 실패가 큐 맨 앞에서 영원히 재시도된다. 이 서버는 INTERNAL 을 내지 않는다.
                 log.error("clip commit failed (event_id={})", header.getEventId(), e);
-                fail(Status.INTERNAL.withDescription("clip commit failed").withCause(e));
+                fail(Status.UNKNOWN.withDescription("clip commit failed").withCause(e));
             }
         } finally {
             cleanup();
