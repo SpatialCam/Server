@@ -551,6 +551,37 @@ class SearchApiTests {
         }
     }
 
+    // ---------------------------------------------------------------- 6-3 B 임계
+
+    /** 1위가 임계를 못 넘으면 noMatch, 시간·사람 조건이 있으면 τ′. 필터만 질의는 임계 없음. 기본(−1)은 지금 동작. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void theThresholdTurnsWeakTopResultsIntoNoMatch(CapturedOutput output) throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+        // 1위 text cosine 이 1 이하라 τ=1 은 못 넘고(1 은 범위 끝 — 같은 벡터도 부동소수 오차로 1 미만일 수 있다), τ′=−1 은 넘는다
+        setThresholds(new SearchThresholds(1, 1, 1, new SearchThresholds.Signals(-1, -1, -1)));
+        try {
+            Map<String, Object> strict = search(alice, Map.of("query", "강아지")).getBody();
+            assertThat(strict).containsEntry("noMatch", true).containsEntry("items", List.of());
+            assertThat(output).contains("top result below the threshold").doesNotContain("강아지");
+
+            Map<String, Object> timed = search(alice, Map.of("query", "어제 강아지", "referenceTime", REF)).getBody();
+            assertThat(timed).containsEntry("noMatch", false);                       // 시간 조건 → τ′
+            assertThat(ids((List<Map<String, Object>>) timed.get("items"))).containsExactly(fall);
+
+            Map<String, Object> filterOnly = search(alice, Map.of("query", "어제", "referenceTime", REF)).getBody();
+            assertThat(filterOnly).containsEntry("noMatch", false);                  // 필터만 질의는 임계 없음
+        } finally {
+            setThresholds(SearchThresholds.NONE);
+        }
+        assertThat(search(alice, Map.of("query", "강아지")).getBody()).containsEntry("noMatch", false);   // 기본
+    }
+
+    private void setThresholds(SearchThresholds t) {
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(searchService, "thresholds", t);
+    }
+
     // ---------------------------------------------------------------- 6-2 이미지 신호
 
     @Test

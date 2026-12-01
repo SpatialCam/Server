@@ -117,6 +117,8 @@ public class SearchService {
     private final ObjectProvider<RagStatus> status;
     /** CLIP 질의 스레드(고정 {@value #CLIP_QUERY_THREADS}개, 대기열 {@value #CLIP_QUERY_QUEUE}). rag 가 꺼져 있으면 만들지 않는다(null). */
     private final ThreadPoolExecutor clipQueries;
+    /** 정답 없음 임계 τ/τ′(6-3 B). 기본은 모두 통과. */
+    private SearchThresholds thresholds = SearchThresholds.NONE;
     /** 사람 조건 이벤트 상한(spatialcam.rag.people-max-events). 넘으면 최신 것만 — WARN(개수만). */
     private int peopleMaxEvents = DEFAULT_PEOPLE_MAX_EVENTS;
     /** CLIP 질의의 연속 실패 수 — 첫 번째만 WARN, 회복 시 INFO 1회(degrade 는 응답에 드러나지 않으므로 로그로 남긴다). */
@@ -166,6 +168,11 @@ public class SearchService {
             throw new IllegalArgumentException("spatialcam.rag.people-max-events must be >= 1, got " + max);
         }
         this.peopleMaxEvents = max;
+    }
+
+    @Autowired(required = false)
+    void thresholds(SearchThresholds thresholds) {
+        this.thresholds = thresholds == null ? SearchThresholds.NONE : thresholds;
     }
 
     @PreDestroy
@@ -297,7 +304,28 @@ public class SearchService {
             throw new SearchUnavailableException(SearchUnavailableException.Kind.UNAVAILABLE, UNAVAILABLE_DETAIL);
         }
         failures.succeeded();
-        return present(ownerId, fold(fuse(ALL_SIGNALS.subList(0, signals.size()), signals)));
+        List<String> names = ALL_SIGNALS.subList(0, signals.size());
+        List<Item> items = present(ownerId, fold(fuse(names, signals)));
+        if (!items.isEmpty() && !thresholds.forQuery(parsed).passes(cosines(names, signals, items.get(0).event().eventId()))) {
+            log.info("search: top result below the threshold, answering no match (relaxed={})",
+                    parsed.hasTimeCondition() || parsed.hasPeople());
+            return List.of();
+        }
+        return items;
+    }
+
+    /** 한 이벤트의 신호별 원래 cosine(그 신호에 나온 경우만). */
+    static Map<String, Double> cosines(List<String> names, List<List<ScoredPoint>> signals, String eventId) {
+        Map<String, Double> out = new LinkedHashMap<>();
+        for (int s = 0; s < signals.size(); s++) {
+            for (ScoredPoint p : signals.get(s)) {
+                if (p.eventId().equals(eventId)) {
+                    out.put(names.get(s), p.score());
+                    break;
+                }
+            }
+        }
+        return out;
     }
 
     /**
