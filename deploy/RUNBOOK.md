@@ -52,26 +52,40 @@ S=spatialcam-server; DSH=spatialcam-dashboard
 test -z "$(git -C $S status --porcelain)" || echo "서버 작업 트리가 깨끗하지 않다 — 커밋된 것만 묶인다"
 SHA=$(git -C $S rev-parse --short HEAD)
 PROTO=$(git -C $S rev-parse HEAD:proto)                  # 서버 커밋이 가리키는 proto 커밋(작업 트리의 submodule 이 아니라)
-test -z "$(git -C $DSH status --porcelain)" || { echo "대시보드 트리가 깨끗하지 않다 — 멈춤"; false; }
 DSHA=$(git -C $DSH rev-parse --short HEAD)
-(cd $DSH && npm ci && npm run build)                     # 깨끗한 트리에서 새로 빌드한 dist 만 보낸다
-git -C $S archive --format=tar --prefix=spatialcam-server/ HEAD > /tmp/sc-$SHA.tar
-git -C $S/proto archive --format=tar --prefix=spatialcam-server/proto/ "$PROTO" > /tmp/sc-proto-$SHA.tar
-tar -cf /tmp/sc-dash-$DSHA.tar $DSH/dist
-echo "server=$SHA proto=$PROTO dashboard=$DSHA"
-scp -i ~/.ssh/<키>.pem /tmp/sc-$SHA.tar /tmp/sc-proto-$SHA.tar /tmp/sc-dash-$DSHA.tar ubuntu@<EIP>:~/spatialcam/incoming/
+# 한 단계라도 실패하면(대시보드 트리가 더러움, npm 빌드 실패, archive 실패) 그 뒤를 하지 않는다 — 반쯤 만든 묶음을 보내지 않게
+( set -e
+  test -z "$(git -C $DSH status --porcelain)" || { echo "대시보드 트리가 깨끗하지 않다 — 멈춤" >&2; exit 1; }
+  (cd $DSH && npm ci && npm run build)                   # 깨끗한 트리에서 새로 빌드한 dist 만 보낸다
+  git -C $S archive --format=tar --prefix=spatialcam-server/ HEAD > /tmp/sc-$SHA.tar
+  git -C $S/proto archive --format=tar --prefix=spatialcam-server/proto/ "$PROTO" > /tmp/sc-proto-$SHA.tar
+  tar -cf /tmp/sc-dash-$DSHA.tar $DSH/dist
+  scp -i ~/.ssh/<키>.pem /tmp/sc-$SHA.tar /tmp/sc-proto-$SHA.tar /tmp/sc-dash-$DSHA.tar ubuntu@<EIP>:~/spatialcam/incoming/
+  echo "sent server=$SHA proto=$PROTO dashboard=$DSHA"
+)
 ```
 
 ```bash
-# EC2 — 빈 스테이징에 풀고 rsync --delete 로 맞춘다(.env 는 묶음에 없으므로 제외해 보존)
-SHA=<서버 해시>; DSHA=<대시보드 해시>
-cd ~/spatialcam/incoming && rm -rf stage && mkdir stage
-tar -xf sc-$SHA.tar -C stage && tar -xf sc-proto-$SHA.tar -C stage && tar -xf sc-dash-$DSHA.tar -C stage
-test -f stage/spatialcam-server/proto/edge_event.proto && test -f stage/spatialcam-dashboard/dist/index.html && echo ok
-rsync -a --delete --exclude=/.env stage/spatialcam-server/ ~/spatialcam/spatialcam-server/
-rsync -a --delete stage/spatialcam-dashboard/dist/ ~/spatialcam/spatialcam-dashboard/dist/
-echo "$(date -u +%FT%TZ) server=$SHA dashboard=$DSHA" >> ~/spatialcam/DEPLOYED
-rm -rf stage
+# EC2 — 빈 스테이징에 풀고, 묶음이 온전한지 확인된 경우에만 rsync --delete 로 맞춘다(.env 는 묶음에 없으므로 제외해 보존).
+# 전부 한 subshell(set -e) — scp 가 잘려 tar 가 실패하거나 핵심 파일이 없으면 rsync 까지 가지 않는다(--delete 가 운영 파일을 지우지 않게)
+SHA=<서버 해시>; PROTO=<proto 해시>; DSHA=<대시보드 해시>
+( set -e
+  cd ~/spatialcam/incoming && rm -rf stage && mkdir stage
+  tar -xf sc-$SHA.tar -C stage
+  tar -xf sc-proto-$SHA.tar -C stage
+  tar -xf sc-dash-$DSHA.tar -C stage
+  for f in spatialcam-server/compose.prod.yaml spatialcam-server/Dockerfile spatialcam-server/build.gradle \
+           spatialcam-server/settings.gradle spatialcam-server/proto/edge_event.proto \
+           spatialcam-server/deploy/nginx/prod/spatialcam.conf spatialcam-server/deploy/nginx/bootstrap/acme-http.conf \
+           spatialcam-dashboard/dist/index.html; do
+    test -s "stage/$f" || { echo "묶음에 $f 없음 — 멈춤" >&2; exit 1; }
+  done
+  rsync -a --delete --exclude=/.env stage/spatialcam-server/ ~/spatialcam/spatialcam-server/
+  rsync -a --delete stage/spatialcam-dashboard/dist/ ~/spatialcam/spatialcam-dashboard/dist/
+  echo "$(date -u +%FT%TZ) server=$SHA proto=$PROTO dashboard=$DSHA" >> ~/spatialcam/DEPLOYED
+  rm -rf stage
+  echo synced
+)
 ```
 `deploy/nginx/prod` 디렉터리는 nginx 컨테이너의 bind mount 원본이다 — rsync 는 디렉터리를 두고 파일만 바꾸므로 마운트가 유지된다.
 nginx 설정이 바뀌었으면 8절 마지막 줄(nginx -t → reload).
@@ -180,6 +194,7 @@ curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
 4. `clip.url` 이 null 이면: 서버 로그 `cannot sign object storage links` → 역할 연결·IMDS hop limit 2 확인
    (`aws ec2 describe-instances` 의 `MetadataOptions.HttpPutResponseHopLimit`). 고치면 30 s 안에 링크가 돌아온다.
 5. 실제 회선에서: 노트북(Wi-Fi)·휴대폰(LTE)에서 각각 틀린 로그인 → 한쪽의 잠금이 다른 쪽에 번지지 않는다(4절 시험의 실전판).
+6. 백업이 돌고 있다: `aws s3 ls s3://<버킷>/backups/ | tail -1` 의 날짜가 오늘(또는 어제 03:15 KST 이후), `tail -3 ~/backups/backup.log` 에 FAILED 없음.
 
 시스템 테스트 전체는 `.local/plans/ec2_deploy_plan.md` §8(포트, 누출 grep, 백업 복원 등).
 
@@ -205,7 +220,7 @@ docker compose -f compose.prod.yaml start embedding  # 내렸다면
 ## 10. 백업
 
 `deploy/backup.sh` — `pg_dump -Fc` 를 `~/backups`(0700)에 받고, 비어 있지 않을 때만 `s3://<버킷>/backups/` 로 올린 뒤 로컬 사본을 지운다.
-실패하면 0 이 아닌 종료 코드와 로그 한 줄. 버킷에는 `backups/` 접두사에만 7일 만료 lifecycle 규칙(U5 에서 클립 접두사와 분리).
+실패하면 0 이 아닌 종료 코드와 `backup FAILED at <단계>` 한 줄. 업로드 실패로 남은 로컬 사본은 7일 뒤 지운다. 버킷에는 `backups/` 접두사에만 7일 만료 lifecycle 규칙(U5 에서 클립 접두사와 분리).
 
 ```bash
 sh ~/spatialcam/spatialcam-server/deploy/backup.sh <버킷>          # 처음 한 번 손으로 → aws s3 ls s3://<버킷>/backups/

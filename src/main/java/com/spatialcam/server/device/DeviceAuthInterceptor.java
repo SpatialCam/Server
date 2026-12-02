@@ -95,12 +95,12 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
         this.trustedProxies = trustedProxies;
     }
 
-    /** 가장 바깥 — 인증 전에는 어떤 interceptor·서비스 코드도 돌지 않는다. */
     /** 시험용: 운영 빈이 HTTP 와 같은 패턴을 받았는지. */
     TrustedProxies trustedProxies() {
         return trustedProxies;
     }
 
+    /** 가장 바깥 — 인증 전에는 어떤 interceptor·서비스 코드도 돌지 않는다. */
     @Override
     public int getOrder() {
         return Ordered.HIGHEST_PRECEDENCE;

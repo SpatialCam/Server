@@ -15,14 +15,22 @@ FILE="$DIR/spatialcam-$STAMP.dump"
 
 mkdir -p "$DIR"
 chmod 700 "$DIR"
-trap 'rm -f "$FILE.part"' EXIT
+STEP=start
+# 어느 단계에서 끝나든 .part 를 지우고, 실패면 무엇이 실패했는지 한 줄(cron 로그 = backup.log 에서 찾는다)
+trap 'rc=$?; rm -f "$FILE.part"; [ "$rc" -eq 0 ] || echo "$STAMP backup FAILED at $STEP (exit $rc)" >&2' EXIT
 
+STEP=pg_dump
 docker exec "$CONTAINER" pg_dump -U spatialcam -Fc spatialcam > "$FILE.part"
+STEP=check
 if [ ! -s "$FILE.part" ]; then
-    echo "$STAMP backup FAILED: empty dump" >&2
+    echo "$STAMP empty dump" >&2
     exit 1
 fi
 mv "$FILE.part" "$FILE"
+STEP=upload
 aws s3 cp --only-show-errors "$FILE" "s3://$BUCKET/backups/spatialcam-$STAMP.dump"
 rm -f "$FILE"
+# 업로드에 실패해 남은 로컬 사본은 7일 뒤 지운다(디스크가 조용히 차지 않게)
+STEP=prune
+find "$DIR" -name 'spatialcam-*.dump' -mtime +7 -delete
 echo "$STAMP backup ok s3://$BUCKET/backups/spatialcam-$STAMP.dump"

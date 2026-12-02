@@ -16,6 +16,9 @@ import org.apache.catalina.util.NetMaskSet;
  *   <li>그 밖에는 정규식 — 주소 문자열({@link InetAddress#getHostAddress()}) 전체 일치.</li>
  * </ul>
  * 해석할 수 없는 값은 기동 실패(Tomcat 도 같은 값으로 실패한다). 원문은 cause 메시지에 남을 수 있다 — 프록시 주소라 비밀값이 아니다.
+ *
+ * <p>읽는 키는 {@code server.tomcat.remoteip.internal-proxies} 하나다. Tomcat 의 {@code trusted-proxies}(X-Forwarded-For 사슬
+ * 중간의 추가 프록시)는 이 앱이 쓰지 않으므로 보지 않는다 — 그 키를 쓰게 되면 gRPC 판정에도 같이 넣어야 한다.
  */
 final class TrustedProxies implements Predicate<InetAddress> {
 
