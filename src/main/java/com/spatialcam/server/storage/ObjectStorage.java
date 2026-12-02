@@ -20,6 +20,9 @@ public interface ObjectStorage {
      *  브라우저가 서버를 거치지 않고 직접 내려받을 수 있는 시간 제한 URL (presigned GET)
      *  로컬 서명 계산이라 스토리지에 접속하지 않고, 스토리지 장애와 무관하게 만들어짐
      *  영상 seek에 필요한 HTTP Range 요청도 스토리지가 그대로 처리
+     *
+     *  @throws ObjectStorageException 서명용 자격 증명을 얻지 못함(AWS 인스턴스 역할 없음·IMDS 에 닿지 않음) — 목록을 만드는 쪽은
+     *                                 그 링크만 비운다
      */
     String downloadUrl(String key);
 

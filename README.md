@@ -53,7 +53,7 @@ RAG_ENABLED=true ./gradlew bootRun     # 서버 쪽 RAG 는 기본 꺼짐(spatia
 |---|---|
 | `DB_URL` / `DB_USER` / `DB_PASSWORD` | `jdbc:postgresql://localhost:5432/spatialcam` / `spatialcam` / `spatialcam` |
 | `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` | `http://localhost:9000` / `spatialcam` / `spatialcam-secret` / `spatialcam` (로컬 MinIO) |
-| `S3_REGION` / `S3_PATH_STYLE` / `S3_PUBLIC_ENDPOINT` | `us-east-1` / 비움(endpoint 있으면 true, 없으면 false) / 비움(= endpoint) |
+| `S3_REGION` / `S3_PATH_STYLE` / `S3_PUBLIC_ENDPOINT` | 비움(endpoint 있으면 us-east-1, AWS 모드는 필수 — 비면 기동 실패) / 비움(endpoint 있으면 true, 없으면 false) / 비움(= endpoint) |
 
 **AWS S3**(배포): `S3_ENDPOINT=`·`S3_ACCESS_KEY=`·`S3_SECRET_KEY=`·`S3_PUBLIC_ENDPOINT=` 를 **빈 값으로** 두고 `S3_REGION`·`S3_BUCKET` 을 준다 →
 리전 기본 엔드포인트 + 가상 호스트 + **인스턴스 역할**(SDK 기본 공급자 체인, IMDSv2). 이 모드에서 정적 키가 있으면 기동 실패한다 — 키 변수를

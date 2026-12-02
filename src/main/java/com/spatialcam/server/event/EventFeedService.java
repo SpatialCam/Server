@@ -15,6 +15,7 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.NotFoundException;
 import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.storage.ObjectStorageException;
 
 /**
  * 이벤트 피드 업무: 내 카메라의 최근 이벤트 + 사람 이름 + 클립·대표 프레임 링크.
@@ -162,13 +163,27 @@ public class EventFeedService {
     private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions,
                                  String description) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
-                storage.downloadUrl(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(),
-                r.keyframeKey() == null ? null : storage.downloadUrl(r.keyframeKey()));
+                link(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(), link(r.keyframeKey()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.classId(), r.occurredAt(),
                 description, r.localId(), r.personName(), clip,
-                r.snapshotKey() == null ? null : storage.downloadUrl(r.snapshotKey()), r.unread(),
+                link(r.snapshotKey()), r.unread(),
                 companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
                         c.personName())).toList());
+    }
+
+    /**
+     * 저장소 key → 시간 제한 링크. 서명에 실패하면(AWS 역할 자격 증명을 받지 못함 등 — 로그는 저장소가 남긴다) 그 링크만 null —
+     * 목록은 그대로 준다(링크 하나 때문에 피드 전체가 500 이 되지 않게). 화면은 링크 없는 항목을 "영상 없음" 처럼 보여 준다.
+     */
+    private String link(String key) {
+        if (key == null) {
+            return null;
+        }
+        try {
+            return storage.downloadUrl(key);
+        } catch (ObjectStorageException e) {
+            return null;
+        }
     }
 
     /**

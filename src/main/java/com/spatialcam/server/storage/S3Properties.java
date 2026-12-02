@@ -19,7 +19,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * ({@code S3_ENDPOINT=}) properties 의 기본값 대신 빈 값이 들어간다.
  *
  * @param endpoint        S3 API 주소 (로컬 MinIO: http://localhost:9000). 비우면 AWS 리전 기본 엔드포인트
- * @param region          서명용 리전(AWS 에서는 버킷 리전). S3 호환 서버는 대부분 무시하지만 SDK 가 요구한다
+ * @param region          서명용 리전. AWS 모드에서는 <b>필수</b>(버킷 리전 — 빠지면 다른 리전 호스트로 서명돼 요청·링크·CSP 가 모두
+ *                        틀린다, 그래서 기본값으로 메우지 않고 기동 실패). endpoint 가 있으면 비어도 us-east-1(S3 호환 서버는 대부분 무시)
  * @param timeout         요청 1건 상한 (SDK 내부 재시도 포함)
  * @param publicEndpoint  브라우저가 presigned URL 로 접속할 주소. 비면 endpoint 와 같음(AWS 모드에서는 SDK 기본 호스트)
  * @param downloadUrlTtl  presigned URL 유효 시간. 역할의 임시 자격 증명으로 서명하면 실제 유효 시간은
@@ -30,7 +31,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 @ConfigurationProperties("spatialcam.s3")
 public record S3Properties(
         URI endpoint,
-        @DefaultValue("us-east-1") String region,
+        String region,
         String accessKey,
         String secretKey,
         @DefaultValue("spatialcam") String bucket,
@@ -52,6 +53,25 @@ public record S3Properties(
             throw new IllegalArgumentException("spatialcam.s3.endpoint is empty (AWS S3): use the instance role and leave "
                     + "spatialcam.s3.access-key and secret-key empty (static keys are for S3-compatible endpoints)");
         }
+        region = blankToNull(region);
+        if (region == null) {
+            if (endpoint == null) {
+                throw new IllegalArgumentException("spatialcam.s3.region (S3_REGION) is required for AWS S3: "
+                        + "set it to the bucket's region");
+            }
+            region = DEFAULT_COMPATIBLE_REGION;
+        }
+    }
+
+    /** S3 호환 서버(endpoint 있음)에서 region 을 비웠을 때의 서명 리전. */
+    static final String DEFAULT_COMPATIBLE_REGION = "us-east-1";
+
+    /** 비밀 키는 가린다(설정 객체가 로그·오류 메시지에 찍혀도 새지 않게). */
+    @Override
+    public String toString() {
+        return "S3Properties[endpoint=" + endpoint + ", region=" + region + ", accessKey=" + accessKey
+                + ", secretKey=" + (secretKey == null ? null : "***") + ", bucket=" + bucket + ", timeout=" + timeout
+                + ", publicEndpoint=" + publicEndpoint + ", downloadUrlTtl=" + downloadUrlTtl + ", pathStyle=" + pathStyle + "]";
     }
 
     /** endpoint 가 비어 있다 = AWS S3(리전 기본 엔드포인트). */

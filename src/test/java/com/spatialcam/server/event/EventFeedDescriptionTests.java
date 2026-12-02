@@ -18,6 +18,7 @@ import com.spatialcam.server.search.KoreanSentenceRenderer;
 import com.spatialcam.server.search.RenderInput;
 import com.spatialcam.server.search.RenderInputStore;
 import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.storage.ObjectStorageException;
 
 /** 6-3 E 검토 E-4: 한 이벤트의 렌더 예외가 피드 페이지 전체를 실패시키지 않는다 — 그 항목만 description null. */
 class EventFeedDescriptionTests {
@@ -44,6 +45,33 @@ class EventFeedDescriptionTests {
         assertThat(feed).extracting(EventFeedService.EventResult::eventId).containsExactly("good", "bad");
         assertThat(feed.get(0).description()).isEqualTo("사람이 넘어졌다.");
         assertThat(feed.get(1).description()).isNull();
+    }
+
+    @Test
+    void aLinkSigningFailureBlanksOnlyTheLinks() {
+        // AWS 역할 자격 증명을 받지 못함(역할 미연결·IMDS 장애) — 피드 전체가 500 이 되지 않고 링크만 null
+        Instant at = Instant.parse("2026-11-24T10:00:00Z");
+        EventFeedStore store = mock(EventFeedStore.class);
+        when(store.recent(anyLong(), any(), anyInt())).thenReturn(List.of(new EventFeedStore.FeedRow("clip", "cam-1", 2, 0,
+                at, null, null, "clips/clip.mp4", "video/mp4", at.minusSeconds(5), at, "keyframes/clip.jpg", "snap/clip.jpg",
+                false)));
+        when(store.companions(anyLong(), any())).thenReturn(Map.of());
+        RenderInputStore inputs = mock(RenderInputStore.class);
+        when(inputs.loadAll(any())).thenReturn(Map.of("clip", input("clip")));
+        KoreanSentenceRenderer renderer = mock(KoreanSentenceRenderer.class);
+        when(renderer.render(any())).thenReturn(new KoreanSentenceRenderer.Rendered("사람이 넘어졌다.", "h"));
+        ObjectStorage storage = mock(ObjectStorage.class);
+        when(storage.downloadUrl(any())).thenThrow(new ObjectStorageException("presign failed", new RuntimeException()));
+
+        List<EventFeedService.EventResult> feed = new EventFeedService(store, storage, inputs, renderer).recent(1, null, 20);
+
+        assertThat(feed).hasSize(1);
+        assertThat(feed.get(0).clip()).isNotNull();
+        assertThat(feed.get(0).clip().url()).isNull();
+        assertThat(feed.get(0).clip().keyframeUrl()).isNull();
+        assertThat(feed.get(0).clip().contentType()).isEqualTo("video/mp4");
+        assertThat(feed.get(0).snapshotUrl()).isNull();
+        assertThat(feed.get(0).description()).isEqualTo("사람이 넘어졌다.");
     }
 
     private static EventFeedStore.FeedRow row(String id, Instant at) {

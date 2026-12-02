@@ -17,6 +17,7 @@ import com.spatialcam.server.common.TextNormalizer;
 import com.spatialcam.server.common.NotFoundException;
 import com.spatialcam.server.event.EventTagService;
 import com.spatialcam.server.storage.ObjectStorage;
+import com.spatialcam.server.storage.ObjectStorageException;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -298,8 +299,18 @@ public class ProfileService {
                 target.direct() ? null : u.bestProfileId(), u.bestScore(), targetEventId);
     }
 
-    /** 저장소 key → 시간 제한 링크. 로컬 서명 계산이라 스토리지에 접속하지 않는다. */
+    /**
+     * 저장소 key → 시간 제한 링크. 서명은 로컬 계산이지만 자격 증명이 필요하다 — 받지 못하면(AWS 역할 등, 로그는 저장소가 남긴다)
+     * 그 링크만 null 이고 목록은 그대로 준다.
+     */
     private String linkOf(String snapshotKey) {
-        return snapshotKey == null ? null : storage.downloadUrl(snapshotKey);
+        if (snapshotKey == null) {
+            return null;
+        }
+        try {
+            return storage.downloadUrl(snapshotKey);
+        } catch (ObjectStorageException e) {
+            return null;
+        }
     }
 }

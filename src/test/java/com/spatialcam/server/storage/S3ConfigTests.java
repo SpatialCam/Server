@@ -87,7 +87,8 @@ class S3ConfigTests {
 
             assertThat(url.getHost()).isEqualTo("clips-bucket.s3.ap-northeast-2.amazonaws.com");
             assertThat(url.getPath()).isEqualTo("/clips/a.mp4");
-            assertThat(url.getQuery()).contains("X-Amz-Security-Token=").contains("X-Amz-Expires=600");
+            assertThat(url.getQuery()).contains("X-Amz-Security-Token=").contains("X-Amz-Expires=600")
+                    .contains("X-Amz-Credential=ASIATESTKEY%2F").contains("%2Fap-northeast-2%2Fs3%2Faws4_request");   // 서명 리전
         }
     }
 
@@ -105,6 +106,21 @@ class S3ConfigTests {
             assertThat(url.getQuery()).doesNotContain("X-Amz-Security-Token");
         }
         assertThat(S3Config.browserOrigin(p)).isEqualTo(phone);
+    }
+
+    @Test
+    void awsModeRequiresTheRegion() {
+        // 빠지면 다른 리전 호스트로 서명돼 요청(301)·링크·CSP 가 모두 틀린다 — 기본값으로 메우지 않는다
+        assertThatThrownBy(() -> props(null, null, null, null, null, null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3_REGION");
+        assertThatThrownBy(() -> props(null, " ", null, null, null, null)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(props(MINIO, null, "dev-access", "dev-secret-key", null, null).region()).isEqualTo("us-east-1");
+    }
+
+    @Test
+    void toStringHidesTheSecretKey() {
+        assertThat(props(MINIO, "us-east-1", "dev-access", "dev-secret-key", null, null).toString())
+                .contains("dev-access").contains("secretKey=***").doesNotContain("dev-secret-key");
     }
 
     @Test
@@ -151,12 +167,16 @@ class S3ConfigTests {
         // 키를 빼먹음(변수 자체가 없음) → MinIO 개발 키가 기본값으로 들어와 기동 실패 — 의도된 안전장치
         assertThatThrownBy(() -> bindApplicationProperties(Map.of("S3_ENDPOINT", "", "S3_REGION", "ap-northeast-2")))
                 .isInstanceOf(BindException.class).hasRootCauseInstanceOf(IllegalArgumentException.class);
+        // 리전을 빼먹음 → 기동 실패(us-east-1 로 떨어지지 않는다)
+        assertThatThrownBy(() -> bindApplicationProperties(Map.of("S3_ENDPOINT", "", "S3_ACCESS_KEY", "", "S3_SECRET_KEY", "")))
+                .isInstanceOf(BindException.class).rootCause().hasMessageContaining("S3_REGION");
 
-        // 아무것도 안 줌 = 로컬 개발: MinIO + 정적 키 + path-style
+        // 아무것도 안 줌 = 로컬 개발: MinIO + 정적 키 + path-style + us-east-1
         S3Properties dev = bindApplicationProperties(Map.of());
         assertThat(dev.endpoint()).isEqualTo(MINIO);
         assertThat(dev.staticCredentials()).isTrue();
         assertThat(dev.usesPathStyle()).isTrue();
+        assertThat(dev.region()).isEqualTo("us-east-1");
     }
 
     @Test

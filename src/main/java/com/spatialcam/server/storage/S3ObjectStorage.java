@@ -16,13 +16,16 @@ import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
 
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.Optional;
 
 /**
  * S3 API 구현. MinIO / SeaweedFS / Garage / AWS S3 어디에 붙어도 같은 코드.
  *
- * <p>버킷은 처음 쓸 때 확인하고 없으면 만든다. 기동 시점에 스토리지가 없어도 서버는 뜬다
- * (메타데이터 수신은 스토리지와 무관해야 하므로) — 그 동안의 클립은 UNAVAILABLE 로 엣지에 남는다.
+ * <p>버킷은 처음 쓸 때 확인한다. S3 호환 서버(로컬 MinIO)는 없으면 만들고, <b>AWS S3 는 만들지 않는다</b> — 버킷은 배포 때
+ * 공개 차단·암호화·수명 규칙을 갖춰 미리 만든다. 이름 오타로 설정 없는 새 버킷이 생기지 않게 실패로 둔다(역할에도 CreateBucket
+ * 권한이 없다). 기동 시점에 스토리지가 없어도 서버는 뜬다(메타데이터 수신은 스토리지와 무관해야 하므로) — 그 동안의 클립은
+ * UNAVAILABLE 로 엣지에 남는다.
  */
 @Slf4j
 @Component
@@ -34,6 +37,8 @@ public class S3ObjectStorage implements ObjectStorage {
     private final S3Presigner presigner;
 
     private volatile boolean bucketReady;
+    /** presign 실패 WARN 의 마지막 시각(ms) — 피드 한 번에 항목 수만큼 실패하므로 분당 1줄로 줄인다. */
+    private final AtomicLong lastPresignWarn = new AtomicLong();
 
     @EventListener(ApplicationReadyEvent.class)
     void warmUp() {
@@ -41,7 +46,7 @@ public class S3ObjectStorage implements ObjectStorage {
             ensureBucket();
         } catch (ObjectStorageException e) {
             log.warn("object storage not reachable at startup ({}); clips will be retried by edge: {}",
-                    props.endpoint(), e.getCause().getMessage());
+                    where(), e.getCause() == null ? e.getMessage() : e.getCause().getMessage());
         }
     }
 
@@ -93,13 +98,27 @@ public class S3ObjectStorage implements ObjectStorage {
         }
     }
 
+    /**
+     * 서명은 로컬 계산이지만 자격 증명이 필요하다 — AWS 모드에서는 인스턴스 역할 자격 증명을 (처음·갱신 때) IMDS 에서 받는다. 역할이
+     * 없거나 IMDS 에 닿지 않으면(hop limit 1 등) 여기서 실패한다 → ObjectStorageException. 피드·프로필은 그 링크만 비우고 목록은
+     * 그대로 준다.
+     */
     @Override
     public String downloadUrl(String key) {
-        return presigner.presignGetObject(GetObjectPresignRequest.builder()
-                        .signatureDuration(props.downloadUrlTtl())
-                        .getObjectRequest(b -> b.bucket(props.bucket()).key(key))
-                        .build())
-                .url().toString();
+        try {
+            return presigner.presignGetObject(GetObjectPresignRequest.builder()
+                            .signatureDuration(props.downloadUrlTtl())
+                            .getObjectRequest(b -> b.bucket(props.bucket()).key(key))
+                            .build())
+                    .url().toString();
+        } catch (SdkException e) {
+            long now = System.currentTimeMillis();
+            long last = lastPresignWarn.get();
+            if (now - last >= 60_000 && lastPresignWarn.compareAndSet(last, now)) {
+                log.warn("cannot sign object storage links ({}): {}", where(), e.getMessage());
+            }
+            throw new ObjectStorageException("presign failed", e);
+        }
     }
 
     private PutObjectRequest request(String key, String contentType) {
@@ -118,14 +137,25 @@ public class S3ObjectStorage implements ObjectStorage {
             try {
                 s3.headBucket(b -> b.bucket(props.bucket()));
             } catch (NoSuchBucketException e) {
+                if (props.awsRegionalEndpoint()) {
+                    throw new ObjectStorageException("bucket does not exist: " + props.bucket()
+                            + " (AWS S3 buckets are created at deployment, not by the server)", e);
+                }
                 s3.createBucket(b -> b.bucket(props.bucket()));
                 log.info("created bucket '{}'", props.bucket());
             }
             bucketReady = true;
         } catch (BucketAlreadyOwnedByYouException e) {
             bucketReady = true;   // 동시에 다른 요청이 먼저 만듦
+        } catch (ObjectStorageException e) {
+            throw e;
         } catch (SdkException e) {
             throw new ObjectStorageException("bucket check failed: " + props.bucket(), e);
         }
+    }
+
+    /** 로그용 스토리지 위치(비밀값 없음). */
+    private String where() {
+        return props.awsRegionalEndpoint() ? "AWS S3 " + props.region() : String.valueOf(props.endpoint());
     }
 }
