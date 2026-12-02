@@ -75,6 +75,7 @@ python3 eval/rag/export_events.py --since 2026-12-05T00:00:00+09:00 --all-types
 
 서버를 **평가 모드**(`RAG_EVAL_MODE=true`)로 띄우고 평가 전용 사용자로 로그인한다. 자격 증명은 환경 변수
 `EVAL_USERNAME`/`EVAL_PASSWORD`, `--credentials <파일>`(첫 줄 사용자 이름, 둘째 줄 비밀번호), 둘 다 없으면 입력받는다.
+자격 증명 파일과 `--out` 은 레포 밖이나 `.local/`(git 제외) 아래에 둔다 — 결과 CSV 에는 이벤트 설명(등록 이름 포함)이 들어간다.
 
 ```bash
 python3 eval/rag/check_queries.py --strict                        # 관문
@@ -111,5 +112,11 @@ python3 eval/rag/calibrate.py eval/rag/results/dev-cal                     # →
   운영 서버 응답에는 `debug` 필드 자체가 없다. 필터만 질의는 null(임계 미적용), 의미 검색 후보가 없으면 `{}`.
 - 서버와 같은 판정식(1위의 신호별 cosine 중 하나라도 임계 이상이면 표시, 시간·사람 조건이 있으면 τ′)으로 임계 조합을 오프라인 대입해,
   hit@3 손실 ≤ 3%p(`--max-loss`) 안에서 정답 없음 정확도가 가장 높은 τ·τ′ 를 고른다(손실 예산은 τ·τ′ 가 나눠 쓴다).
-- dev 결과만 받는다(다른 split 이면 거부). 서버 임계가 켜진 채 돌린 결과(1위가 있는데 noMatch)도 거부한다 — 판정 전 순위를 모르므로.
+- 입력은 `full` 열만 — 운영 임계를 정하므로 운영과 같은 검색이어야 한다(절제 열은 판정 조건이 다르다: `filters` 는 항상 τ,
+  `text`·`frame`·`person` 은 조건 없음).
+- 후보 임계는 이웃한 관측 cosine 사이 구간의 **중점**(넷째 자리) — 같은 판정을 내는 구간에서 가운데를 골라, dev 에서 겨우 통과한
+  정답이 test 에서 살짝 낮게 나와도 덜 떨어지게. 최댓값과 1 사이 중점("그 신호로는 통과 없음")과 −1(끔)도 후보.
+- 거부하는 입력(보정이 조용히 틀어지지 않게): dev 가 아님 · 실패한 질의가 있음 · 서버 임계가 켜진 채 돌림(1위가 있는데 noMatch —
+  판정 전 순위를 모름) · **CLIP degrade**(`debug.signals` 가 text·frame·person 전부가 아님 — 이미지 신호 없이 잰 cosine 이
+  섞이면 frame·person 임계가 틀어진다). `run_eval` 은 400(평가 모드 아님)·401(로그인 만료·서버 재시작)이면 바로 멈춘다.
 - 나온 값은 `application.properties` 의 `spatialcam.rag.threshold.*` 기본값으로(6-4 S6), 그 뒤 test 로 보고.

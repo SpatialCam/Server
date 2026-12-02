@@ -67,8 +67,9 @@ def episode_keys(args, cameras: set[str]) -> dict[str, str] | None:
     in_list = ",".join("'" + c.replace("'", "''") + "'" for c in sorted(cameras))
     sql = ("select e.event_id, case when e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> '' "
            "then e.payload ->> 'episode_id' else e.event_id end from events e where e.camera_id in (" + in_list + ")")
-    cmd = ["docker", "exec", args.pg_container, "psql", "-U", args.pg_user, "-d", args.pg_db, "-tA", "-F", "\t",
-           "-c", sql]
+    # 읽기 전용 트랜잭션으로만(PGOPTIONS) — 이 스크립트가 DB 를 바꿀 일은 없고, 잘못 고친 SQL 이 쓰기를 하지 못하게
+    cmd = ["docker", "exec", "-e", "PGOPTIONS=-c default_transaction_read_only=on", args.pg_container, "psql",
+           "-U", args.pg_user, "-d", args.pg_db, "-tA", "-F", "\t", "-c", sql]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:

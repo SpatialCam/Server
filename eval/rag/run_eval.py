@@ -42,7 +42,7 @@ COLUMNS: dict[str, dict | None] = {
 TABLE = list(COLUMNS)
 FIELDS = ["id", "split", "category", "status", "no_match_response", "rank", "hit3", "rr10", "latency_ms",
           "top_episode_keys", "top1_matched_by", "interp_from", "interp_to", "interp_hours", "interp_people",
-          "interp_text", "top_cosines"]
+          "interp_text", "top_cosines", "signals"]
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -84,6 +84,8 @@ def run_query(client: evalclient.Client, q: dict, ablation: dict | None) -> dict
         # 평가 모드 응답의 debug.topCosines(임계 판정 전 1위의 신호별 cosine) — calibrate.py 의 입력.
         # 빈칸 = 임계가 적용되지 않은 질의(필터만 등), {} = 의미 검색 후보 없음
         "top_cosines": top_cosines(res),
+        # debug.signals: 실제로 물은 신호(JSON 배열). CLIP 이 실패·지연되면 ["text"] — calibrate 가 그런 질의를 거부한다
+        "signals": debug_signals(res),
     })
     return row
 
@@ -93,6 +95,13 @@ def top_cosines(res: dict | None) -> str:
     if not debug or debug.get("topCosines") is None:
         return ""
     return json.dumps(debug["topCosines"], sort_keys=True)
+
+
+def debug_signals(res: dict | None) -> str:
+    debug = (res or {}).get("debug")
+    if not debug or debug.get("signals") is None:
+        return ""
+    return json.dumps(debug["signals"])
 
 
 def summarize(rows: list[dict], queries: dict[str, dict]) -> dict:
@@ -201,6 +210,10 @@ def main() -> int:
             row = run_query(client, q, COLUMNS[name])
             if row["status"] == 400:
                 print(f"ERROR {q['id']}: HTTP 400 — is the server in evaluation mode (spatialcam.rag.eval-mode=true)?",
+                      file=sys.stderr)
+                return 1
+            if row["status"] == 401:   # 토큰 만료·서버 재시작(키 재생성) — 이후 질의가 전부 실패로 기록되기 전에 멈춘다
+                print(f"ERROR {q['id']}: HTTP 401 — the login expired or the server restarted; run again",
                       file=sys.stderr)
                 return 1
             rows.append(row)

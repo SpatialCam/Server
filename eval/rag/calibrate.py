@@ -7,10 +7,21 @@
 시간·사람 조건이 있는 질의(interpreted 의 from/hours/people 중 하나)는 완화 임계 τ′, 없으면 τ. 필터만 질의는 임계가 없다.
 입력 cosine 은 평가 모드 응답의 debug.topCosines(임계 판정 전 값) — run_eval 이 CSV 의 top_cosines 열에 남긴다.
 
+입력은 full 열(full.csv)만이다 — 운영 임계를 정하는 것이므로 운영과 같은 검색이어야 한다. 절제 열은 판정 조건이 다르다
+(filters 열은 τ′ 를 끈 채 항상 τ, text·frame·person 열은 필터를 꺼 조건이 없다).
+입력 검사(하나라도 걸리면 거부 — 보정 결과가 조용히 틀어지는 것을 막는다):
+- split 이 dev 가 아님(--allow-split 로 무시), summary.json 에 실패한 질의가 있음(재실행).
+- 서버 임계가 켜진 채 돌림(1위가 있는데 noMatch).
+- CLIP degrade: 의미 검색 질의의 debug.signals 가 text·frame·person 전부가 아님 — 이미지 신호 없이 잰 cosine 이 섞이면
+  frame·person 임계가 실제보다 느슨하게 나온다. 임베딩 서비스를 안정시키고 재실행.
+
 고르는 규칙: hit@3 손실(임계 없음 대비, 정답 있는 질의 전체 기준)이 --max-loss(기본 3%p) 이하인 τ·τ′ 조합 중
 정답 없음 정확도가 가장 높은 것 → 같으면 잘못된 정답 없음이 적은 것 → 같으면 임계가 낮은(덜 엄격한) 것.
 τ 와 τ′ 는 손실 예산을 나눠 쓰도록 함께 고른다(따로 고르면 합친 손실이 예산을 넘을 수 있다).
-후보 임계는 dev 에서 관측된 cosine 값(넷째 자리 내림)과 −1(그 신호 끔) — 판정이 바뀌는 지점은 그 값들뿐이다.
+후보 임계: 판정은 관측된 cosine 값 사이에서만 바뀐다. 이웃한 두 관측값 (a, b] 사이의 임계는 모두 같은 판정이므로 구간마다 하나,
+**구간의 중점**(넷째 자리 반올림 — 구간 밖으로 나가면 반올림하지 않은 값)을 후보로 쓴다. 가장 엄격한 끝(b)을 고르면 dev 에서
+겨우 통과한 정답이 test 에서는 살짝 낮게 나와 떨어지기 쉽다. 여기에 최댓값과 1 사이의 중점("그 신호로는 통과 없음"),
+−1(그 신호 끔 — 최솟값 아래 구간과 같은 판정)을 더한다.
 
 dev 로만 보정한다(README "dev 로만 조정, test 로만 보고") — 다른 split 의 결과면 거부한다(--allow-split 로 무시).
 """
@@ -32,10 +43,31 @@ from check_queries import check  # noqa: E402
 
 SIGNALS = ("text", "frame", "person")
 OFF = -1.0
+COLUMN = "full"
 
 
-def floor4(v: float) -> float:
-    return math.floor(v * 10_000) / 10_000
+def between(lo: float, hi: float) -> float:
+    """lo < t <= hi 인 임계 하나 — 중점을 넷째 자리로 반올림, 구간 밖으로 나가면 반올림하지 않은 중점(그래도 안 되면 hi)."""
+    mid = (lo + hi) / 2
+    short = round(mid, 4)
+    if lo < short <= hi:
+        return short
+    return mid if lo < mid <= hi else hi
+
+
+def candidates(values: list[float]) -> list[float]:
+    seen = sorted(set(values))
+    out = {OFF}
+    out.update(between(lo, hi) for lo, hi in zip(seen, seen[1:]))
+    if seen and seen[-1] < 1.0:
+        out.add(between(seen[-1], 1.0))
+    return sorted(out)
+
+
+def fmt_tau(t: float) -> str:
+    """properties 에 쓸 값 — 짧게 쓰되 다시 읽었을 때 같은 double 이 되게."""
+    short = f"{t:g}"
+    return short if float(short) == t else repr(t)
 
 
 def passes(top: dict[str, float], tau: tuple[float, float, float]) -> bool:
@@ -46,17 +78,25 @@ def relaxed(row: dict) -> bool:
     return bool(row["interp_from"] or row["interp_hours"] or row["interp_people"])
 
 
-def load(results: Path, column: str, queries_path: Path, allow_split: bool) -> list[dict]:
+def load(results: Path, queries_path: Path, allow_split: bool) -> list[dict]:
     summary = json.loads((results / "summary.json").read_text(encoding="utf-8"))
     if summary.get("split") != "dev" and not allow_split:
         raise SystemExit(f"results are split={summary.get('split')}: calibrate on dev only (or --allow-split)")
+    column = (summary.get("columns") or {}).get(COLUMN)
+    if column is None:
+        raise SystemExit(f"no {COLUMN} column in the results — run run_eval.py with --columns {COLUMN} (the default)")
+    if column.get("failed"):
+        raise SystemExit(f"{len(column['failed'])} queries failed ({', '.join(column['failed'])}): run the dev set again")
     errors, queries = check(yaml.safe_load(queries_path.read_text(encoding="utf-8")))
     if errors:
         raise SystemExit("queries.yaml is invalid — run check_queries.py")
     by_id = {q["id"]: q for q in queries}
     rows = []
-    with (results / f"{column}.csv").open(encoding="utf-8") as f:
-        for row in csv.DictReader(f):
+    with (results / f"{COLUMN}.csv").open(encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if "signals" not in (reader.fieldnames or []):
+            raise SystemExit("no signals column in the results — run them again with the current run_eval.py")
+        for row in reader:
             q = by_id.get(row["id"])
             if q is None:
                 raise SystemExit(f"{row['id']} is not in {queries_path}")
@@ -64,6 +104,7 @@ def load(results: Path, column: str, queries_path: Path, allow_split: bool) -> l
             row["no_match"] = q["category"] == "no_match"
             row["hit3"] = int(row["hit3"])
             row["top"] = json.loads(row["top_cosines"]) if row["top_cosines"] else None
+            row["queried"] = json.loads(row["signals"]) if row["signals"] else None
             rows.append(row)
     if not any(r["top"] for r in rows):
         raise SystemExit("no top_cosines in the results — run run_eval.py against a server in evaluation mode")
@@ -71,21 +112,22 @@ def load(results: Path, column: str, queries_path: Path, allow_split: bool) -> l
     if stale:
         raise SystemExit("the server answered no match although it had a top result "
                          f"({', '.join(stale)}): run the dev set with thresholds off (-1, the default)")
+    # 사람 조건에 맞는 이벤트가 없어 아무것도 묻지 않은 질의는 [] — 그 외 의미 검색은 세 신호를 모두 물었어야 한다
+    degraded = [r["id"] for r in rows if r["top"] is not None and r["queried"] and r["queried"] != list(SIGNALS)]
+    if degraded:
+        raise SystemExit(f"image signals were not queried for {', '.join(degraded)} (CLIP failed or was slow): "
+                         "check the embedding service and run the dev set again")
     return rows
 
 
 def frontier(rows: list[dict]) -> dict[int, tuple]:
     """한 묶음(τ 또는 τ′ 대상 질의)에서 손실 k(놓치게 되는 hit 수)마다 가장 좋은 (정답 없음 맞춘 수, -잘못된 정답 없음, -임계 합, 임계)."""
     semantic = [r for r in rows if r["top"]]
-    candidates = []
+    candidates_by_signal = []
     for s in SIGNALS:
-        seen = {floor4(r["top"][s]) for r in semantic if s in r["top"]}
-        # 관측값 v 를 임계로 쓰면 v 이상이 통과(포함). (v_i, v_i+1] 사이 임계는 v_i+1 과 같은 판정이라 관측값이면 충분하고,
-        # 최댓값 바로 위(+0.0001, 상한 1)를 더해 "이 신호로는 아무것도 통과 못 함" 도 고를 수 있게 한다
-        above = {min(1.0, round(max(seen) + 0.0001, 4))} if seen else set()
-        candidates.append(sorted(seen | above | {OFF}))
+        candidates_by_signal.append(candidates([r["top"][s] for r in semantic if s in r["top"]]))
     best: dict[int, tuple] = {}
-    for tau in itertools.product(*candidates):
+    for tau in itertools.product(*candidates_by_signal):
         loss = nm_ok = false_nm = 0
         for r in semantic:
             ok = passes(r["top"], tau)
@@ -132,19 +174,18 @@ def metrics(rows: list[dict], tau, tau_relaxed) -> dict:
 
 
 def props(prefix: str, tau) -> list[str]:
-    return [f"spatialcam.rag.threshold.{prefix}{s}={t:g}" for s, t in zip(SIGNALS, tau)]
+    return [f"spatialcam.rag.threshold.{prefix}{s}={fmt_tau(t)}" for s, t in zip(SIGNALS, tau)]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("results", type=Path, help="run_eval.py 결과 폴더(dev, 임계 없이)")
-    ap.add_argument("--column", default="full", help="보정할 열의 CSV(기본 full — 운영과 같은 검색)")
     ap.add_argument("--queries", type=Path, default=Path(__file__).with_name("queries.yaml"))
     ap.add_argument("--max-loss", type=float, default=0.03, help="허용하는 hit@3 손실(비율, 기본 %(default)s = 3%%p)")
     ap.add_argument("--allow-split", action="store_true", help="dev 가 아닌 결과로도 계산(보고용 보정에는 쓰지 말 것)")
     args = ap.parse_args()
 
-    rows = load(args.results, args.column, args.queries, args.allow_split)
+    rows = load(args.results, args.queries, args.allow_split)
     answerable = sum(1 for r in rows if r["answerable"])
     if not answerable:
         raise SystemExit("no labelled answerable query in the results")
@@ -167,7 +208,7 @@ def main() -> int:
                     best_so_far = nm_ok
                     w.writerow([name, k, nm_ok, -neg_false, *t])
 
-    lines = [f"# 임계 보정 — {args.results} ({args.column}.csv)", "",
+    lines = [f"# 임계 보정 — {args.results} ({COLUMN}.csv)", "",
              f"정답 있는 질의 {answerable}문, 허용 손실 {args.max_loss:.0%}p → hit 최대 {budget}개까지 잃음. "
              f"τ 대상 {len(strict_rows)}문 · τ′ 대상 {len(relaxed_rows)}문(시간·사람 조건).", "",
              "| | hit@3 | 정답 없음 정확도 | 잘못된 정답 없음 |", "|---|---|---|---|",
@@ -176,8 +217,9 @@ def main() -> int:
              "application.properties (−1 = 그 신호로는 항상 통과):", "", "```properties",
              *props("", tau), *props("relaxed.", tau_relaxed), "```", "",
              "손실별 최선(곡선): frontier.csv — group, 잃는 hit 수, 맞춘 정답 없음 수, 잘못된 정답 없음 수, 임계."]
-    if any(t == OFF for t in tau) and any(t != OFF for t in tau):
-        lines += ["", "주의: τ 에 −1 과 값이 섞였다 — −1 인 신호가 1위에 나오면 항상 통과한다(서버가 기동 시 WARN)."]
+    for name, t in (("τ", tau), ("τ′", tau_relaxed)):
+        if any(v == OFF for v in t) and any(v != OFF for v in t):
+            lines += ["", f"주의: {name} 에 −1 과 값이 섞였다 — −1 인 신호가 1위에 나오면 항상 통과한다(서버가 기동 시 WARN)."]
     (args.results / "calibration.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[4:8]))
     print("\n".join(props("", tau) + props("relaxed.", tau_relaxed)))

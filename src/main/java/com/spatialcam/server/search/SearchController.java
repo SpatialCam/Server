@@ -91,8 +91,10 @@ public class SearchController {
      *
      * @param topCosines 임계 판정 <b>전</b> 1위 결과의 신호별 cosine({"text": 0.83, "frame": 0.27}). 의미 검색을 했는데 후보가 없으면
      *                   빈 객체, 의미 검색을 하지 않은 질의(필터만 등 — 임계가 적용되지 않음)는 null
+     * @param signals    실제로 물은 신호(["text","frame","person"]). CLIP 질의가 실패하거나 늦으면 ["text"] — 보정 입력에서 그런
+     *                   질의를 걸러내는 데 쓴다. 사람 조건에 맞는 이벤트가 없어 묻지 않았으면 [], 의미 검색을 하지 않았으면 null
      */
-    public record Debug(Map<String, Double> topCosines) {
+    public record Debug(Map<String, Double> topCosines, List<String> signals) {
     }
 
     /**
@@ -128,7 +130,7 @@ public class SearchController {
                 r.noMatch(),
                 r.items().stream().map(i -> new SearchItem(EventView.from(i.event()), i.score(), i.matchedBy(),
                         i.episodeKey())).toList(),
-                search.evalMode() ? new Debug(r.topCosines()) : null);
+                search.evalMode() ? new Debug(r.topCosines(), r.signals()) : null);
     }
 
     @ExceptionHandler(SearchUnavailableException.class)

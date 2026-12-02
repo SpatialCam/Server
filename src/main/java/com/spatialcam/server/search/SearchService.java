@@ -110,7 +110,8 @@ public class SearchService {
             }
             List<String> signals = ALL_SIGNALS;
             if (a.signals() != null) {
-                if (a.signals().isEmpty() || !a.signals().stream().allMatch(ALL_SIGNALS::contains)) {
+                // List.of(...).contains(null) 은 NPE — {"signals":[null]} 도 400 이 되게 null 을 먼저 거른다
+                if (a.signals().isEmpty() || !a.signals().stream().allMatch(s -> s != null && ALL_SIGNALS.contains(s))) {
                     throw new InvalidRequestException("ablation.signals must be a non-empty subset of " + ALL_SIGNALS);
                 }
                 if (!a.signals().contains(QdrantClient.TEXT)) {
@@ -190,13 +191,16 @@ public class SearchService {
      * @param topCosines 평가용(응답에는 eval-mode 일 때만 실린다): 임계 판정 <b>전</b> 1위 결과의 신호별 원래 cosine — 실제로 물은
      *                   신호 중 그 결과가 나온 것만. 임계 τ/τ′ 를 dev 세트로 오프라인 보정하는 입력(6-4 T2). 의미 검색을 했는데 후보가
      *                   없으면 빈 맵, 의미 검색을 하지 않은 질의(필터만·카메라 없음·조건 없음)는 null(임계가 적용되지 않음)
+     * @param signals    평가용(topCosines 와 같이): 실제로 Qdrant 에 물은 신호(text 먼저). CLIP 질의가 실패하거나 늦으면 text 만 —
+     *                   보정 스크립트가 이것으로 degrade 된 질의를 입력에서 걸러낸다. 사람 조건에 맞는 이벤트가 없어 묻지 않았으면
+     *                   빈 목록, 의미 검색을 하지 않은 질의는 null
      */
     public record Result(ParsedQuery parsed, boolean noMatch, List<Item> items, Interpretation.Source source,
-                         Map<String, Double> topCosines) {
+                         Map<String, Double> topCosines, List<String> signals) {
     }
 
-    /** 의미 검색 결과 + 임계 판정 전 1위의 신호별 cosine(후보가 없으면 빈 맵). */
-    private record Semantic(List<Item> items, Map<String, Double> topCosines) {
+    /** 의미 검색 결과 + 임계 판정 전 1위의 신호별 cosine(후보가 없으면 빈 맵) + 실제로 물은 신호. */
+    private record Semantic(List<Item> items, Map<String, Double> topCosines, List<String> signals) {
     }
 
     /**
@@ -350,6 +354,7 @@ public class SearchService {
                 byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of())));
         List<Item> items;
         Map<String, Double> topCosines = null;
+        List<String> queried = null;
         if (cameras.isEmpty() || (effective.filterOnly() && !effective.hasTimeCondition() && !effective.hasPeople())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
         } else if (effective.filterOnly()) {
@@ -359,6 +364,7 @@ public class SearchService {
             Semantic semantic = semantic(ownerId, cameras, effective, people, started, options, stages);
             items = semantic.items();
             topCosines = semantic.topCosines();
+            queried = semantic.signals();
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
@@ -367,7 +373,7 @@ public class SearchService {
                 parsed.people().size(), !effective.filterOnly(), cameras.size(), items.size(),
                 indexer == null ? "none" : indexer.state(), options.label(), stages,
                 (System.nanoTime() - started) / 1_000_000);
-        return new Result(parsed, items.isEmpty(), items, interpretation.source(), topCosines);
+        return new Result(parsed, items.isEmpty(), items, interpretation.source(), topCosines, queried);
     }
 
     /** 파서와 같은 정규화(Unicode 공백 → 공백) 뒤에 비었는지·길이를 본다 — NBSP 만 있는 질의도 빈 질의다. */
@@ -427,7 +433,7 @@ public class SearchService {
             List<String> ids = store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
             stages.lap("people");
             if (ids.isEmpty()) {
-                return new Semantic(List.of(), Map.of());
+                return new Semantic(List.of(), Map.of(), List.of());
             }
             if (ids.size() > peopleMaxEvents) {
                 log.warn("search: people condition matched more than {} events, searching the newest {} only",
@@ -484,9 +490,9 @@ public class SearchService {
         Map<String, Double> top = items.isEmpty() ? Map.of() : cosines(names, signals, items.get(0).event().eventId());
         if (!items.isEmpty() && !threshold.passes(top)) {
             log.info("search: top result below the threshold, answering no match (relaxed={})", relaxed);
-            return new Semantic(List.of(), top);
+            return new Semantic(List.of(), top, names);
         }
-        return new Semantic(items, top);
+        return new Semantic(items, top, names);
     }
 
     /** 한 이벤트의 신호별 원래 cosine(그 신호에 나온 경우만). */

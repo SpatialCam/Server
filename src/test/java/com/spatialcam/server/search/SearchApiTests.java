@@ -847,8 +847,9 @@ class SearchApiTests {
         String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
         indexed(fall);
 
-        Map<String, Object> top = (Map<String, Object>) ((Map<String, Object>) search(alice,
-                Map.of("query", "강아지")).getBody().get("debug")).get("topCosines");
+        Map<String, Object> debug = (Map<String, Object>) search(alice, Map.of("query", "강아지")).getBody().get("debug");
+        Map<String, Object> top = (Map<String, Object>) debug.get("topCosines");
+        assertThat(debug).containsEntry("signals", List.of("text", "frame", "person"));
         assertThat(top).containsKey("text");
         assertThat(((Number) top.get("text")).doubleValue()).isBetween(-1.0, 1.0);
 
@@ -862,11 +863,13 @@ class SearchApiTests {
         }
 
         Map<String, Object> filterOnly = search(alice, Map.of("query", "어제", "referenceTime", REF)).getBody();
-        assertThat((Map<String, Object>) filterOnly.get("debug")).containsEntry("topCosines", null);
+        assertThat((Map<String, Object>) filterOnly.get("debug")).containsEntry("topCosines", null)
+                .containsEntry("signals", null);
 
         profile(camA, "할머니");                                                   // 이벤트 없는 사람 → 후보 없음
         Map<String, Object> nobody = search(alice, Map.of("query", "할머니 넘어진 사람")).getBody();
-        assertThat((Map<String, Object>) nobody.get("debug")).containsEntry("topCosines", Map.of());
+        assertThat((Map<String, Object>) nobody.get("debug")).containsEntry("topCosines", Map.of())
+                .containsEntry("signals", List.of());
     }
 
     /** 운영(평가 모드 아님)에서는 debug 필드 자체가 없다 — null 도 아님(운영 응답 모양 무변경). 앱의 JSON 설정으로 직렬화해 확인. */
@@ -875,8 +878,8 @@ class SearchApiTests {
         String production = json.writeValueAsString(new SearchController.SearchResponse("q", null, true, List.of(), null));
         assertThat(production).doesNotContain("debug");
         String evaluation = json.writeValueAsString(new SearchController.SearchResponse("q", null, true, List.of(),
-                new SearchController.Debug(Map.of("text", 0.5))));
-        assertThat(evaluation).contains("\"debug\":{\"topCosines\":{\"text\":0.5}}");
+                new SearchController.Debug(Map.of("text", 0.5), List.of("text"))));
+        assertThat(evaluation).contains("\"debug\":{\"topCosines\":{\"text\":0.5},\"signals\":[\"text\"]}");
     }
 
     /** 6-4 S2: 검색 로그의 구간별 소요 — 지나간 구간만 순서대로, 질의 원문 없음. */
@@ -913,7 +916,8 @@ class SearchApiTests {
     void invalidAblationsAre400() {
         String secret = "비밀스러운 검색어";
         for (Object ablation : List.<Object>of(Map.of("signals", List.of()), Map.of("signals", List.of("frame")),
-                Map.of("signals", List.of("text", "colour")), Map.of("signals", "text"), "text")) {
+                Map.of("signals", List.of("text", "colour")), Map.of("signals", "text"), "text",
+                Map.of("signals", java.util.Arrays.asList("text", null)))) {
             ResponseEntity<Map> res = search(alice, Map.of("query", secret, "ablation", ablation));
             assertThat(res.getStatusCode().value()).as(String.valueOf(ablation)).isEqualTo(400);
             assertThat(String.valueOf(res.getBody())).doesNotContain(secret);
@@ -934,6 +938,8 @@ class SearchApiTests {
             List<Map<String, Object>> items = (List<Map<String, Object>>) res.getBody().get("items");
             assertThat(items).singleElement().satisfies(i -> assertThat(i).containsEntry("eventId", pictured)
                     .containsEntry("matchedBy", List.of("text")));
+            // 평가 응답이 degrade 를 드러낸다 — 보정 스크립트가 이 질의를 입력에서 거른다
+            assertThat((Map<String, Object>) res.getBody().get("debug")).containsEntry("signals", List.of("text"));
             assertThat(output).contains("image search signals unavailable").doesNotContain("넘어진");
         } finally {
             embedder.clipDown = null;
