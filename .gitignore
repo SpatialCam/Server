@@ -35,3 +35,7 @@ out/
 
 ### VS Code ###
 .vscode/
+
+### RAG evaluation output (event descriptions may contain registered names) ###
+eval/rag/results/
+__pycache__/

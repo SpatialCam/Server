@@ -1,7 +1,7 @@
-# RAG 평가 세트
+# RAG 평가 세트와 도구
 
-자연어 검색(REQ-03)의 정확도 평가용 질의 목록. 설계: Docs `design/server/rag_design.md` 13절.
-지표(hit@3 = SRS 4.6 "Top-3 포함 확률", MRR@10, 정답 없음 판정 정확도)는 평가 도구(`tools/rag-eval/`, 6-4)가 계산한다.
+자연어 검색(REQ-03)의 정확도 평가용 질의 목록과 스크립트. 설계: Docs `design/server/rag_design.md` 13절.
+지표(hit@3 = SRS 4.6 "Top-3 포함 확률", MRR@10, 정답 없음 판정 정확도, 지연)는 `run_eval.py` 가 계산한다(아래 "평가 실행").
 
 ## 형식 (`queries.yaml`)
 
@@ -44,12 +44,11 @@ queries:
 
 - **값 정하기**: 코퍼스 재생 일정(13.3절 4)을 기준으로 정한다. 예: 세트 B 를 2026-12-08(화) 19:00 에 재생했다면
   "어제 저녁" 질의의 `reference_time` 은 2026-12-09 의 아무 시각. 상대 날짜가 없는 질의도 값을 넣는다(평가 도구가 항상 같은 방식으로 호출하게).
-- **서버 쪽 (6-1 에서 구현, 지금은 형식만)**: 검색 요청에 기준 시각을 실어 보내면, **비운영 프로필에서만 켜지는 설정**
-  (`spatialcam.search.debug-reference-time=true`, 절제용 `spatialcam.search.debug-signals` 와 같은 방식)이 켜져 있을 때만
-  QueryParser 가 그 시각을 "지금"으로 쓴다. 설정이 꺼진 서버(운영)는 이 값을 받지 않는다(조용히 무시하지 않고 400) —
-  사용자가 시간을 조작해 다른 기간을 보는 경로가 운영에 생기지 않게. 요청 필드 이름·응답 `interpreted` 표시는 6-1 에서 확정.
-- 평가 도구(`tools/rag-eval/`)는 `reference_time` 을 그대로 실어 보내고, 응답 `interpreted` 의 from/to 가 기대 범위인지도 같이 기록한다
-  (파서 오류와 검색 오류를 분리해서 보려고).
+- **서버 쪽**: `POST /api/search` 요청의 `referenceTime`(ISO 8601, 오프셋 필수)을 **평가 모드 서버**
+  (`spatialcam.rag.eval-mode=true`, 환경 변수 `RAG_EVAL_MODE=true`)만 받아 "지금"으로 쓴다. 평가 모드가 아닌 서버(운영)는 이 값을
+  받지 않는다(조용히 무시하지 않고 400) — 사용자가 시간을 조작해 다른 기간을 보는 경로가 운영에 생기지 않게(rag_design 2절 18번).
+- `run_eval.py` 는 `reference_time` 을 그대로 실어 보내고, 응답 `interpreted`(from/to/hours/people/text)를 질의별 CSV 에 같이
+  기록한다(파서 오류와 검색 오류를 분리해서 보려고).
 
 ## 검사
 
@@ -58,3 +57,45 @@ pip install pyyaml
 python3 eval/rag/check_queries.py            # 형식 검사 + split×category 집계, 라벨 누락은 경고
 python3 eval/rag/check_queries.py --strict   # 평가 직전: 라벨·reference_time 누락, 50문 미만, split 별 no_match 없음도 실패
 ```
+
+## 라벨링용 이벤트 목록 (`export_events.py`)
+
+```bash
+python3 eval/rag/export_events.py --t0 2026-12-05T19:00:00+09:00     # T0 = 재생 시작 시각 → t_minus_t0_s 열
+python3 eval/rag/export_events.py --since 2026-12-05T00:00:00+09:00 --all-types
+```
+
+- 평가 사용자의 이벤트(기본: 검색 대상 FALL·LOITERING·TRANSIT)를 시간순 CSV 로: `event_id`, **`episode_key`**(정답 단위),
+  종류, KST 시각, T0 기준 경과 초, 설명, 대표 프레임(`keyframe_url`)·클립·사진 링크.
+- 이벤트·링크는 API(`GET /api/events`)로, episode_key 는 Postgres(`docker exec <컨테이너> psql`, `--pg-*` 로 바꿈)에서 읽는다.
+  psql 을 못 부르면 Loitering 의 episode_key 는 빈칸 — STARTED·ENDED 를 손으로 묶는다.
+- 링크는 기한이 있는 presigned URL 이다(만료되면 다시 뽑는다). 설명에 등록 이름이 들어 있을 수 있어 결과는 `eval/rag/results/`(git 제외)에 둔다.
+
+## 평가 실행 (`run_eval.py`)
+
+서버를 **평가 모드**(`RAG_EVAL_MODE=true`)로 띄우고 평가 전용 사용자로 로그인한다. 자격 증명은 환경 변수
+`EVAL_USERNAME`/`EVAL_PASSWORD`, `--credentials <파일>`(첫 줄 사용자 이름, 둘째 줄 비밀번호), 둘 다 없으면 입력받는다.
+
+```bash
+python3 eval/rag/check_queries.py --strict                        # 관문
+python3 eval/rag/run_eval.py --split dev                          # 운영과 같은 검색 한 열(full)
+python3 eval/rag/run_eval.py --split test --columns table         # 절제 표 전체
+```
+
+- **절제 표의 열**(rag_design 13.2): 요청의 평가 전용 `ablation` 필드로 고른다 — 재기동 없이 한 실행에서 모든 열.
+  평가 모드가 아닌 서버는 `ablation` 도 400.
+
+  | 열 | 신호 | 시간·사람 필터 | 완화 임계 τ′ |
+  |---|---|---|---|
+  | `text` | text | 끔 — 검색어 전체를 임베딩(해석기 없는 기준선) | 끔 |
+  | `frame` | text + frame | 끔 | 끔 |
+  | `person` | text + frame + person | 끔 | 끔 |
+  | `filters` | 셋 다 | 켬 | 끔 |
+  | `full` | 셋 다 | 켬 | 켬 — 운영과 같음(ablation 을 싣지 않음) |
+
+- 결과: `eval/rag/results/<시각>/` 에 열마다 `<열>.csv`(질의별: 순위·hit@3·RR@10·지연·상위 episode_key·해석),
+  `summary.md`(보고서용 표 + 범주별), `summary.json`.
+- 지표: hit@3·MRR@10 은 정답이 있는 질의만, 서버가 noMatch 로 답하면 놓친 것. 정답 없음 정확도 = no_match 질의 중 noMatch 비율,
+  잘못된 정답 없음 = 정답이 있는 질의 중 noMatch 비율. 지연은 클라이언트가 잰 순차 요청의 p50/p95(동시 부하는 k6).
+  라벨 없는 질의는 지표에서 빼고 목록만 적는다.
+- 서버 쪽 구간별 지연(파싱·임베딩·Qdrant·표시)은 서버 INFO 로그 `search: ... stages=names:…,parse:…,embed:…` 에 있다(원문 없음).
