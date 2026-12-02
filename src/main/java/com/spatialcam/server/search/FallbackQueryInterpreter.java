@@ -3,6 +3,7 @@ package com.spatialcam.server.search;
 import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
@@ -16,7 +17,9 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>통과한 primary 결과는 정규화(V3·V5)를 적용해 출처 그대로 돌려준다.</li>
  *   <li>timeout 은 primary 가 자기 I/O 에 걸고(동기 호출), 여기서는 예외를 TIMEOUT / ERROR 로 <b>분류만</b> 한다.</li>
- *   <li>fallback 결과도 검사한다 — 어기면(규칙 버그) 규칙 id 만 WARN 하고 그대로 쓴다(더 물러설 곳이 없고, 지금보다 나빠지지 않게).</li>
+ *   <li>primary 가 null 을 돌려주거나 검증기가 그 결과에서 던지면 INVALID 로 본다 — 검색을 500 으로 만들지 않는다.</li>
+ *   <li>fallback 결과도 검사한다 — 어기면(규칙 버그) 규칙 id 만 WARN 하고 그대로 쓴다(더 물러설 곳이 없고, 지금보다 나빠지지 않게).
+ *       WARN 은 fallback 결과가 다시 통과할 때까지 1회.</li>
  *   <li>로그: 연속 실패의 첫 번째만 WARN(사유·예외 클래스 또는 규칙 id), 회복 시 INFO 1회(횟수) — SearchService 의 CLIP 실패와 같은
  *       방식. 질의·이름·예외 메시지(원문이 들어갈 수 있다)는 남기지 않는다(12절).</li>
  *   <li>운영에는 아직 조립하지 않는다(빈 아님) — LLM 해석기를 붙일 때 설정으로 {@code Fallback(llm, rule)} 를 만든다.</li>
@@ -25,11 +28,14 @@ import org.slf4j.LoggerFactory;
 public class FallbackQueryInterpreter implements QueryInterpreter {
 
     private static final Logger log = LoggerFactory.getLogger(FallbackQueryInterpreter.class);
+    static final int MAX_CAUSE_DEPTH = 16;
 
     private final QueryInterpreter primary;
     private final QueryInterpreter fallback;
     private final InterpretationValidator validator;
     private final AtomicInteger failures = new AtomicInteger();
+    /** fallback 결과가 불변식을 어긴다는 WARN 을 이미 남겼나 — 규칙 버그는 같은 질의마다 되풀이되므로 fallback 이 다시 통과할 때까지 1회. */
+    private final AtomicBoolean brokenFallbackWarned = new AtomicBoolean();
 
     public FallbackQueryInterpreter(QueryInterpreter primary, QueryInterpreter fallback, InterpretationValidator validator) {
         this.primary = primary;
@@ -47,7 +53,15 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
                     : Interpretation.FallbackReason.ERROR;
             return fallBack(ctx, reason, e.getClass().getSimpleName());
         }
-        InterpretationValidator.Result checked = validator.validate(ctx, result);
+        if (result == null) {   // 계약 위반 — 검색을 500 으로 만들지 않고 쓸 수 없는 결과로 본다
+            return fallBack(ctx, Interpretation.FallbackReason.INVALID, "null");
+        }
+        InterpretationValidator.Result checked;
+        try {
+            checked = validator.validate(ctx, result);
+        } catch (RuntimeException e) {   // 검사도 못 할 결과 = 쓸 수 없는 결과
+            return fallBack(ctx, Interpretation.FallbackReason.INVALID, e.getClass().getSimpleName());
+        }
         if (!checked.valid()) {
             return fallBack(ctx, Interpretation.FallbackReason.INVALID, checked.violations().toString());
         }
@@ -63,17 +77,35 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
             log.warn("query interpreter fell back to the rule parser: {} ({})", reason, detail);
         }
         Interpretation f = fallback.interpret(ctx);
-        InterpretationValidator.Result checked = validator.validate(ctx, f);
-        if (!checked.valid()) {
-            log.warn("fallback interpretation breaks {} - used as is", checked.violations());
+        InterpretationValidator.Result checked;
+        try {
+            checked = validator.validate(ctx, f);
+        } catch (RuntimeException e) {
+            checked = null;
+            if (brokenFallbackWarned.compareAndSet(false, true)) {
+                log.warn("fallback interpretation could not be validated ({}) - used as is", e.getClass().getSimpleName());
+            }
+        }
+        if (checked == null || !checked.valid()) {
+            if (checked != null && brokenFallbackWarned.compareAndSet(false, true)) {
+                log.warn("fallback interpretation breaks {} - used as is", checked.violations());
+            }
             return new Interpretation(f.parsed(), Interpretation.Source.FALLBACK, reason);
         }
+        brokenFallbackWarned.set(false);
         return new Interpretation(checked.normalized(), Interpretation.Source.FALLBACK, reason);
     }
 
-    /** 원인 사슬에 timeout 계열 예외가 있는가(HTTP 클라이언트·소켓·Future). */
+    /**
+     * 원인 사슬에 timeout 계열 예외가 있는가(HTTP 클라이언트·소켓·Future). 사슬은 {@value #MAX_CAUSE_DEPTH} 단계까지만 본다(순환·
+     * 비정상적으로 긴 사슬 방어).
+     * <p><b>LLM 구현 시 주의</b>: {@link RagHttp} 는 ResourceAccessException 을 원인 없이 {@link RagDependencyException}(Reason.IO)
+     * 으로 바꾼다 — 그대로 쓰면 timeout 이 모두 ERROR 로 분류된다. LLM 구현은 원인을 보존하거나, Reason 에 timeout 을 따로 두고
+     * 여기서 그것으로 분류할 것.
+     */
     static boolean isTimeout(Throwable e) {
-        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+        Throwable t = e;
+        for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause() == t ? null : t.getCause()) {
             if (t instanceof HttpTimeoutException || t instanceof SocketTimeoutException || t instanceof TimeoutException) {
                 return true;
             }

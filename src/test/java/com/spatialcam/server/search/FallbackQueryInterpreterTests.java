@@ -1,6 +1,9 @@
 package com.spatialcam.server.search;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
@@ -110,6 +113,67 @@ class FallbackQueryInterpreterTests {
                 ctx -> new ParsedQuery(null, null, allDay, "넘어진 영상", List.of()))).interpret(CTX);
         assertThat(result.source()).isEqualTo(Interpretation.Source.LLM);
         assertThat(result.parsed().hoursKst()).isNull();
+    }
+
+    /** 재검토 S1: null 은 계약 위반 — 검색을 500 으로 만들지 않고 INVALID 로 규칙 해석을 쓴다. */
+    @Test
+    void aNullAnswerFallsBackAsInvalid() {
+        QueryInterpreter nullLlm = ctx -> null;
+        Interpretation result = new FallbackQueryInterpreter(nullLlm, rule, new InterpretationValidator()).interpret(CTX);
+        assertThat(result.source()).isEqualTo(Interpretation.Source.FALLBACK);
+        assertThat(result.fallbackReason()).isEqualTo(Interpretation.FallbackReason.INVALID);
+        assertThat(result.parsed()).isEqualTo(ruleResult());
+    }
+
+    /** 재검토 S1: primary 결과를 검사하다 검증기가 던져도 500 이 아니라 INVALID — 검사도 못 할 결과는 쓸 수 없는 결과다. */
+    @Test
+    void aValidatorFailureOnTheModelAnswerFallsBackAsInvalid() {
+        InterpretationValidator real = new InterpretationValidator();
+        InterpretationValidator validator = mock(InterpretationValidator.class);
+        when(validator.validate(any(), any())).thenAnswer(inv -> {
+            Interpretation i = inv.getArgument(1);
+            if (i.source() == Interpretation.Source.LLM) {
+                throw new IllegalStateException("boom");
+            }
+            return real.validate(inv.getArgument(0), i);
+        });
+        ParsedQuery answer = new ParsedQuery(null, null, null, "넘어진 영상", List.of());
+        Interpretation result = new FallbackQueryInterpreter(new StubLlmQueryInterpreter(ctx -> answer), rule, validator)
+                .interpret(CTX);
+        assertThat(result.fallbackReason()).isEqualTo(Interpretation.FallbackReason.INVALID);
+        assertThat(result.parsed()).isEqualTo(ruleResult());
+    }
+
+    /**
+     * 재검토 S3: fallback(규칙) 결과가 불변식을 어기면(규칙 버그) 더 물러설 곳이 없으므로 그대로 쓴다 — WARN 은 규칙 id 만, fallback 이
+     * 다시 통과할 때까지 1회(같은 질의마다 되풀이되는 버그로 로그가 넘치지 않게).
+     */
+    @Test
+    void aBrokenFallbackIsUsedAsIsWithASingleWarning(CapturedOutput output) {
+        ParsedQuery broken = new ParsedQuery(null, null, null, "넘어진 영상", List.of("할머니"));   // 등록 안 된 이름(V4)
+        QueryInterpreter brokenRule = ctx -> Interpretation.rule(broken);
+        QueryInterpreter failingLlm = ctx -> {
+            throw new IllegalStateException("down");
+        };
+        FallbackQueryInterpreter fallback = new FallbackQueryInterpreter(failingLlm, brokenRule, new InterpretationValidator());
+        for (int i = 0; i < 3; i++) {
+            Interpretation result = fallback.interpret(CTX);
+            assertThat(result.source()).isEqualTo(Interpretation.Source.FALLBACK);
+            assertThat(result.fallbackReason()).isEqualTo(Interpretation.FallbackReason.ERROR);
+            assertThat(result.parsed()).isEqualTo(broken);
+        }
+        String out = output.getOut() + output.getErr();
+        assertThat(out.split("fallback interpretation breaks \\[V4_PEOPLE\\] - used as is", -1)).hasSize(2);
+        assertThat(out).doesNotContain("할머니").doesNotContain("넘어진");
+    }
+
+    /** 원인 사슬이 순환해도(자기 자신이 아닌 둘 사이) 끝난다 — 깊이 상한. */
+    @Test
+    void aCyclicCauseChainTerminates() {
+        RuntimeException a = new RuntimeException("a");
+        RuntimeException b = new RuntimeException("b", a);
+        a.initCause(b);
+        assertThat(FallbackQueryInterpreter.isTimeout(a)).isFalse();
     }
 
     /** 연속 실패는 첫 번째만 WARN, 회복 시 INFO 1회 — 로그에 질의·이름·예외 메시지가 없다. */

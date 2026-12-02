@@ -55,12 +55,13 @@ abstract class QueryInterpreterContract {
 
     abstract QueryInterpreter interpreter();
 
-    /** 평가 세트(eval/rag/queries.yaml)의 질의 — 파일이 있으면(레포 루트에서 실행). */
+    /**
+     * 평가 세트(eval/rag/queries.yaml)의 질의. 상대 경로는 Gradle 테스트의 작업 디렉터리 = 프로젝트 루트를 가정한다 — 다른 곳에서
+     * 실행하면 조용히 건너뛰지 않고 실패한다(코퍼스가 줄어든 채 통과하지 않게).
+     */
     static List<String> evalQueries() throws IOException {
         Path file = Path.of("eval", "rag", "queries.yaml");
-        if (!Files.exists(file)) {
-            return List.of();
-        }
+        assertThat(file).as("run from the project root (Gradle test working directory): %s", file.toAbsolutePath()).exists();
         List<String> out = new ArrayList<>();
         for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
             String t = line.strip();
