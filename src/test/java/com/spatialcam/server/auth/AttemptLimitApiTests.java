@@ -270,6 +270,22 @@ class AttemptLimitApiTests {
     }
 
     @Test
+    void controlCharactersInIdentifiersAreCountedFailuresNotServerErrors() {
+        // Postgres text 는 NUL 을 받지 않는다 — 조회 전에 걸러 "없는 계정·카메라" 와 같게 답하고 센다(검토 nit)
+        String ip = freshIp();
+        String nul = "ghost\u0000x";
+        for (int i = 0; i < 3; i++) {
+            assertThat(login(nul, PASSWORD, ip).getStatusCode().value()).isEqualTo(401);
+        }
+        assertThat(login(nul, PASSWORD, ip).getStatusCode().value()).isEqualTo(429);
+
+        String other = freshIp();
+        assertThat(recover("cam-\u0000x", "secret", other).getStatusCode().value()).isEqualTo(400);
+        assertThat(claim(token(username), "cam-\u0000x", "secret", other).getStatusCode().value()).isEqualTo(400);
+        assertThat(login("tab\tname", PASSWORD, other).getStatusCode().value()).isEqualTo(401);
+    }
+
+    @Test
     void onlyLoopbackPeersAreTrustedForForwardedAddresses() {
         // 검토 S2: Tomcat 기본값(사설 대역 전체)이 아니라 loopback 만 — 배포에서는 TRUSTED_PROXIES 로 nginx 쪽 주소를 준다
         java.util.regex.Pattern trusted = java.util.regex.Pattern.compile(tomcat.getRemoteip().getInternalProxies());

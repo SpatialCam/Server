@@ -207,7 +207,7 @@ class IndexingWorkerTests {
      * 태그 수정이 text_hash 를 남겼다면 "hash == H(A)" 로 생략돼 description A · 벡터 B 로 굳었다.
      */
     @Test
-    void revertingToAnEarlierSentenceWhileIndexingConvergesToThatSentence() {
+    void reEditingToAnEarlierSentenceWhileIndexingConvergesToThatSentence() {
         String fall = save(fall("unknown-1"));
         worker.cycle();
         setOverride(fall, "할머니가 소파에서 미끄러졌다");                // A

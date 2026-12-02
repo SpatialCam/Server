@@ -18,6 +18,7 @@ import com.spatialcam.server.auth.AttemptLimiter;
 import com.spatialcam.server.auth.UserAccount;
 import com.spatialcam.server.auth.UserStore;
 import com.spatialcam.server.common.ConflictException;
+import com.spatialcam.server.common.Identifiers;
 import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.LogSafe;
 
@@ -108,7 +109,7 @@ public class CameraService {
         AttemptLimiter.Keys keys = new AttemptLimiter.Keys(Long.toString(user.id()), cameraId, clientIp);
         attempts.check(AttemptLimiter.Scope.CLAIM, keys);
         Optional<CameraStore.CameraRow> row =
-                cameraId == null || cameraId.isBlank() ? Optional.empty() : store.lockForClaim(cameraId);
+                Identifiers.lookupSafe(cameraId) ? store.lockForClaim(cameraId) : Optional.empty();
         String hash = row.map(CameraStore.CameraRow::secretHash).orElse(dummyHash);
         boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
         if (row.isEmpty() || !matches) {

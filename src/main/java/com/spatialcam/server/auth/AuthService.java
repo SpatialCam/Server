@@ -16,6 +16,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
 import com.spatialcam.server.common.ConflictException;
+import com.spatialcam.server.common.Identifiers;
 import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.LogSafe;
 
@@ -74,7 +75,7 @@ public class AuthService {
     public Optional<TokenService.IssuedToken> login(String username, String password, String clientIp){
         AttemptLimiter.Keys keys = new AttemptLimiter.Keys(username, clientIp, clientIp);
         attempts.check(AttemptLimiter.Scope.LOGIN, keys);
-        Optional<UserAccount> user = users.findByUserName(username);
+        Optional<UserAccount> user = Identifiers.lookupSafe(username) ? users.findByUserName(username) : Optional.empty();
         String hash = user.map(UserAccount::passwordHash).orElse(dummyHash);
         boolean matches = passwordEncoder.matches(password, hash); // 계정 유무와 무관하게 항상 수행
         if(user.isEmpty() || !matches){
@@ -129,7 +130,7 @@ public class AuthService {
         AttemptLimiter.Keys keys = new AttemptLimiter.Keys(cameraId, clientIp, clientIp);
         attempts.check(AttemptLimiter.Scope.RECOVERY, keys);
         Optional<CameraCredentials.ClaimedCamera> camera =
-                cameraId == null || cameraId.isBlank() ? Optional.empty() : cameras.findClaimed(cameraId);
+                Identifiers.lookupSafe(cameraId) ? cameras.findClaimed(cameraId) : Optional.empty();
         String hash = camera.map(CameraCredentials.ClaimedCamera::secretHash).orElse(dummyHash);
         boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
         if (camera.isEmpty() || !matches) {
