@@ -19,7 +19,7 @@
   | 존 | 경로 | 값 | 근거 |
   |---|---|---|---|
   | `auth_req` | 로그인·가입·비밀번호 찾기·재설정 | 10 r/m, burst 15 | 거친 홍수만. 본 방어선은 앱의 실패 시도 잠금(쌍 5·IP 30 → 15분) |
-  | `search_req` | `POST /api/search` | **[잠정]** 10 r/s, burst 20 | 임베딩·Qdrant 를 쓰는 비싼 경로. 6-4 k6 포화 지점으로 확정(`eval/load/README.md`) |
+  | `search_req` | `/api/search`(정확 일치, 메서드 무관) | **[잠정]** 10 r/s, burst 20 | 임베딩·Qdrant 를 쓰는 비싼 경로. 6-4 k6 포화 지점으로 확정(`eval/load/README.md`) |
   | `api_req` | 나머지 `/api/`(SSE 는 burst 20) | 30 r/s, burst 60 | 화면 로드·폴링 |
 
   시험(nginx 1.30.8, 가짜 upstream): 검색 60개 동시 → 200 22·429 38, 3 s 뒤 회복, 다른 API·`/api/search/status` 는 영향 없음; 로그인 16번째까지 통과, 17번째부터 429.

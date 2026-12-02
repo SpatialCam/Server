@@ -87,6 +87,36 @@ class SearchThresholdsTests {
         runner.withPropertyValues("spatialcam.rag.threshold.relaxed.text=-2").run(ctx -> assertThat(ctx).hasFailed());
     }
 
+    /**
+     * 6-4 S6: .env.example 의 환경 변수(relaxed binding)가 실제로 τ 에 닿는지, 주석만 풀고 값을 비운 줄은 어떻게 되는지.
+     * (compose 는 빈 값을 빈 문자열 환경 변수로 넘긴다 — 같은 모양의 property source 로 확인)
+     */
+    @Test
+    void environmentVariablesReachTheThresholdsAndEmptyOnesFailStartup() {
+        org.springframework.boot.test.context.runner.ApplicationContextRunner runner =
+                new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                        .withUserConfiguration(Props.class);
+        runner.withInitializer(env(Map.of("SPATIALCAM_RAG_THRESHOLD_TEXT", "0.42",
+                        "SPATIALCAM_RAG_THRESHOLD_RELAXED_PERSON", "0.3")))
+                .run(ctx -> {
+                    SearchThresholds t = ctx.getBean(SearchThresholds.class);
+                    assertThat(t.text()).isEqualTo(0.42);
+                    assertThat(t.relaxed().person()).isEqualTo(0.3);
+                });
+        // 빈 문자열은 null 로 변환되고 primitive double 에 넣을 수 없어 기동 실패 — 기본 −1 로 조용히 넘어가지 않는다(실측).
+        // 운영자가 "값을 넣었다고 생각했는데 꺼져 있음" 보다 낫다. 오류에 프로퍼티 이름이 나온다.
+        runner.withInitializer(env(Map.of("SPATIALCAM_RAG_THRESHOLD_TEXT", "")))
+                .run(ctx -> assertThat(ctx).hasFailed().getFailure()
+                        .hasStackTraceContaining("spatialcam.rag.threshold.text"));
+    }
+
+    /** 이름이 "-systemEnvironment" 로 끝나면 Boot 가 OS 환경 변수와 같은 규칙(대문자·_)으로 읽는다. */
+    private static org.springframework.context.ApplicationContextInitializer<org.springframework.context.ConfigurableApplicationContext>
+            env(Map<String, Object> vars) {
+        return ctx -> ctx.getEnvironment().getPropertySources().addFirst(
+                new org.springframework.core.env.SystemEnvironmentPropertySource("test-systemEnvironment", vars));
+    }
+
     @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
     @org.springframework.boot.context.properties.EnableConfigurationProperties(SearchThresholds.class)
     static class Props {
