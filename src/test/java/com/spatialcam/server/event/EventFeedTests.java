@@ -2,12 +2,17 @@ package com.spatialcam.server.event;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,6 +26,7 @@ import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
 import com.spatialcam.edge.event.v1.EventType;
@@ -28,6 +34,7 @@ import com.spatialcam.server.TestcontainersConfiguration;
 import com.spatialcam.server.auth.AuthCookies;
 import com.spatialcam.server.clip.ClipRecord;
 import com.spatialcam.server.clip.ClipStore;
+import com.spatialcam.server.profile.ProfileService;
 import com.spatialcam.server.unknown.UnknownDetection;
 import com.spatialcam.server.unknown.UnknownStore;
 
@@ -70,6 +77,12 @@ class EventFeedTests {
 
     @Autowired
     EventFeedService feedService;
+
+    @Autowired
+    ProfileService profileService;
+
+    @Autowired
+    TransactionTemplate tx;
 
     private String alice;
     private String bob;
@@ -583,6 +596,55 @@ class EventFeedTests {
 
         assertThat(http.delete().uri("/api/profiles/" + second).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
                 .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+        assertThat(itemOf(alice, fall)).containsEntry("description", template);
+        assertThat(generationOf(fall)).isEqualTo(2L);
+    }
+
+    /** 재검토 S-2: 남의 계정에 같은 이름의 살아 있는 프로필이 있어도 내 되돌리기는 막히지 않는다(주인 범위 검사). */
+    @Test
+    void anotherOwnersProfileWithTheSameNameDoesNotBlockTheRevert() {
+        register(bob, "엄마", unknownEvent(cameraB, base.minusSeconds(120), "unknown-9", false));
+        String mom = register(alice, "엄마", unknownEvent(cameraA, base.minusSeconds(121), "unknown-9", false));
+        String fall = event(cameraA, FALL, base, null, null);
+        Object template = itemOf(alice, fall).get("description");
+        assertThat(patchTag(alice, fall, "엄마가 넘어졌다").getStatusCode().value()).isEqualTo(200);
+
+        assertThat(http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+
+        assertThat(itemOf(alice, fall)).containsEntry("description", template);
+    }
+
+    /**
+     * 재검토 S-1: 같은 주인이 다른 카메라의 같은 이름 프로필 둘을 겹쳐서 지워도 결과적으로 되돌린다. A 가 잠금을 쥔 채(상대가 아직
+     * 살아 있어 건너뜀) 커밋을 미루는 동안 B 가 tombstone 을 쓰고 주인 잠금에서 기다린다 → A 커밋 → B 는 새 스냅샷으로 A 의 삭제를
+     * 보고 되돌린다. 잠금이 없으면 B 도 A 를 "살아 있음" 으로 보고 건너뛰어 수정본이 남는다.
+     */
+    @Test
+    void overlappingDeletionsOfSameNamedProfilesStillRevert() throws Exception {
+        String cameraA2 = "cam-a2-" + UUID.randomUUID();
+        own(aliceName, cameraA2);
+        String p1 = register(alice, "엄마", unknownEvent(cameraA, base.minusSeconds(120), "unknown-9", false));
+        String p2 = register(alice, "엄마", unknownEvent(cameraA2, base.minusSeconds(121), "unknown-10", false));
+        String fall = event(cameraA, FALL, base, null, null);
+        Object template = itemOf(alice, fall).get("description");
+        assertThat(patchTag(alice, fall, "엄마가 넘어졌다").getStatusCode().value()).isEqualTo(200);
+        long aliceId = userId(aliceName);
+
+        AtomicReference<CompletableFuture<Void>> second =
+                new AtomicReference<>();
+        tx.executeWithoutResult(status -> {
+            profileService.delete(aliceId, p1);                                  // p2 가 살아 있어 건너뜀, 주인 잠금 보유
+            second.set(CompletableFuture.runAsync(() -> profileService.delete(aliceId, p2)));
+            long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (System.nanoTime() < until && jdbc.sql("""
+                            select count(*) from pg_locks where locktype = 'advisory' and not granted""")
+                    .query(Integer.class).single() == 0) {
+                LockSupport.parkNanos(20_000_000L);
+            }
+        });
+        second.get().get(10, TimeUnit.SECONDS);
+
         assertThat(itemOf(alice, fall)).containsEntry("description", template);
         assertThat(generationOf(fall)).isEqualTo(2L);
     }

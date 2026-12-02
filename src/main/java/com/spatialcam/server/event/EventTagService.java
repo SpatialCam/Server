@@ -44,6 +44,8 @@ public class EventTagService {
     private static final Logger log = LoggerFactory.getLogger(EventTagService.class);
 
     static final int MAX_LENGTH = 200;
+    /** 프로필 삭제 시 이름 정리의 주인 단위 advisory lock 네임스페이스("SC" + 1). 다른 advisory lock 을 만들면 다른 값을 쓴다. */
+    static final int NAME_ERASURE_LOCK = 0x5343_0001;
     private static final Set<Integer> TAGGABLE = Set.of(EventType.EVENT_TYPE_LOITERING_VALUE,
             EventType.EVENT_TYPE_FALL_VALUE, EventType.EVENT_TYPE_TRANSIT_VALUE);
 
@@ -106,9 +108,12 @@ public class EventTagService {
      *       이름을 바꾼 뒤 지우면 옛 이름은 모른다(이름 이력 없음 — 한계).</li>
      *   <li>그 주인의 다른 살아 있는 프로필이 같은 이름(nameKey — 정규화·대소문자 무시)이면 건너뛴다 — 그 이름은 지워진 정보가
      *       아니고, 수정본이 남은 사람을 가리킬 수 있다. 그 프로필까지 지우면 그때 되돌린다.</li>
-     *   <li>잠금: 호출자가 먼저 프로필 카메라 카운터를 잡고, 여기서 수정본 행(event_id 순) → 장부 행. {@link #setTag} 는 수정본 행 →
-     *       장부 행이라 순서가 같고, 프로필 쪽 잠금은 잡지 않으므로 교착이 없다. 같은 주인의 두 카메라 프로필을 동시에 지우면 수정본
-     *       행을 같은 순서로 기다린다.</li>
+     *   <li><b>주인 단위 직렬화</b>(재검토 S-1): 같은 주인이 다른 카메라의 같은 이름 프로필 둘을 동시에 지우면, READ COMMITTED 에서
+     *       서로를 "살아 있음" 으로 보고 둘 다 건너뛸 수 있다 → 커밋 뒤 살아 있는 그 이름은 없는데 수정본에 이름이 남는다. 그래서 첫
+     *       문장에서 주인 단위 트랜잭션 advisory lock 을 잡는다. 잠금을 얻은 뒤의 검사 문장은 새 스냅샷이라 먼저 끝난 삭제(커밋됨)를
+     *       본다 → 적어도 마지막 삭제는 되돌린다. 프로필 행끼리 서로 잠그면(for update) 교착이라 쓰지 않는다.</li>
+     *   <li>잠금 순서: (호출자) 프로필 행 → 카메라 카운터 → (여기) 주인 잠금 → 수정본 행(event_id 순) → 장부 행. {@link #setTag} 는
+     *       수정본 행 → 장부 행뿐이라(프로필·주인 잠금 없음) 순환이 없다.</li>
      *   <li>감사 로그는 event_id 만(문장·이름 없음).</li>
      * </ul>
      *
@@ -120,6 +125,10 @@ public class EventTagService {
         if (key.isEmpty()) {
             return 0;
         }
+        // 두 int 키 형태: 첫 키 = 이 용도의 네임스페이스(한 키 bigint 형태와 키 공간이 겹치지 않는다), 둘째 = 주인 id.
+        // id 가 int 범위를 넘으면 접어서 쓴다 — 겹쳐도 다른 주인과 잠깐 직렬화될 뿐 정확성은 같다
+        jdbc.sql("select pg_advisory_xact_lock(:ns, cast(:owner % 2147483647 as integer))")
+                .param("ns", NAME_ERASURE_LOCK).param("owner", ownerId).query((rs, n) -> 1).single();
         boolean stillRegistered = jdbc.sql("""
                         select p.name from profiles p join cameras c on c.camera_id = p.camera_id
                         where c.owner_id = :owner and not p.deleted and p.name is not null
