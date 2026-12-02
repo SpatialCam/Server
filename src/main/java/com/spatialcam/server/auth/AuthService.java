@@ -42,34 +42,46 @@ public class AuthService {
     private final CameraCredentials cameras;
     private final PasswordEncoder passwordEncoder;
     private final TokenService tokens;
+    private final AttemptLimiter attempts;
     private final Clock clock;
     private final String dummyHash;
 
     @Autowired
     public AuthService(UserStore users, CameraCredentials cameras, PasswordEncoder passwordEncoder,
-                       TokenService tokens) {
-        this(users, cameras, passwordEncoder, tokens, Clock.systemUTC());
+                       TokenService tokens, AttemptLimiter attempts) {
+        this(users, cameras, passwordEncoder, tokens, attempts, Clock.systemUTC());
     }
 
     AuthService(UserStore users, CameraCredentials cameras, PasswordEncoder passwordEncoder, TokenService tokens,
-                Clock clock) {
+                AttemptLimiter attempts, Clock clock) {
         this.users = users;
         this.cameras = cameras;
         this.passwordEncoder = passwordEncoder;
         this.tokens = tokens;
+        this.attempts = attempts;
         this.clock = clock;
         this.dummyHash = passwordEncoder.encode("timing-equalizer-not-a-password");
     }
 
-    /** @return 인증 실패면 empty */
-    public Optional<TokenService.IssuedToken> login(String username, String password){
+    /**
+     * 실패 시도 제한({@link AttemptLimiter}): (username, IP) · username · IP. 잠겨 있으면 bcrypt 전에 거절, 없는 아이디도 똑같이 센다.
+     *
+     * @param clientIp 요청한 쪽 주소(nginx 뒤에서는 forward-headers 로 푼 클라이언트 IP)
+     * @return 인증 실패면 empty
+     * @throws com.spatialcam.server.common.TooManyAttemptsException 잠김 (→ 429)
+     */
+    public Optional<TokenService.IssuedToken> login(String username, String password, String clientIp){
+        AttemptLimiter.Keys keys = new AttemptLimiter.Keys(username, clientIp, clientIp);
+        attempts.check(AttemptLimiter.Scope.LOGIN, keys);
         Optional<UserAccount> user = users.findByUserName(username);
         String hash = user.map(UserAccount::passwordHash).orElse(dummyHash);
         boolean matches = passwordEncoder.matches(password, hash); // 계정 유무와 무관하게 항상 수행
         if(user.isEmpty() || !matches){
+            attempts.failed(AttemptLimiter.Scope.LOGIN, keys);
             log.info("login failed for username='{}'", username);
             return Optional.empty();
         }
+        attempts.succeeded(AttemptLimiter.Scope.LOGIN, keys);
         log.info("login ok username='{}'", username);
         return Optional.of(tokens.issue(user.get()));
     }
@@ -106,17 +118,24 @@ public class AuthService {
      * 아이디도 잊었을 수 있어 username 을 함께 돌려준다 — 기기 비밀번호를 가진 사람은 어차피 재설정할 수 있으므로
      * 추가로 새는 정보가 아니다.
      *
+     * <p>실패 시도 제한: (cameraId, IP) · cameraId · IP — 잠겨 있으면 bcrypt 전에 거절, 없는 카메라도 똑같이 센다.
+     *
      * @return 없는 카메라 / 주인 없는 카메라 / 틀린 기기 비밀번호 → 모두 같은 empty (시간도 같음)
+     * @throws com.spatialcam.server.common.TooManyAttemptsException 잠김 (→ 429)
      */
-    public Optional<Recovery> recover(String cameraId, String deviceSecret) {
+    public Optional<Recovery> recover(String cameraId, String deviceSecret, String clientIp) {
+        AttemptLimiter.Keys keys = new AttemptLimiter.Keys(cameraId, clientIp, clientIp);
+        attempts.check(AttemptLimiter.Scope.RECOVERY, keys);
         Optional<CameraCredentials.ClaimedCamera> camera =
                 cameraId == null || cameraId.isBlank() ? Optional.empty() : cameras.findClaimed(cameraId);
         String hash = camera.map(CameraCredentials.ClaimedCamera::secretHash).orElse(dummyHash);
         boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
         if (camera.isEmpty() || !matches) {
+            attempts.failed(AttemptLimiter.Scope.RECOVERY, keys);
             log.info("recovery failed for camera='{}'", cameraId);
             return Optional.empty();
         }
+        attempts.succeeded(AttemptLimiter.Scope.RECOVERY, keys);
         String username = camera.get().ownerUsername();
         UserAccount user = users.findByUserName(username).orElseThrow();   // FK 라 주인 행은 반드시 있다
         TokenService.IssuedToken reset = tokens.issueReset(username, fingerprint(user.passwordHash()));

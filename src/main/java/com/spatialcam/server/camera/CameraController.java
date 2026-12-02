@@ -3,6 +3,7 @@ package com.spatialcam.server.camera;
 import java.time.Instant;
 import java.util.List;
 
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -44,9 +45,10 @@ public class CameraController {
     }
 
     @PostMapping
-    public ResponseEntity<CameraView> claim(Authentication authentication, @RequestBody ClaimRequest req) {
+    public ResponseEntity<CameraView> claim(Authentication authentication, @RequestBody ClaimRequest req,
+                                            HttpServletRequest http) {
         CameraService.Claimed claimed = cameras.claim(authentication.getName(),
-                req == null ? null : req.cameraId(), req == null ? null : req.deviceSecret());
+                req == null ? null : req.cameraId(), req == null ? null : req.deviceSecret(), http.getRemoteAddr());
         return ResponseEntity.status(claimed.newlyClaimed() ? HttpStatus.CREATED : HttpStatus.OK)
                 .body(CameraView.from(claimed.camera()));
     }

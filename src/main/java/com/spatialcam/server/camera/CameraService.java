@@ -14,6 +14,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.spatialcam.server.auth.AttemptLimiter;
 import com.spatialcam.server.auth.UserAccount;
 import com.spatialcam.server.auth.UserStore;
 import com.spatialcam.server.common.ConflictException;
@@ -45,19 +46,22 @@ public class CameraService {
     private final CameraStore store;
     private final UserStore users;
     private final PasswordEncoder passwordEncoder;
+    private final AttemptLimiter attempts;
     private final Clock clock;
     private final SecureRandom random = new SecureRandom();
     private final String dummyHash;
 
     @Autowired
-    public CameraService(CameraStore store, UserStore users, PasswordEncoder passwordEncoder) {
-        this(store, users, passwordEncoder, Clock.systemUTC());
+    public CameraService(CameraStore store, UserStore users, PasswordEncoder passwordEncoder, AttemptLimiter attempts) {
+        this(store, users, passwordEncoder, attempts, Clock.systemUTC());
     }
 
-    CameraService(CameraStore store, UserStore users, PasswordEncoder passwordEncoder, Clock clock) {
+    CameraService(CameraStore store, UserStore users, PasswordEncoder passwordEncoder, AttemptLimiter attempts,
+                  Clock clock) {
         this.store = store;
         this.users = users;
         this.passwordEncoder = passwordEncoder;
+        this.attempts = attempts;
         this.clock = clock;
         this.dummyHash = passwordEncoder.encode("timing-equalizer-not-a-device-secret");
     }
@@ -89,22 +93,33 @@ public class CameraService {
      * 이미 내 카메라면 성공으로 본다(재시도 안전, 멱등). 해제 기능은 없다: 주인이 바뀌면 새 주인이 이전 주인 가족의
      * 얼굴을 보게 되므로, 해제를 만들 때는 그 카메라의 프로필·후보 삭제와 엣지 갤러리 삭제 전파가 함께 있어야 한다.
      *
+     * <p>실패 시도 제한({@link AttemptLimiter}): (userId, cameraId) · userId · IP — 잠겨 있으면 행 잠금·bcrypt 전에 거절. 없는 카메라,
+     * 틀린 비밀번호, 남의 카메라 모두 실패로 센다(응답과 같이 구분하지 않는다).
+     *
+     * @param clientIp 요청한 쪽 주소(forward-headers 로 푼 클라이언트 IP)
      * @throws InvalidRequestException 실패 (이유 구분 없음, → 400)
+     * @throws com.spatialcam.server.common.TooManyAttemptsException 잠김 (→ 429)
      */
     @Transactional
-    public Claimed claim(String username, String cameraId, String deviceSecret) {
+    public Claimed claim(String username, String cameraId, String deviceSecret, String clientIp) {
         UserAccount user = users.findByUserName(username)
                 .orElseThrow(() -> new InvalidRequestException(CLAIM_FAILED));   // 인증된 사용자라 사실상 없음
+        AttemptLimiter.Keys keys = new AttemptLimiter.Keys(Long.toString(user.id()), cameraId, clientIp);
+        attempts.check(AttemptLimiter.Scope.CLAIM, keys);
         Optional<CameraStore.CameraRow> row =
                 cameraId == null || cameraId.isBlank() ? Optional.empty() : store.lockForClaim(cameraId);
         String hash = row.map(CameraStore.CameraRow::secretHash).orElse(dummyHash);
         boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
         if (row.isEmpty() || !matches) {
+            attempts.failed(AttemptLimiter.Scope.CLAIM, keys);
             log.info("camera claim failed camera='{}' by '{}'", cameraId, username);
             throw new InvalidRequestException(CLAIM_FAILED);
         }
 
         Long owner = row.get().ownerId();
+        if (owner == null || owner == user.id()) {
+            attempts.succeeded(AttemptLimiter.Scope.CLAIM, keys);
+        }
         if (owner == null) {
             Instant now = clock.instant();
             store.assignOwner(cameraId, user.id(), now);
@@ -114,7 +129,9 @@ public class CameraService {
         if (owner == user.id()) {
             return new Claimed(new CameraResult(cameraId, row.get().claimedAt(), row.get().lastSeenAt()), false);
         }
-        // 기기 비밀번호는 맞지만 다른 사람 것 — 비밀번호를 아는 사람에게도 "주인이 있다" 는 사실 외엔 알려 줄 게 없다
+        // 기기 비밀번호는 맞지만 다른 사람 것 — 비밀번호를 아는 사람에게도 "주인이 있다" 는 사실 외엔 알려 줄 게 없다.
+        // 실패로 센다: 응답이 같으므로 세는 것도 같아야 잠금 시점으로 "비밀번호는 맞았다" 를 구분하지 못한다
+        attempts.failed(AttemptLimiter.Scope.CLAIM, keys);
         log.info("camera claim refused (owned by another user) camera='{}' by '{}'", cameraId, username);
         throw new InvalidRequestException(CLAIM_FAILED);
     }

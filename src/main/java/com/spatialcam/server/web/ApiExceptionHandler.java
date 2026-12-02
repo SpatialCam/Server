@@ -3,6 +3,10 @@ package com.spatialcam.server.web;
 import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.NotFoundException;
+import com.spatialcam.server.common.TooManyAttemptsException;
+import java.net.URI;
+
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
@@ -42,6 +46,24 @@ public class ApiExceptionHandler {
     ResponseEntity<ProblemDetail> unreadable(HttpMessageNotReadableException e) {
         return ResponseEntity.badRequest()
                 .body(ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "request body is not valid JSON of the expected shape"));
+    }
+
+    /** 실패 시도 한도로 잠김(로그인·비밀번호 찾기·카메라 등록) — 문구 고정, 어느 카운터인지·대상이 있는지는 싣지 않는다. */
+    public static final URI TOO_MANY_ATTEMPTS_TYPE = URI.create("urn:spatialcam:problem:too-many-attempts");
+
+    /**
+     * 429 + Retry-After(정수 초, 남은 잠금 시간 올림) + problem+json. 본문의 retryAfterSeconds 는 헤더와 같은 값(화면이 헤더를 읽지
+     * 않아도 되게). SSE 연결 상한의 429(본문 없음)와는 다른 경로다.
+     */
+    @ExceptionHandler(TooManyAttemptsException.class)
+    ResponseEntity<ProblemDetail> tooManyAttempts(TooManyAttemptsException e) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.TOO_MANY_REQUESTS, TooManyAttemptsException.DETAIL);
+        pd.setType(TOO_MANY_ATTEMPTS_TYPE);
+        pd.setTitle("Too many attempts");
+        pd.setProperty("retryAfterSeconds", e.retryAfterSeconds());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(e.retryAfterSeconds()))
+                .body(pd);
     }
 
     private static ResponseEntity<ProblemDetail> problem(HttpStatus status, RuntimeException e) {

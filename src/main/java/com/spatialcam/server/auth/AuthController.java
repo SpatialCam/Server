@@ -1,5 +1,6 @@
 package com.spatialcam.server.auth;
 
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -68,11 +69,11 @@ public class AuthController {
 
     /** 실패 이유(없는 카메라 / 주인 없음 / 틀린 비밀번호)는 응답으로 구분되지 않는다. */
     @PostMapping("/recovery")
-    public ResponseEntity<?> recovery(@RequestBody RecoveryRequest req) {
+    public ResponseEntity<?> recovery(@RequestBody RecoveryRequest req, HttpServletRequest http) {
         if (req == null) {
             return problem(HttpStatus.BAD_REQUEST, "request body is required");
         }
-        return auth.recover(req.cameraId(), req.deviceSecret())
+        return auth.recover(req.cameraId(), req.deviceSecret(), http.getRemoteAddr())
                 .<ResponseEntity<?>>map(r -> ResponseEntity.ok(
                         new RecoveryResponse(r.username(), r.resetToken(), r.resetTtl().toSeconds())))
                 .orElseGet(() -> problem(HttpStatus.BAD_REQUEST, "invalid camera id or device secret"));
@@ -93,11 +94,12 @@ public class AuthController {
      * 버린다(프론트 보안 규칙). 쿠키 Max-Age 는 토큰 남은 수명과 같다 — 둘이 같이 만료된다.
      */
     @PostMapping("/login")
-    public ResponseEntity<?> login(@RequestBody LoginRequest req){
+    public ResponseEntity<?> login(@RequestBody LoginRequest req, HttpServletRequest http){
         if(req == null || isBlank(req.username()) || isBlank(req.password())){
             return problem(HttpStatus.BAD_REQUEST, "username and password are required");
         }
-        return auth.login(req.username(), req.password())
+        // 클라이언트 IP: server.forward-headers-strategy=native — 내부망 peer(nginx)가 보낸 X-Forwarded-For 만 믿는다
+        return auth.login(req.username(), req.password(), http.getRemoteAddr())
                 .<ResponseEntity<?>>map(t -> {
                     long expiresIn = Math.max(0, Duration.between(Instant.now(), t.expiresAt()).toSeconds());
                     return ResponseEntity.ok()
