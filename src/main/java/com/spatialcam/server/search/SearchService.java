@@ -186,9 +186,17 @@ public class SearchService {
      * 검색 응답.
      *
      * @param noMatch 보여 줄 결과가 없다 — 화면이 "관련 영상을 찾을 수 없습니다" 를 띄운다(에러 아님)
-     * @param source  질의를 해석한 구현(서버 로그·평가용 — REST 응답에는 싣지 않는다)
+     * @param source     질의를 해석한 구현(서버 로그·평가용 — REST 응답에는 싣지 않는다)
+     * @param topCosines 평가용(응답에는 eval-mode 일 때만 실린다): 임계 판정 <b>전</b> 1위 결과의 신호별 원래 cosine — 실제로 물은
+     *                   신호 중 그 결과가 나온 것만. 임계 τ/τ′ 를 dev 세트로 오프라인 보정하는 입력(6-4 T2). 의미 검색을 했는데 후보가
+     *                   없으면 빈 맵, 의미 검색을 하지 않은 질의(필터만·카메라 없음·조건 없음)는 null(임계가 적용되지 않음)
      */
-    public record Result(ParsedQuery parsed, boolean noMatch, List<Item> items, Interpretation.Source source) {
+    public record Result(ParsedQuery parsed, boolean noMatch, List<Item> items, Interpretation.Source source,
+                         Map<String, Double> topCosines) {
+    }
+
+    /** 의미 검색 결과 + 임계 판정 전 1위의 신호별 cosine(후보가 없으면 빈 맵). */
+    private record Semantic(List<Item> items, Map<String, Double> topCosines) {
     }
 
     /**
@@ -282,6 +290,11 @@ public class SearchService {
         }
     }
 
+    /** 평가 모드인가(spatialcam.rag.eval-mode) — 응답에 평가 전용 정보(debug)를 실을지. */
+    public boolean evalMode() {
+        return properties.evalMode();
+    }
+
     /** 검색 기능이 켜져 있는가(rag.enabled). 인덱서 상태와 무관 — 상태로 검색을 막지 않는다(2절 22번). */
     public boolean enabled() {
         return properties.enabled();
@@ -336,13 +349,16 @@ public class SearchService {
         effective.people().forEach(n -> people.addAll(           // 여러 이름 = OR (미결 9)
                 byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of())));
         List<Item> items;
+        Map<String, Double> topCosines = null;
         if (cameras.isEmpty() || (effective.filterOnly() && !effective.hasTimeCondition() && !effective.hasPeople())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
         } else if (effective.filterOnly()) {
             items = filterOnly(ownerId, cameras, effective, people);
             stages.lap("list");
         } else {
-            items = semantic(ownerId, cameras, effective, people, started, options, stages);
+            Semantic semantic = semantic(ownerId, cameras, effective, people, started, options, stages);
+            items = semantic.items();
+            topCosines = semantic.topCosines();
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
@@ -351,7 +367,7 @@ public class SearchService {
                 parsed.people().size(), !effective.filterOnly(), cameras.size(), items.size(),
                 indexer == null ? "none" : indexer.state(), options.label(), stages,
                 (System.nanoTime() - started) / 1_000_000);
-        return new Result(parsed, items.isEmpty(), items, interpretation.source());
+        return new Result(parsed, items.isEmpty(), items, interpretation.source(), topCosines);
     }
 
     /** 파서와 같은 정규화(Unicode 공백 → 공백) 뒤에 비었는지·길이를 본다 — NBSP 만 있는 질의도 빈 질의다. */
@@ -404,14 +420,14 @@ public class SearchService {
      * @param options 절제 실험(평가 전용) — 운영은 {@link Ablation#NONE}. 이미지 신호를 하나도 안 쓰면 CLIP 질의를 시작하지 않는다
      * @param stages  구간별 소요(로그용)
      */
-    private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
+    private Semantic semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
                                 long started, Ablation options, Stages stages) {
         Set<String> eventIds = null;
         if (!people.isEmpty()) {
             List<String> ids = store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
             stages.lap("people");
             if (ids.isEmpty()) {
-                return List.of();
+                return new Semantic(List.of(), Map.of());
             }
             if (ids.size() > peopleMaxEvents) {
                 log.warn("search: people condition matched more than {} events, searching the newest {} only",
@@ -465,11 +481,12 @@ public class SearchService {
         stages.lap("present");
         boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
         SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
-        if (!items.isEmpty() && !threshold.passes(cosines(names, signals, items.get(0).event().eventId()))) {
+        Map<String, Double> top = items.isEmpty() ? Map.of() : cosines(names, signals, items.get(0).event().eventId());
+        if (!items.isEmpty() && !threshold.passes(top)) {
             log.info("search: top result below the threshold, answering no match (relaxed={})", relaxed);
-            return List.of();
+            return new Semantic(List.of(), top);
         }
-        return items;
+        return new Semantic(items, top);
     }
 
     /** 한 이벤트의 신호별 원래 cosine(그 신호에 나온 경우만). */

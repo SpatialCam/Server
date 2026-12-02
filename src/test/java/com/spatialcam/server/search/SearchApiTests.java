@@ -122,6 +122,9 @@ class SearchApiTests {
     @Autowired
     SearchStore searchStore;
 
+    @Autowired
+    tools.jackson.databind.json.JsonMapper json;
+
     RestClient http;
     String alice;
     String bob;
@@ -832,6 +835,48 @@ class SearchApiTests {
         } finally {
             setThresholds(SearchThresholds.NONE);
         }
+    }
+
+    /**
+     * 6-4 T2 보정 입력: 평가 모드 응답의 debug.topCosines = 임계 판정 <b>전</b> 1위의 신호별 cosine. 임계가 noMatch 로 바꿔도 같은 값이
+     * 실리고(보정은 τ=−1 로 한 번 돌려 오프라인으로 대입), 필터만 질의는 null(임계 미적용), 후보가 없는 의미 질의는 빈 객체.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void evaluationResponsesCarryTheTopCosinesBeforeTheThreshold() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+
+        Map<String, Object> top = (Map<String, Object>) ((Map<String, Object>) search(alice,
+                Map.of("query", "강아지")).getBody().get("debug")).get("topCosines");
+        assertThat(top).containsKey("text");
+        assertThat(((Number) top.get("text")).doubleValue()).isBetween(-1.0, 1.0);
+
+        setThresholds(new SearchThresholds(1, 1, 1, new SearchThresholds.Signals(1, 1, 1)));
+        try {
+            Map<String, Object> body = search(alice, Map.of("query", "강아지")).getBody();
+            assertThat(body).containsEntry("noMatch", true);
+            assertThat((Map<String, Object>) body.get("debug")).containsEntry("topCosines", top);
+        } finally {
+            setThresholds(SearchThresholds.NONE);
+        }
+
+        Map<String, Object> filterOnly = search(alice, Map.of("query", "어제", "referenceTime", REF)).getBody();
+        assertThat((Map<String, Object>) filterOnly.get("debug")).containsEntry("topCosines", null);
+
+        profile(camA, "할머니");                                                   // 이벤트 없는 사람 → 후보 없음
+        Map<String, Object> nobody = search(alice, Map.of("query", "할머니 넘어진 사람")).getBody();
+        assertThat((Map<String, Object>) nobody.get("debug")).containsEntry("topCosines", Map.of());
+    }
+
+    /** 운영(평가 모드 아님)에서는 debug 필드 자체가 없다 — null 도 아님(운영 응답 모양 무변경). 앱의 JSON 설정으로 직렬화해 확인. */
+    @Test
+    void theDebugFieldIsAbsentUnlessItIsSet() {
+        String production = json.writeValueAsString(new SearchController.SearchResponse("q", null, true, List.of(), null));
+        assertThat(production).doesNotContain("debug");
+        String evaluation = json.writeValueAsString(new SearchController.SearchResponse("q", null, true, List.of(),
+                new SearchController.Debug(Map.of("text", 0.5))));
+        assertThat(evaluation).contains("\"debug\":{\"topCosines\":{\"text\":0.5}}");
     }
 
     /** 6-4 S2: 검색 로그의 구간별 소요 — 지나간 구간만 순서대로, 질의 원문 없음. */

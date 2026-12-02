@@ -3,6 +3,7 @@ package com.spatialcam.server.search;
 import java.net.URI;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -15,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.spatialcam.server.auth.CurrentUser;
 import com.spatialcam.server.common.InvalidRequestException;
@@ -77,8 +79,20 @@ public class SearchController {
      * @param interpreted 이렇게 해석했다 — 화면이 "어제 · 18–22시로 걸러서 검색함" 처럼 보여 준다
      * @param noMatch     보여 줄 결과 없음 → 화면이 "관련 영상을 찾을 수 없습니다"(에러 아님)
      * @param items       결과 (최대 10, 같은 체류는 하나로 접힘)
+     * @param debug       평가 전용 — spatialcam.rag.eval-mode=true 일 때만 있고, 아니면 필드 자체가 없다(운영 응답 모양 무변경).
+     *                    대시보드는 읽지 않는다
      */
-    public record SearchResponse(String query, Interpreted interpreted, boolean noMatch, List<SearchItem> items) {
+    public record SearchResponse(String query, Interpreted interpreted, boolean noMatch, List<SearchItem> items,
+                                 @JsonInclude(JsonInclude.Include.NON_NULL) Debug debug) {
+    }
+
+    /**
+     * 평가 전용 정보(6-4 T2 임계 보정의 입력). cosine 값만 — 문장·이름 없음.
+     *
+     * @param topCosines 임계 판정 <b>전</b> 1위 결과의 신호별 cosine({"text": 0.83, "frame": 0.27}). 의미 검색을 했는데 후보가 없으면
+     *                   빈 객체, 의미 검색을 하지 않은 질의(필터만 등 — 임계가 적용되지 않음)는 null
+     */
+    public record Debug(Map<String, Double> topCosines) {
     }
 
     /**
@@ -113,7 +127,8 @@ public class SearchController {
                 new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), p.people(), p.text()),
                 r.noMatch(),
                 r.items().stream().map(i -> new SearchItem(EventView.from(i.event()), i.score(), i.matchedBy(),
-                        i.episodeKey())).toList());
+                        i.episodeKey())).toList(),
+                search.evalMode() ? new Debug(r.topCosines()) : null);
     }
 
     @ExceptionHandler(SearchUnavailableException.class)

@@ -42,7 +42,7 @@ COLUMNS: dict[str, dict | None] = {
 TABLE = list(COLUMNS)
 FIELDS = ["id", "split", "category", "status", "no_match_response", "rank", "hit3", "rr10", "latency_ms",
           "top_episode_keys", "top1_matched_by", "interp_from", "interp_to", "interp_hours", "interp_people",
-          "interp_text"]
+          "interp_text", "top_cosines"]
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -81,8 +81,18 @@ def run_query(client: evalclient.Client, q: dict, ablation: dict | None) -> dict
         "interp_hours": json.dumps(interpreted.get("hours")) if interpreted.get("hours") is not None else "",
         "interp_people": "|".join(interpreted.get("people") or []),
         "interp_text": interpreted.get("text"),
+        # 평가 모드 응답의 debug.topCosines(임계 판정 전 1위의 신호별 cosine) — calibrate.py 의 입력.
+        # 빈칸 = 임계가 적용되지 않은 질의(필터만 등), {} = 의미 검색 후보 없음
+        "top_cosines": top_cosines(res),
     })
     return row
+
+
+def top_cosines(res: dict | None) -> str:
+    debug = (res or {}).get("debug")
+    if not debug or debug.get("topCosines") is None:
+        return ""
+    return json.dumps(debug["topCosines"], sort_keys=True)
 
 
 def summarize(rows: list[dict], queries: dict[str, dict]) -> dict:

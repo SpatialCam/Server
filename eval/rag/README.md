@@ -99,3 +99,17 @@ python3 eval/rag/run_eval.py --split test --columns table         # 절제 표 �
   잘못된 정답 없음 = 정답이 있는 질의 중 noMatch 비율. 지연은 클라이언트가 잰 순차 요청의 p50/p95(동시 부하는 k6).
   라벨 없는 질의는 지표에서 빼고 목록만 적는다.
 - 서버 쪽 구간별 지연(파싱·임베딩·Qdrant·표시)은 서버 INFO 로그 `search: ... stages=names:…,parse:…,embed:…` 에 있다(원문 없음).
+
+## 정답 없음 임계 보정 (`calibrate.py`)
+
+```bash
+python3 eval/rag/run_eval.py --split dev --out eval/rag/results/dev-cal   # 서버 임계는 기본(-1 = 모두 통과)인 채로
+python3 eval/rag/calibrate.py eval/rag/results/dev-cal                     # → calibration.md(값·전후 지표), frontier.csv(곡선)
+```
+
+- 입력: 평가 모드 응답의 `debug.topCosines` — 임계 판정 **전** 1위 결과의 신호별 cosine(`run_eval` 이 CSV `top_cosines` 열에 남김).
+  운영 서버 응답에는 `debug` 필드 자체가 없다. 필터만 질의는 null(임계 미적용), 의미 검색 후보가 없으면 `{}`.
+- 서버와 같은 판정식(1위의 신호별 cosine 중 하나라도 임계 이상이면 표시, 시간·사람 조건이 있으면 τ′)으로 임계 조합을 오프라인 대입해,
+  hit@3 손실 ≤ 3%p(`--max-loss`) 안에서 정답 없음 정확도가 가장 높은 τ·τ′ 를 고른다(손실 예산은 τ·τ′ 가 나눠 쓴다).
+- dev 결과만 받는다(다른 split 이면 거부). 서버 임계가 켜진 채 돌린 결과(1위가 있는데 noMatch)도 거부한다 — 판정 전 순위를 모르므로.
+- 나온 값은 `application.properties` 의 `spatialcam.rag.threshold.*` 기본값으로(6-4 S6), 그 뒤 test 로 보고.
