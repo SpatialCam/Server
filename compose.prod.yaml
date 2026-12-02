@@ -1,0 +1,137 @@
+# 운영(EC2) 구성 — 개발용 compose.yaml·compose.override.yaml 과 섞지 않는 독립 파일.
+#
+#   docker compose -f compose.prod.yaml --env-file .env up -d --build
+#   docker compose -f compose.prod.yaml logs -f server
+#
+# .env 는 .env.example 을 복사해 채운다(0600, 레포·이미지에 넣지 않음).
+#
+#   인터넷 ─443/80─▶ nginx(host network, TLS 종료) ─┬─ edge.<도메인> grpc_pass  ─▶ 127.0.0.1:50051 ┐ server 컨테이너
+#                                                 └─ app.<도메인>  proxy_pass ─▶ 127.0.0.1:8080  ┘ (127.0.0.1 에만 publish)
+#   server ─app-net─▶ postgres          server ─rag-net(internal)─▶ embedding · qdrant          server ─▶ AWS S3(인스턴스 역할)
+#
+# 클라이언트 IP 묶음 — 아래 셋은 함께 바꾼다(하나라도 빠지면 접속 불가이거나 모든 사용자가 한 IP 로 집계된다):
+#   1) server 포트는 127.0.0.1 에만 publish — 바깥에서 8080·50051 로 직접 올 수 없다.
+#   2) server 는 컨테이너 안에서 0.0.0.0 bind(SERVER_ADDRESS·GRPC_ADDRESS) — 그래야 publish 된 포트로 들어온다.
+#   3) nginx 의 요청은 docker 가 app-net 게이트웨이(172.30.0.1) 주소로 넘겨준다 → TRUSTED_PROXIES 에 그 게이트웨이.
+#      빠지면 X-Forwarded-For 를 믿지 않아 모든 클라이언트가 게이트웨이 IP 하나 — 한 명이 실패 시도 IP 한도를 채우면 전원 429.
+#      게이트웨이를 믿어도 되는 이유는 1) — 게이트웨이를 거쳐 들어올 수 있는 건 이 호스트의 프로세스(nginx)뿐이다.
+#      TRUSTED_PROXIES 를 지정하면 기본값(loopback)을 대체하므로 loopback 도 같이 적는다.
+name: spatialcam
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: spatialcam
+      POSTGRES_USER: spatialcam
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - app-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spatialcam -d spatialcam"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+
+  server:
+    build:
+      context: .
+      additional_contexts:
+        dashboard: ${DASHBOARD_DIST:-../spatialcam-dashboard/dist}
+    image: spatialcam-server:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # 비밀값·배포마다 다른 값(.env). S3 키 3개는 .env 에 "빈 값으로" 있어야 한다 — 변수가 아예 없으면 개발 기본 키가 들어와
+    # AWS 모드에서 기동이 거부된다(의도된 안전장치, S3Properties). env_file 은 .env 에 있는 변수만 넘긴다.
+    env_file: .env
+    # 이 구성이 정하는 값(.env 보다 우선)
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/spatialcam
+      DB_USER: spatialcam
+      SERVER_ADDRESS: 0.0.0.0
+      GRPC_ADDRESS: 0.0.0.0          # 기기 인증 켜짐(GRPC_DEVICE_AUTH 기본 true)이라 loopback 밖 bind 허용
+      TRUSTED_PROXIES: '127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0:0:0:0:0:0:0:1|::1|172\.30\.0\.1'
+      AUTH_COOKIE_SECURE: "true"
+      RAG_ENABLED: "true"
+      EMBEDDING_URL: http://embedding:8000
+      QDRANT_URL: http://qdrant:6333
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+    networks:
+      - app-net
+      - rag-net
+    mem_limit: 3g
+    logging: *logging
+
+  embedding:
+    build:
+      context: ./embedding
+      args:
+        TEXT_MODEL: ${EMBED_TEXT_MODEL:-intfloat/multilingual-e5-small}
+        CLIP_MODEL: ${EMBED_CLIP_MODEL:-Bingsu/clip-vit-base-patch32-ko}
+    image: spatialcam-embedding:local
+    restart: unless-stopped
+    expose:
+      - "8000"
+    networks:
+      - rag-net
+    logging: *logging
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?set QDRANT_API_KEY in .env}
+      QDRANT__TELEMETRY_DISABLED: "true"
+    expose:
+      - "6333"
+    volumes:
+      - qdrantdata:/qdrant/storage
+    networks:
+      - rag-net
+    logging: *logging
+
+  nginx:
+    # Ubuntu 24.04 apt 의 nginx 는 1.24 — spatialcam.conf 는 1.25.1+(http2 on;)가 필요해 공식 이미지를 쓴다.
+    # host network: 실제 클라이언트 IP 를 보고(limit_req·X-Forwarded-For), upstream 은 127.0.0.1 의 publish 포트.
+    # 인증서는 호스트의 certbot(webroot)이 /etc/letsencrypt 에 받는다. 갱신 후 reload 는 certbot deploy hook 에서
+    # (docker compose -f compose.prod.yaml exec nginx nginx -s reload). 첫 발급 전에는 인증서가 없어 443 설정이 뜨지 않으므로
+    # NGINX_CONF 로 80 전용 설정을 먼저 쓴다(런북).
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - server
+    volumes:
+      - ${NGINX_CONF:-./deploy/nginx/spatialcam.conf}:/etc/nginx/conf.d/default.conf:ro
+      - /var/www/certbot:/var/www/certbot:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    logging: *logging
+
+networks:
+  app-net:
+    # 게이트웨이 주소를 TRUSTED_PROXIES 에 적으므로 서브넷을 고정한다(바꾸면 위 server.environment 도)
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          gateway: 172.30.0.1
+  # RAG 내부망: 호스트 포트 publish 불가, 밖으로도 못 나감(가중치는 이미지에 포함)
+  rag-net:
+    internal: true
+
+volumes:
+  pgdata:
+  qdrantdata:

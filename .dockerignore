@@ -1,0 +1,17 @@
+# 서버 이미지 빌드 컨텍스트에서 뺄 것 — 비밀값·평가 결과·로컬 산출물이 이미지·빌드 캐시에 들어가지 않게
+.env
+.env.*
+!.env.example
+.local/
+.git/
+.gradle/
+build/
+out/
+bin/
+.idea/
+.vscode/
+embedding/
+eval/
+deploy/
+**/__pycache__/
+HANDOFF*.md
