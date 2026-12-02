@@ -1,24 +1,27 @@
-# deploy/nginx — TLS 종료와 경로 분리 (초안)
+# deploy/nginx — TLS 종료와 경로 분리
 
 근거: `spatialcam-docs/design/edge/grpc_security.md` (TLS 종료 = nginx, 기기 인증 = 앱 interceptor).
 
 | 파일 | 용도 |
 |---|---|
-| `spatialcam.conf` | EC2 운영 초안. 엣지 gRPC(`edge.<도메인>` → 127.0.0.1:50051, grpc_pass 만)와 대시보드(`app.<도메인>` → 127.0.0.1:8080, proxy_pass 만)를 **별도 server 블록**으로. 모르는 SNI 는 handshake 거부. limit_req 는 블록별 |
+| `prod/spatialcam.conf` | EC2 운영. 엣지 gRPC(`edge.spatialcam.site` → 127.0.0.1:50051, grpc_pass 만)와 대시보드(`app.spatialcam.site` → 127.0.0.1:8080, proxy_pass 만)를 **별도 server 블록**으로. 모르는 SNI 는 handshake 거부. limit_req 는 블록별, nginx 의 429 는 앱과 같은 problem+json + Retry-After. 인증서 1장(`live/spatialcam.site`, SAN 2개) |
+| `bootstrap/acme-http.conf` | 첫 인증서 발급용 80 전용(ACME webroot 만, 앱 경로 없음). `compose.prod.yaml` 의 nginx 는 디렉터리를 conf.d 로 마운트한다 — `NGINX_CONF_DIR` 로 둘 중 하나(`deploy/RUNBOOK.md` 5절) |
 | `laptop-test.conf` | 노트북 TLS 통합 시험(자체 서명). 운영과 같은 구조(기본 + edge + app 블록)를 `edge.localhost`/`app.localhost`:8443 으로 — 아래 절차 |
 
 ## 운영 체크리스트 (EC2)
 
-- **nginx ≥ 1.25.1** (`http2 on;` 지시어. `ssl_reject_handshake` 는 ≥ 1.19.4). Ubuntu 22.04 apt 의 nginx 1.18 로는 `nginx -t` 가 실패한다 — nginx.org 공식 저장소나 공식 이미지(`nginx:stable`, 1.30.8 에서 두 conf 확인)를 쓴다.
+- **nginx ≥ 1.25.1** (`http2 on;` 지시어. `ssl_reject_handshake` 는 ≥ 1.19.4). Ubuntu apt 의 nginx(22.04 1.18, 24.04 1.24)로는 안 된다 — `compose.prod.yaml` 이 공식 이미지 `nginx:1.30.8@sha256:7559…`(노트북 시험의 `nginx:stable` 과 같은 digest, `prod`·`bootstrap` 둘 다 `nginx -t` 확인)를 host network 로 띄운다.
 - 엣지 `limit_conn edge_conn 10`: HTTP/2 에서는 연결이 아니라 **IP 당 동시 stream(요청) 수**다. 같은 NAT(공유기) 뒤 카메라 여러 대가 하나로 합쳐 세지므로, 한 집에 카메라가 많으면 올린다(카메라당 동시 RPC ≈ 메타 1 + 클립 1).
-- 앱: gRPC `GRPC_ADDRESS` 는 기본값(127.0.0.1) 그대로, `GRPC_DEVICE_AUTH` 는 건드리지 않는다(기본 켜짐 — 끄면 loopback 이 아닌 bind 에서 기동 거부). REST 도 127.0.0.1 bind(`server.address`).
+- 앱(컨테이너): 컨테이너 안에서 0.0.0.0 bind + 호스트 127.0.0.1 에만 publish + `TRUSTED_PROXIES` 에 app-net 게이트웨이 — 셋이 한 묶음(`compose.prod.yaml` 머리 주석). nginx 의 연결은 게이트웨이 주소로 들어오므로 X-Forwarded-For(HTTP)와 x-real-ip(gRPC 기기 인증 실패 로그)를 그 패턴으로 믿는다. `GRPC_DEVICE_AUTH` 는 건드리지 않는다(기본 켜짐 — 끄면 loopback 이 아닌 bind 에서 기동 거부).
+- 대시보드 블록은 `X-Forwarded-For $remote_addr` 로 **덮어쓴다**(클라이언트가 보낸 값은 버림).
 - 보안 그룹: 443(·80) 만 연다. 50051·8080 은 열지 않는다.
 - `client_max_body_size 600m` 는 `spatialcam.clip.max-size`(512MB)보다 커야 한다 — 바꾸면 둘 다.
 - `grpc_read_timeout`/`grpc_send_timeout` 60 s ≥ 엣지 deadline(일반 2 s, 클립 10 s).
 - edge 블록의 `error_page 502 503 504 / 429` → trailers-only grpc-status(14 / 8)는 지우지 않는다 — 없으면 앱 재시작·과부하 때 클립이 dead-letter 된다(아래 절).
   edge 블록에 `deny`·`auth_*`·`return 403` 을 넣지 않는다(403 → 메타 7 = dead-letter. 클립은 엣지 분류 덕에 보관되지만 메타는 잃는다).
 - 로그: nginx `error_log` 를 debug 로 올리지 않는다, 앱의 `io.grpc.netty` 를 DEBUG 로 올리지 않는다 — 둘 다 헤더(x-device-secret)를 찍는다.
-- 인증서 갱신: `certbot renew` (systemd timer) + `nginx -s reload`.
+- 인증서 갱신: 호스트 certbot(systemd timer) + deploy hook `docker compose -f <절대 경로>/compose.prod.yaml exec -T nginx nginx -s reload`(`deploy/RUNBOOK.md` 5절).
+- 접근 로그: `/dev/stdout` → 컨테이너 로그(json-file 10m×3 회전). 컨테이너 쓰기 층에 파일로 쌓지 않는다.
 
 ## nginx 가 직접 만드는 오류와 엣지 분류 (`error_page` → gRPC trailers-only)
 
@@ -52,7 +55,7 @@ nginx 가 직접 내는 코드, edge/app 블록 분리(교차 자격 증명), �
 |---|---|
 | nginx | Docker `nginx:stable`(1.30.8), `-p 127.0.0.1:8443:8443` 만 (WSL mirrored 네트워킹에서 0.0.0.0 은 LAN 노출) |
 | 이름 | `edge.localhost`(엣지), `app.localhost`(대시보드) — 같은 8443, SNI/Host 로 블록 분리 |
-| 앱 | 기본값 그대로(`GRPC_ADDRESS=127.0.0.1`, 기기 인증 켬, reflection 끔) + `SERVER_ADDRESS=127.0.0.1`. Docker Desktop 컨테이너는 `host.docker.internal` 로 WSL 의 127.0.0.1 bind 에 닿는다(실측) |
+| 앱 | 기본값 그대로(`GRPC_ADDRESS=127.0.0.1`, 기기 인증 켬, reflection 끔) + `SERVER_ADDRESS=127.0.0.1`. Docker Desktop 컨테이너는 `host.docker.internal` 로 WSL 의 127.0.0.1 bind 에 닿는다(실측) 앱을 호스트에서 `bootRun` 할 때 기준 — 앱도 `compose.prod.yaml` 컨테이너로 띄우면 peer 가 docker 게이트웨이가 되므로 `TRUSTED_PROXIES` 에 그 게이트웨이를 loopback 과 함께 넣는다 |
 | 엣지 | `GRPC_SERVER_ADDRESS=127.0.0.1:8443 GRPC_TLS=1 GRPC_TLS_CA_FILE=<절대 경로>/.local/tls/ca.crt GRPC_TLS_SERVER_NAME=edge.localhost` — override 가 SNI·인증서 검증·`:authority` 셋 다에 쓰인다(nginx 로그로 확인) |
 
 1. 인증서(git 제외 `.local/tls/`, 키 0600):

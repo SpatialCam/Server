@@ -28,8 +28,9 @@ RUN groupadd --system --gid 10001 spatialcam && useradd --system --uid 10001 --g
 COPY --from=build /app.jar /app/app.jar
 USER spatialcam
 WORKDIR /app
-# 컨테이너 메모리 한도(compose mem_limit)의 비율로 힙을 잡는다. 나머지는 메타스페이스·스레드·Netty 직접 메모리
-ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+# 힙 = 컨테이너 한도(compose mem_limit 3g)의 60% ≈ 1.8 GB. 직접 메모리(Netty gRPC·클립 스트림 버퍼)는 256 MB 로 상한을 두어
+# 힙 + 직접 + 메타스페이스·스레드가 한도 안에 들게 한다(넘으면 커널 OOM kill 보다 JVM OOM → 종료 → restart 가 낫다)
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=60 -XX:MaxDirectMemorySize=256m -XX:+ExitOnOutOfMemoryError"
 EXPOSE 8080 50051
 # 포트가 열렸는지만 본다(actuator 없음). 앱 기동 실패는 프로세스 종료로 드러난다
 HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=3 \

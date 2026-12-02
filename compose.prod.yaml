@@ -3,11 +3,13 @@
 #   docker compose -f compose.prod.yaml --env-file .env up -d --build
 #   docker compose -f compose.prod.yaml logs -f server
 #
-# .env 는 .env.example 을 복사해 채운다(0600, 레포·이미지에 넣지 않음).
+# 절차 전체는 deploy/RUNBOOK.md. .env 는 .env.example 을 복사해 채운다(0600, 레포·이미지에 넣지 않음).
+# `down -v` 금지 — 볼륨(pgdata·qdrantdata = 이벤트·계정·벡터 전부)이 지워진다. 내릴 때는 `down` 만.
 #
-#   인터넷 ─443/80─▶ nginx(host network, TLS 종료) ─┬─ edge.<도메인> grpc_pass  ─▶ 127.0.0.1:50051 ┐ server 컨테이너
-#                                                 └─ app.<도메인>  proxy_pass ─▶ 127.0.0.1:8080  ┘ (127.0.0.1 에만 publish)
-#   server ─app-net─▶ postgres          server ─rag-net(internal)─▶ embedding · qdrant          server ─▶ AWS S3(인스턴스 역할)
+#   인터넷 ─443/80─▶ nginx(host network, TLS 종료) ─┬─ edge.spatialcam.site grpc_pass  ─▶ 127.0.0.1:50051 ┐ server 컨테이너
+#                                                 └─ app.spatialcam.site  proxy_pass ─▶ 127.0.0.1:8080  ┘ (127.0.0.1 에만 publish)
+#   server ─db-net(internal)─▶ postgres    server ─rag-net(internal)─▶ embedding · qdrant    server ─app-net─▶ AWS S3(인스턴스 역할)
+#   postgres·embedding·qdrant 는 internal 망에만 있어 밖으로(인터넷·IMDS 169.254.169.254) 나가지 못한다.
 #
 # 클라이언트 IP 묶음 — 아래 셋은 함께 바꾼다(하나라도 빠지면 접속 불가이거나 모든 사용자가 한 IP 로 집계된다):
 #   1) server 포트는 127.0.0.1 에만 publish — 바깥에서 8080·50051 로 직접 올 수 없다.
@@ -15,8 +17,10 @@
 #   3) nginx 의 요청은 docker 가 app-net 게이트웨이(172.30.0.1) 주소로 넘겨준다 → TRUSTED_PROXIES 에 그 게이트웨이.
 #      빠지면 X-Forwarded-For 를 믿지 않아 모든 클라이언트가 게이트웨이 IP 하나 — 한 명이 실패 시도 IP 한도를 채우면 전원 429.
 #      게이트웨이를 믿어도 되는 이유는 1) — 게이트웨이를 거쳐 들어올 수 있는 건 이 호스트의 프로세스(nginx)뿐이다.
-#      TRUSTED_PROXIES 를 지정하면 기본값(loopback)을 대체하므로 loopback 도 같이 적는다.
-name: spatialcam
+#      TRUSTED_PROXIES 를 지정하면 기본값(loopback)을 대체하므로 loopback 도 같이 적는다. gRPC 기기 인증 실패 로그의
+#      x-real-ip 도 같은 패턴으로 믿는다.
+# 프로젝트 이름은 개발 compose(spatialcam)와 다르게 — 같은 호스트에서 볼륨·네트워크를 공유하지 않게.
+name: spatialcam-prod
 
 x-logging: &logging
   driver: json-file
@@ -35,7 +39,8 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
-      - app-net
+      - db-net
+    mem_limit: 1g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U spatialcam -d spatialcam"]
       interval: 5s
@@ -58,6 +63,10 @@ services:
     env_file: .env
     # 이 구성이 정하는 값(.env 보다 우선)
     environment:
+      # 필수 비밀값 — 비면 compose 가 시작을 거부한다. JWT_SECRET 이 비면 기동마다 임의 키(재기동 = 전원 로그아웃),
+      # ADMIN_PASSWORD 가 비면 임의 비밀번호를 WARN 로그에 찍는다(로그 = 비밀값 유출 경로).
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
       DB_URL: jdbc:postgresql://postgres:5432/spatialcam
       DB_USER: spatialcam
       SERVER_ADDRESS: 0.0.0.0
@@ -71,9 +80,16 @@ services:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:50051:50051"
     networks:
-      - app-net
+      - app-net    # publish 포트·인터넷(AWS S3)
+      - db-net
       - rag-net
     mem_limit: 3g
+    # SSE 연결이 남아 있으면 graceful shutdown 이 Spring 기본 30 s 까지 기다린다 — 그보다 길게(그 전에 SIGKILL 되지 않게)
+    stop_grace_period: 40s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging: *logging
 
   embedding:
@@ -88,6 +104,8 @@ services:
       - "8000"
     networks:
       - rag-net
+    # [계산] 두 모델(e5-small + CLIP ViT-B/32) 가중치 + torch 런타임. EC2 첫 기동 때 docker stats 로 확인(런북)
+    mem_limit: 2g
     logging: *logging
 
   qdrant:
@@ -102,23 +120,27 @@ services:
       - qdrantdata:/qdrant/storage
     networks:
       - rag-net
+    mem_limit: 1g
     logging: *logging
 
   nginx:
-    # Ubuntu 24.04 apt 의 nginx 는 1.24 — spatialcam.conf 는 1.25.1+(http2 on;)가 필요해 공식 이미지를 쓴다.
+    # Ubuntu 24.04 apt 의 nginx 는 1.24 — 설정은 1.25.1+(http2 on;)가 필요해 공식 이미지를 쓴다. 노트북 TLS 시험에서 두 conf 를
+    # 확인한 nginx:stable 1.30.8 그 이미지를 digest 로 고정한다(태그가 움직여도 같은 바이너리).
     # host network: 실제 클라이언트 IP 를 보고(limit_req·X-Forwarded-For), upstream 은 127.0.0.1 의 publish 포트.
-    # 인증서는 호스트의 certbot(webroot)이 /etc/letsencrypt 에 받는다. 갱신 후 reload 는 certbot deploy hook 에서
-    # (docker compose -f compose.prod.yaml exec nginx nginx -s reload). 첫 발급 전에는 인증서가 없어 443 설정이 뜨지 않으므로
-    # NGINX_CONF 로 80 전용 설정을 먼저 쓴다(런북).
-    image: nginx:1.28-alpine
+    # 설정은 디렉터리째 마운트한다(conf.d 전체를 대체 — 이미지 기본 default.conf 가 섞이지 않고, git 이 파일을 새로 써도
+    # 단일 파일 bind mount 처럼 옛 inode 에 묶이지 않는다). 첫 발급 전에는 인증서가 없어 443 설정이 뜨지 않으므로
+    # NGINX_CONF_DIR=./deploy/nginx/bootstrap(80 전용)으로 먼저 띄운다. 인증서는 호스트 certbot(webroot)이 /etc/letsencrypt 에
+    # 받고, 갱신 후 reload 는 certbot deploy hook(deploy/RUNBOOK.md). 접근 로그는 stdout → 아래 json-file 회전.
+    image: nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
     restart: unless-stopped
     network_mode: host
     depends_on:
       - server
     volumes:
-      - ${NGINX_CONF:-./deploy/nginx/spatialcam.conf}:/etc/nginx/conf.d/default.conf:ro
+      - ${NGINX_CONF_DIR:-./deploy/nginx/prod}:/etc/nginx/conf.d:ro
       - /var/www/certbot:/var/www/certbot:ro
       - /etc/letsencrypt:/etc/letsencrypt:ro
+    mem_limit: 256m
     logging: *logging
 
 networks:
@@ -128,6 +150,9 @@ networks:
       config:
         - subnet: 172.30.0.0/24
           gateway: 172.30.0.1
+  # DB 내부망: postgres 는 밖으로 못 나가고(인터넷·IMDS) server 만 닿는다
+  db-net:
+    internal: true
   # RAG 내부망: 호스트 포트 publish 불가, 밖으로도 못 나감(가중치는 이미지에 포함)
   rag-net:
     internal: true
