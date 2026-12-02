@@ -1,0 +1,99 @@
+package com.spatialcam.server.search;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.SortedSet;
+
+import com.spatialcam.server.common.TextNormalizer;
+
+/**
+ * 질의 해석 결과의 공통 불변식 — 어느 {@link QueryInterpreter} 구현이든 같은 검사를 받는다(질의 해석 계획 2절). 위반은 규칙 id 만
+ * 돌려준다(값·원문 없음 — 12절). 같은 뜻의 다른 표기는 고쳐 쓰고(정규화), 뜻이 틀릴 수 있는 것만 거부한다.
+ *
+ * <ul>
+ *   <li><b>V1</b> from·to 는 함께(ParsedQuery 생성자) 그리고 from &lt; to.</li>
+ *   <li><b>V2</b> 범위 상한: 길이 ≤ {@value #MAX_SPAN_DAYS}일, from ≥ 기준 − {@value #MAX_SPAN_DAYS}일, to ≤ 기준 +
+ *       {@value #MAX_FUTURE_DAYS}일. 미래 쪽 여유는 규칙 파서의 실제 범위에서 정했다: "이번 달" 의 끝(다음 달 1일)이 최대 31일 뒤,
+ *       "이번 주말"·"이번 X요일" 이 최대 7일 뒤, "오늘 밤 1시" 가 다음날 02시 — 계약 테스트가 확인한다.</li>
+ *   <li><b>V3</b> 시간대: null 이거나 0–23 의 비지 않은 부분집합. 24개 전부면 "조건 없음" 으로 <b>정규화</b>(null), 범위 밖·빈 집합은 거부.</li>
+ *   <li><b>V4</b> people ⊂ 등록 이름(nameKey 비교 — 검색의 사람 필터와 같은 규칙), 중복 없음. 지어낸 이름은 사람 필터를 엉뚱하게 거므로
+ *       거부.</li>
+ *   <li><b>V5</b> text 는 TextNormalizer 정규화 + 앞뒤 공백 제거로 <b>정규화</b>, {@value #MAX_TEXT} code point 초과는 거부.</li>
+ *   <li><b>V6</b> 조건이 하나도 없는 빈 결과(필터만 ∧ 시간 조건 없음 ∧ 사람 없음)인데 원 질의에 글자·숫자가 있으면 거부 — 해석기가 질의를
+ *       다 지워 버린 경우. 규칙 결과에는 적용하지 않는다(규칙은 "?" 같은 질의에서만 그렇게 되고, 그건 이미 "결과 없음" 으로 처리한다).</li>
+ * </ul>
+ */
+public final class InterpretationValidator {
+
+    static final long MAX_SPAN_DAYS = 3651;
+    static final long MAX_FUTURE_DAYS = 32;
+    static final int MAX_TEXT = 200;
+
+    public enum Rule { V1_RANGE_ORDER, V2_RANGE_BOUNDS, V3_HOURS, V4_PEOPLE, V5_TEXT, V6_EMPTY }
+
+    /**
+     * @param normalized 정규화를 적용한 결과(위반이 있어도 채운다 — 호출자가 버린다)
+     * @param violations 거부 사유(규칙 id), 비면 통과
+     */
+    public record Result(ParsedQuery normalized, List<Rule> violations) {
+
+        public boolean valid() {
+            return violations.isEmpty();
+        }
+    }
+
+    public Result validate(QueryContext ctx, Interpretation interpretation) {
+        ParsedQuery p = interpretation.parsed();
+        List<Rule> violations = new ArrayList<>();
+
+        if (p.from() != null && !p.from().isBefore(p.to())) {
+            violations.add(Rule.V1_RANGE_ORDER);
+        }
+        if (p.from() != null && !withinBounds(ctx.reference(), p.from(), p.to())) {
+            violations.add(Rule.V2_RANGE_BOUNDS);
+        }
+
+        SortedSet<Integer> hours = p.hoursKst();
+        if (hours != null) {
+            if (hours.isEmpty() || hours.first() < 0 || hours.last() > 23) {
+                violations.add(Rule.V3_HOURS);
+            } else if (hours.size() == 24) {
+                hours = null;   // 하루 전체 = 조건 없음
+            }
+        }
+
+        Set<String> registered = new HashSet<>();
+        ctx.names().forEach(n -> registered.add(TextNormalizer.nameKey(n)));
+        Set<String> seen = new HashSet<>();
+        for (String person : p.people()) {
+            String key = person == null ? "" : TextNormalizer.nameKey(person);
+            if (key.isEmpty() || !registered.contains(key) || !seen.add(key)) {
+                violations.add(Rule.V4_PEOPLE);
+                break;
+            }
+        }
+
+        String text = TextNormalizer.normalize(p.text()).strip();
+        if (text.codePointCount(0, text.length()) > MAX_TEXT) {
+            violations.add(Rule.V5_TEXT);
+        }
+
+        ParsedQuery normalized = new ParsedQuery(p.from(), p.to(), hours, text, p.people());
+        if (interpretation.source() != Interpretation.Source.RULE && normalized.filterOnly()
+                && !normalized.hasTimeCondition() && !normalized.hasPeople()
+                && ctx.query().codePoints().anyMatch(Character::isLetterOrDigit)) {
+            violations.add(Rule.V6_EMPTY);
+        }
+        return new Result(normalized, List.copyOf(violations));
+    }
+
+    private static boolean withinBounds(Instant reference, Instant from, Instant to) {
+        return Duration.between(from, to).compareTo(Duration.ofDays(MAX_SPAN_DAYS)) <= 0
+                && !from.isBefore(reference.minus(Duration.ofDays(MAX_SPAN_DAYS)))
+                && !to.isAfter(reference.plus(Duration.ofDays(MAX_FUTURE_DAYS)));
+    }
+}

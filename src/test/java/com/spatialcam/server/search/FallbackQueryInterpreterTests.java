@@ -1,0 +1,138 @@
+package com.spatialcam.server.search;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.TreeSet;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.web.client.ResourceAccessException;
+
+/**
+ * Fallback 데코레이터 — 가짜 LLM(이 테스트 소스에만 있는 스텁)이 정상·예외·timeout·불변식 위반을 낼 때 각각의 결과와 로그.
+ * 운영에는 조립하지 않는다(빈 아님).
+ */
+@ExtendWith(OutputCaptureExtension.class)
+class FallbackQueryInterpreterTests {
+
+    private static final Instant REF = Instant.parse("2026-11-25T12:00:00Z");   // 수요일 21:00 KST
+    private static final List<String> NAMES = List.of("엄마");
+    private static final QueryContext CTX = new QueryContext("어제 엄마가 넘어진 영상", REF, NAMES);
+
+    private final RuleBasedQueryInterpreter rule = new RuleBasedQueryInterpreter(new QueryParser());
+
+    /** 가짜 LLM: ctx → 결과(또는 예외). */
+    private static final class StubLlmQueryInterpreter implements QueryInterpreter {
+        volatile Function<QueryContext, ParsedQuery> answer;
+
+        StubLlmQueryInterpreter(Function<QueryContext, ParsedQuery> answer) {
+            this.answer = answer;
+        }
+
+        @Override
+        public Interpretation interpret(QueryContext ctx) {
+            return new Interpretation(answer.apply(ctx), Interpretation.Source.LLM, null);
+        }
+    }
+
+    private FallbackQueryInterpreter around(StubLlmQueryInterpreter llm) {
+        return new FallbackQueryInterpreter(llm, rule, new InterpretationValidator());
+    }
+
+    private ParsedQuery ruleResult() {
+        return rule.interpret(CTX).parsed();
+    }
+
+    @Test
+    void aValidModelAnswerIsUsedAsIsAndNormalized() {
+        ParsedQuery answer = new ParsedQuery(REF.minus(Duration.ofDays(1)), REF, null, " 넘어진 영상 ", List.of("엄마"));
+        Interpretation result = around(new StubLlmQueryInterpreter(ctx -> answer)).interpret(CTX);
+        assertThat(result.source()).isEqualTo(Interpretation.Source.LLM);
+        assertThat(result.fallbackReason()).isNull();
+        assertThat(result.parsed().text()).isEqualTo("넘어진 영상");
+        assertThat(result.parsed().people()).containsExactly("엄마");
+    }
+
+    @Test
+    void anErrorFallsBackToTheRuleParser() {
+        Interpretation result = around(new StubLlmQueryInterpreter(ctx -> {
+            throw new RagDependencyException("llm", "interpret", 503);
+        })).interpret(CTX);
+        assertThat(result.source()).isEqualTo(Interpretation.Source.FALLBACK);
+        assertThat(result.fallbackReason()).isEqualTo(Interpretation.FallbackReason.ERROR);
+        assertThat(result.parsed()).isEqualTo(ruleResult());
+        assertThat(result.label()).isEqualTo("fallback(error)");
+    }
+
+    @Test
+    void timeoutsAreClassifiedFromTheCauseChain() {
+        for (RuntimeException timeout : List.of(
+                new ResourceAccessException("read timed out", new SocketTimeoutException("x")),
+                new RuntimeException(new HttpTimeoutException("x")),
+                new IllegalStateException(new java.util.concurrent.TimeoutException()))) {
+            Interpretation result = around(new StubLlmQueryInterpreter(ctx -> {
+                throw timeout;
+            })).interpret(CTX);
+            assertThat(result.fallbackReason()).as(timeout.toString()).isEqualTo(Interpretation.FallbackReason.TIMEOUT);
+            assertThat(result.parsed()).isEqualTo(ruleResult());
+        }
+    }
+
+    @Test
+    void invariantViolationsFallBackAsInvalid() {
+        List<ParsedQuery> broken = List.of(
+                new ParsedQuery(null, null, null, "넘어진 영상", List.of("할머니")),             // 지어낸 이름(V4)
+                new ParsedQuery(REF, REF.minus(Duration.ofDays(1)), null, "넘어진 영상", List.of()),   // 뒤집힌 범위(V1)
+                new ParsedQuery(null, null, new TreeSet<>(List.of(25)), "넘어진", List.of()),       // 범위 밖 시(V3)
+                new ParsedQuery(null, null, null, "", List.of()));                               // 다 지움(V6)
+        for (ParsedQuery answer : broken) {
+            Interpretation result = around(new StubLlmQueryInterpreter(ctx -> answer)).interpret(CTX);
+            assertThat(result.source()).as(answer.toString()).isEqualTo(Interpretation.Source.FALLBACK);
+            assertThat(result.fallbackReason()).isEqualTo(Interpretation.FallbackReason.INVALID);
+            assertThat(result.parsed()).isEqualTo(ruleResult());
+        }
+    }
+
+    @Test
+    void allDayHoursAreNormalizedNotRejected() {
+        TreeSet<Integer> allDay = IntStream.range(0, 24).boxed().collect(Collectors.toCollection(TreeSet::new));
+        Interpretation result = around(new StubLlmQueryInterpreter(
+                ctx -> new ParsedQuery(null, null, allDay, "넘어진 영상", List.of()))).interpret(CTX);
+        assertThat(result.source()).isEqualTo(Interpretation.Source.LLM);
+        assertThat(result.parsed().hoursKst()).isNull();
+    }
+
+    /** 연속 실패는 첫 번째만 WARN, 회복 시 INFO 1회 — 로그에 질의·이름·예외 메시지가 없다. */
+    @Test
+    void consecutiveFallbacksWarnOnceAndRecoveryIsLoggedOnce(CapturedOutput output) {
+        ParsedQuery good = new ParsedQuery(null, null, null, "넘어진 영상", List.of());
+        StubLlmQueryInterpreter llm = new StubLlmQueryInterpreter(ctx -> {
+            throw new IllegalStateException("엄마가 들어간 비밀 메시지");
+        });
+        FallbackQueryInterpreter fallback = around(llm);
+        for (int i = 0; i < 3; i++) {
+            fallback.interpret(CTX);
+        }
+        assertThat(fallback.consecutiveFallbacks()).isEqualTo(3);
+        llm.answer = ctx -> good;
+        assertThat(fallback.interpret(CTX).source()).isEqualTo(Interpretation.Source.LLM);
+        fallback.interpret(CTX);
+
+        assertThat(fallback.consecutiveFallbacks()).isZero();
+        String out = output.getOut() + output.getErr();
+        assertThat(out.split("query interpreter fell back", -1)).hasSize(2);
+        assertThat(out).contains("ERROR (IllegalStateException)");
+        assertThat(out.split("query interpreter recovered after 3 fallbacks", -1)).hasSize(2);
+        assertThat(out).doesNotContain("비밀").doesNotContain("엄마").doesNotContain("넘어진");
+    }
+}

@@ -1,0 +1,88 @@
+package com.spatialcam.server.search;
+
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * primary 해석기(나중의 LLM)를 감싸는 데코레이터: primary 가 예외를 던지거나 결과가 불변식({@link InterpretationValidator})을 어기면
+ * fallback(규칙 해석기)의 결과를 {@link Interpretation.Source#FALLBACK}(사유)로 돌려준다 — 검색은 primary 장애와 무관하게 결정적인 규칙
+ * 해석으로 계속된다(REQ-03 시간 조건 해석 보장, 성능·가용성을 외부 서비스와 분리).
+ *
+ * <ul>
+ *   <li>통과한 primary 결과는 정규화(V3·V5)를 적용해 출처 그대로 돌려준다.</li>
+ *   <li>timeout 은 primary 가 자기 I/O 에 걸고(동기 호출), 여기서는 예외를 TIMEOUT / ERROR 로 <b>분류만</b> 한다.</li>
+ *   <li>fallback 결과도 검사한다 — 어기면(규칙 버그) 규칙 id 만 WARN 하고 그대로 쓴다(더 물러설 곳이 없고, 지금보다 나빠지지 않게).</li>
+ *   <li>로그: 연속 실패의 첫 번째만 WARN(사유·예외 클래스 또는 규칙 id), 회복 시 INFO 1회(횟수) — SearchService 의 CLIP 실패와 같은
+ *       방식. 질의·이름·예외 메시지(원문이 들어갈 수 있다)는 남기지 않는다(12절).</li>
+ *   <li>운영에는 아직 조립하지 않는다(빈 아님) — LLM 해석기를 붙일 때 설정으로 {@code Fallback(llm, rule)} 를 만든다.</li>
+ * </ul>
+ */
+public class FallbackQueryInterpreter implements QueryInterpreter {
+
+    private static final Logger log = LoggerFactory.getLogger(FallbackQueryInterpreter.class);
+
+    private final QueryInterpreter primary;
+    private final QueryInterpreter fallback;
+    private final InterpretationValidator validator;
+    private final AtomicInteger failures = new AtomicInteger();
+
+    public FallbackQueryInterpreter(QueryInterpreter primary, QueryInterpreter fallback, InterpretationValidator validator) {
+        this.primary = primary;
+        this.fallback = fallback;
+        this.validator = validator;
+    }
+
+    @Override
+    public Interpretation interpret(QueryContext ctx) {
+        Interpretation result;
+        try {
+            result = primary.interpret(ctx);
+        } catch (RuntimeException e) {
+            Interpretation.FallbackReason reason = isTimeout(e) ? Interpretation.FallbackReason.TIMEOUT
+                    : Interpretation.FallbackReason.ERROR;
+            return fallBack(ctx, reason, e.getClass().getSimpleName());
+        }
+        InterpretationValidator.Result checked = validator.validate(ctx, result);
+        if (!checked.valid()) {
+            return fallBack(ctx, Interpretation.FallbackReason.INVALID, checked.violations().toString());
+        }
+        int n = failures.getAndSet(0);
+        if (n > 0) {
+            log.info("query interpreter recovered after {} fallbacks", n);
+        }
+        return new Interpretation(checked.normalized(), result.source(), result.fallbackReason());
+    }
+
+    private Interpretation fallBack(QueryContext ctx, Interpretation.FallbackReason reason, String detail) {
+        if (failures.getAndIncrement() == 0) {
+            log.warn("query interpreter fell back to the rule parser: {} ({})", reason, detail);
+        }
+        Interpretation f = fallback.interpret(ctx);
+        InterpretationValidator.Result checked = validator.validate(ctx, f);
+        if (!checked.valid()) {
+            log.warn("fallback interpretation breaks {} - used as is", checked.violations());
+            return new Interpretation(f.parsed(), Interpretation.Source.FALLBACK, reason);
+        }
+        return new Interpretation(checked.normalized(), Interpretation.Source.FALLBACK, reason);
+    }
+
+    /** 원인 사슬에 timeout 계열 예외가 있는가(HTTP 클라이언트·소켓·Future). */
+    static boolean isTimeout(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t instanceof HttpTimeoutException || t instanceof SocketTimeoutException || t instanceof TimeoutException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 연속 fallback 수(테스트·관찰용). */
+    int consecutiveFallbacks() {
+        return failures.get();
+    }
+}
