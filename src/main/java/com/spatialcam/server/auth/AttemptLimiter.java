@@ -15,7 +15,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import com.spatialcam.server.common.TextNormalizer;
+import com.spatialcam.server.common.LogSafe;
 import com.spatialcam.server.common.TooManyAttemptsException;
 
 /**
@@ -29,8 +29,10 @@ import com.spatialcam.server.common.TooManyAttemptsException;
  *   <li><b>없는 아이디·카메라도 똑같이 센다</b> — 존재와 무관하게 같은 시점에 잠겨, 잠금으로 계정을 알아낼 수 없다.</li>
  *   <li><b>잠겨 있으면 bcrypt 전에 429</b>({@link #check}) — 잠금 중엔 맞는 비밀번호도 거절(다르게 답하면 잠금 중에도 추측이 된다).</li>
  *   <li>고정 창(그 카운터의 첫 실패부터) 안에서 max 번 실패하면 lockout 동안 잠긴다. 잠금이 끝나면 카운터는 새로 시작.</li>
- *   <li>비교 키는 정규화(NFC·보이지 않는 글자 제거·소문자) — 대소문자 바꿔 치기로 카운터를 우회하지 못하게. 대소문자만 다른 두 계정
- *       ("Alice"/"alice")은 카운터를 같이 쓴다(보수적인 쪽). 키 길이는 {@value #MAX_KEY_CHARS}자에서 자른다(긴 입력으로 메모리를 쓰지 못하게).</li>
+ *   <li>키는 <b>입력 그대로</b>(정규화 없음) — 조회가 정확히 일치(username "Alice" ≠ "alice", cameraId 도)라 정규화가 막아 줄 우회가
+ *       없다. 정규화하면 오히려 공격자가 "alice" 로 가입해 성공 로그인으로 피해자 "Alice" 의 쌍·대상 카운터를 지울 수 있다(검토 M1).
+ *       대소문자 변형은 서로 다른(대부분 없는) 계정이라 IP 층이 센다. 키 길이는 {@value #MAX_KEY_CHARS}자에서 자른다(긴 입력으로 메모리를
+ *       쓰지 못하게 — 가입 아이디는 32자, 카메라 id 는 그보다 짧다).</li>
  * </ul>
  *
  * <p><b>저장</b>: 인메모리(단일 인스턴스 배포, nginx IP 한도가 바깥층). 재시작하면 초기화되고 서버가 여러 대면 따로 센다 — 한계로
@@ -39,8 +41,9 @@ import com.spatialcam.server.common.TooManyAttemptsException;
  * <p><b>동시성</b>: check 와 failed 사이에 동시에 들어온 요청은 모두 bcrypt 까지 간다 — 한 번에 몰린 요청 수만큼 한도를 넘을 수 있다
  * (nginx 의 IP 요청 한도가 그 폭을 막는다). 카운터 하나의 갱신은 원자적이다(ConcurrentHashMap.compute).
  *
- * <p><b>로그</b>: 잠금이 <b>시작될 때만</b> INFO 1줄(경로·카운터 종류·username/cameraId/userId — 기존 실패 로그와 같은 수준). IP 는
- * 남기지 않는다(nginx 접근 로그에 있다). 잠금 중 거절은 남기지 않는다(로그 홍수 방지).
+ * <p><b>로그</b>: 잠금이 <b>시작될 때만</b> INFO 1줄(경로·카운터 종류). 로그인 아이디는 남기지 않는다 — 아이디 칸에 비밀번호를 친
+ * 경우가 있다. cameraId 는 제어 문자를 지우고 길이를 줄여 남긴다({@link LogSafe}), userId 는 숫자. IP 는 남기지 않는다(nginx 접근 로그에
+ * 있다). 잠금 중 거절은 남기지 않는다(로그 홍수 방지).
  */
 @Component
 public class AttemptLimiter {
@@ -54,7 +57,7 @@ public class AttemptLimiter {
     private enum Kind { PAIR, SUBJECT, IP }
 
     /**
-     * 한 시도의 세 키(정규화 전 값). subject 는 로그에 남겨도 되는 값(username·cameraId·userId)이어야 한다.
+     * 한 시도의 세 키(입력 그대로). subject 는 잠금 로그에 로그인 외 경로에서만 {@link LogSafe} 를 거쳐 남는다.
      *
      * @param pairWith 쌍의 다른 쪽(로그인·찾기는 IP, 등록은 cameraId)
      */
@@ -149,7 +152,7 @@ public class AttemptLimiter {
             if (lockedNow[0]) {
                 log.info("{} attempts locked for {}: {} limit reached{}", scope.name().toLowerCase(Locale.ROOT),
                         limits.lockout(), kind.name().toLowerCase(Locale.ROOT),
-                        kind == Kind.IP ? "" : " subject='" + normalize(keys.subject()) + "'");
+                        kind == Kind.IP || scope == Scope.LOGIN ? "" : " subject='" + LogSafe.value(keys.subject()) + "'");
             }
         }
     }
@@ -158,6 +161,14 @@ public class AttemptLimiter {
     public void succeeded(Scope scope, Keys keys) {
         counters.remove(key(scope, Kind.PAIR, keys));
         counters.remove(key(scope, Kind.SUBJECT, keys));
+    }
+
+    /**
+     * 쌍 카운터만 지운다 — 대상이 시도 주체 자신인 경로(카메라 등록: 대상 = userId)용. 그 사용자의 성공이 자기 대상 카운터를 지우면
+     * 한도 직전마다 성공 한 번으로 대상 층을 되돌릴 수 있다(검토 S1).
+     */
+    public void clearPair(Scope scope, Keys keys) {
+        counters.remove(key(scope, Kind.PAIR, keys));
     }
 
     /** 카운터 수(관찰·테스트용). */
@@ -231,22 +242,18 @@ public class AttemptLimiter {
 
     private static String key(Scope scope, Kind kind, Keys keys) {
         String value = switch (kind) {
-            case PAIR -> normalize(keys.subject()) + "\u0000" + normalize(keys.pairWith());
-            case SUBJECT -> normalize(keys.subject());
+            case PAIR -> keyPart(keys.subject()) + "\u0000" + keyPart(keys.pairWith());
+            case SUBJECT -> keyPart(keys.subject());
             case IP -> keys.ip() == null ? "" : keys.ip();
         };
         return scope.name() + "|" + kind.name() + "|" + value;
     }
 
-    /**
-     * 비교 키: 이름 비교 키와 같은 규칙(NFC·보이지 않는 글자·전각 + 앞뒤 공백 제거 + 소문자), {@value #MAX_KEY_CHARS}자까지. 아주 긴 입력은
-     * 정규화 전에 먼저 자른다(로그인 아이디는 형식 검사 없이 들어온다 — 긴 값으로 정규화 CPU 를 쓰지 못하게).
-     */
-    static String normalize(String value) {
-        if (value != null && value.length() > MAX_KEY_CHARS * 4) {
-            value = value.substring(0, MAX_KEY_CHARS * 4);
+    /** 키 조각: 입력 그대로(정규화 없음 — 조회가 정확히 일치), null 은 빈 값, {@value #MAX_KEY_CHARS}자까지. */
+    static String keyPart(String value) {
+        if (value == null) {
+            return "";
         }
-        String s = TextNormalizer.nameKey(value);
-        return s.length() > MAX_KEY_CHARS ? s.substring(0, MAX_KEY_CHARS) : s;
+        return value.length() > MAX_KEY_CHARS ? value.substring(0, MAX_KEY_CHARS) : value;
     }
 }

@@ -19,6 +19,7 @@ import com.spatialcam.server.auth.UserAccount;
 import com.spatialcam.server.auth.UserStore;
 import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.common.LogSafe;
 
 /**
  * 카메라 업무: 출고(운영자), 등록 claim·목록(사용자).
@@ -112,15 +113,15 @@ public class CameraService {
         boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
         if (row.isEmpty() || !matches) {
             attempts.failed(AttemptLimiter.Scope.CLAIM, keys);
-            log.info("camera claim failed camera='{}' by '{}'", cameraId, username);
+            log.info("camera claim failed camera='{}' by '{}'", LogSafe.value(cameraId), username);   // 형식 검사 전 입력
             throw new InvalidRequestException(CLAIM_FAILED);
         }
 
         Long owner = row.get().ownerId();
-        if (owner == null || owner == user.id()) {
-            attempts.succeeded(AttemptLimiter.Scope.CLAIM, keys);
-        }
+        // 실제 등록 성공은 쌍(사용자, 카메라)만 지운다 — 대상(userId)은 시도 주체 자신이라, 지우면 한도 직전마다 성공 한 번으로 대상 층을
+        // 되돌릴 수 있다. 이미 내 카메라(멱등 재등록)는 아무것도 지우지 않는다(검토 S1: 항상 성공하므로 리셋 수단이 된다)
         if (owner == null) {
+            attempts.clearPair(AttemptLimiter.Scope.CLAIM, keys);
             Instant now = clock.instant();
             store.assignOwner(cameraId, user.id(), now);
             log.info("camera claimed camera='{}' by '{}'", cameraId, username);

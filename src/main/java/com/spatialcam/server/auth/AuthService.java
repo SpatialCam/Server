@@ -17,6 +17,7 @@ import org.springframework.stereotype.Service;
 
 import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.InvalidRequestException;
+import com.spatialcam.server.common.LogSafe;
 
 /**
  * 계정 업무: 로그인, 가입, 비밀번호 찾기(기기 인증 → 재설정 토큰), 비밀번호 재설정.
@@ -78,7 +79,8 @@ public class AuthService {
         boolean matches = passwordEncoder.matches(password, hash); // 계정 유무와 무관하게 항상 수행
         if(user.isEmpty() || !matches){
             attempts.failed(AttemptLimiter.Scope.LOGIN, keys);
-            log.info("login failed for username='{}'", username);
+            // 아이디는 남기지 않는다 — 아이디 칸에 비밀번호를 친 경우 그대로 기록된다(검토 nit). 성공 로그의 아이디는 실제 계정 이름
+            log.info("login failed");
             return Optional.empty();
         }
         attempts.succeeded(AttemptLimiter.Scope.LOGIN, keys);
@@ -132,7 +134,7 @@ public class AuthService {
         boolean matches = deviceSecret != null && passwordEncoder.matches(deviceSecret, hash);   // 항상 수행
         if (camera.isEmpty() || !matches) {
             attempts.failed(AttemptLimiter.Scope.RECOVERY, keys);
-            log.info("recovery failed for camera='{}'", cameraId);
+            log.info("recovery failed for camera='{}'", LogSafe.value(cameraId));   // 형식 검사 전 입력
             return Optional.empty();
         }
         attempts.succeeded(AttemptLimiter.Scope.RECOVERY, keys);

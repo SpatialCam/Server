@@ -79,15 +79,63 @@ class AttemptLimiterTests {
     }
 
     @Test
-    void keysAreNormalizedAndBounded() {
-        fail(keys("Alice", "203.0.113.1"), 1);
-        fail(keys(" ALICE", "203.0.113.1"), 1);
-        fail(keys("alice​", "203.0.113.1"), 1);             // 보이지 않는 글자도 같은 카운터
+    void keysAreExactAndBounded() {
+        // 조회가 정확히 일치라 키도 입력 그대로 — "alice" 의 성공이 "Alice" 의 카운터를 지우지 못한다(검토 M1)
+        AttemptLimiter.Keys victim = keys("Alice", "203.0.113.1");
+        fail(victim, 2);
+        limiter.succeeded(LOGIN, keys("alice", "203.0.113.1"));
+        fail(victim, 1);
 
-        assertThatThrownBy(() -> limiter.check(LOGIN, keys("alice", "203.0.113.1")))
-                .isInstanceOf(TooManyAttemptsException.class);
-        assertThat(AttemptLimiter.normalize("x".repeat(10_000))).hasSize(AttemptLimiter.MAX_KEY_CHARS);
-        assertThat(AttemptLimiter.normalize(null)).isEmpty();
+        assertThatThrownBy(() -> limiter.check(LOGIN, victim)).isInstanceOf(TooManyAttemptsException.class);
+        assertThatCode(() -> limiter.check(LOGIN, keys("alice", "203.0.113.1"))).doesNotThrowAnyException();
+        assertThat(AttemptLimiter.keyPart("x".repeat(10_000))).hasSize(AttemptLimiter.MAX_KEY_CHARS);
+        assertThat(AttemptLimiter.keyPart(null)).isEmpty();
+    }
+
+    @Test
+    void clearPairKeepsTheSubjectCounter() {
+        AttemptLimiter limits = new AttemptLimiter(properties(3, 3, 30, 1000), clock);
+        for (int i = 0; i < 2; i++) {
+            limits.failed(LOGIN, keys("user-7", "cam-" + i));
+        }
+        limits.clearPair(LOGIN, keys("user-7", "cam-0"));
+        limits.failed(LOGIN, keys("user-7", "cam-9"));            // 대상 3번째 실패 — 쌍을 지워도 대상은 그대로 셌다
+
+        assertThatThrownBy(() -> limits.check(LOGIN, keys("user-7", "cam-new"))).isInstanceOf(TooManyAttemptsException.class);
+    }
+
+    @Test
+    void concurrentFailuresAreAllCounted() throws Exception {
+        AttemptLimiter limits = new AttemptLimiter(properties(800, 10_000, 10_000, 1000), clock);
+        AttemptLimiter.Keys k = keys("alice", "203.0.113.1");
+        int threads = 8;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.util.concurrent.Future<?>> done = new java.util.ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            done.add(pool.submit(() -> {
+                start.await();
+                for (int i = 0; i < 100; i++) {                  // 8 × 100 = 800 — 하나라도 잃으면 잠기지 않는다
+                    limits.failed(LOGIN, k);
+                }
+                return null;
+            }));
+        }
+        start.countDown();
+        for (java.util.concurrent.Future<?> f : done) {
+            f.get();
+        }
+        pool.shutdown();
+
+        assertThatThrownBy(() -> limits.check(LOGIN, k)).isInstanceOf(TooManyAttemptsException.class);
+    }
+
+    @Test
+    void logValuesDropControlCharactersAndAreBounded() {
+        assertThat(com.spatialcam.server.common.LogSafe.value("cam-1\r\nINFO forged\u001b[31m​"))
+                .isEqualTo("cam-1??INFO forged?[31m?");
+        assertThat(com.spatialcam.server.common.LogSafe.value("x".repeat(500))).hasSize(65).endsWith("…");
+        assertThat(com.spatialcam.server.common.LogSafe.value(null)).isEmpty();
     }
 
     @Test

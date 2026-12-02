@@ -9,8 +9,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.tomcat.autoconfigure.TomcatServerProperties;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Import;
@@ -54,6 +56,9 @@ class AttemptLimitApiTests {
 
     @Value("${local.server.port}")
     int port;
+
+    @Autowired
+    TomcatServerProperties tomcat;
 
     private RestClient http;
     private String username;
@@ -134,13 +139,43 @@ class AttemptLimitApiTests {
     }
 
     @Test
-    void caseVariantsShareTheCounter() {
+    void aCaseVariantAccountCannotClearTheVictimsCounters() {
+        // 검토 M1: 조회는 정확히 일치("Victim" ≠ "victim") — 공격자가 소문자 계정으로 성공해도 피해자 카운터는 그대로
+        String victim = "V" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
+        String attacker = victim.toLowerCase();
+        signup(victim);
+        signup(attacker);
         String ip = freshIp();
-        login(username.toUpperCase(), "wrong-1", ip);
-        login(" " + username.toUpperCase(), "wrong-2", ip);
-        login(username, "wrong-3", ip);
+        login(victim, "wrong-1", ip);
+        login(victim, "wrong-2", ip);
+        assertThat(login(attacker, PASSWORD, ip).getStatusCode().value()).isEqualTo(200);
+        assertThat(login(victim, "wrong-3", ip).getStatusCode().value()).isEqualTo(401);
+
+        assertThat(login(victim, PASSWORD, ip).getStatusCode().value()).isEqualTo(429);
+        assertThat(login(attacker, PASSWORD, ip).getStatusCode().value()).isEqualTo(200);   // 다른 계정 = 다른 카운터
+    }
+
+    @Test
+    void aSuccessfulLoginKeepsTheAddressCounter() {
+        String ip = freshIp();
+        for (int i = 0; i < 7; i++) {
+            login("probe" + i + UUID.randomUUID().toString().substring(0, 6), PASSWORD, ip);
+        }
+        assertThat(login(username, PASSWORD, ip).getStatusCode().value()).isEqualTo(200);   // IP 카운터는 지우지 않는다
+        assertThat(login("probe-last" + UUID.randomUUID().toString().substring(0, 6), PASSWORD, ip)
+                .getStatusCode().value()).isEqualTo(401);                                     // IP 8번째 실패 → 잠김
 
         assertThat(login(username, PASSWORD, ip).getStatusCode().value()).isEqualTo(429);
+    }
+
+    @Test
+    void failedLoginLogsDoNotContainTheTypedUsername(CapturedOutput output) {
+        String typedSecret = "Pw" + UUID.randomUUID().toString().substring(0, 8);   // 아이디 칸에 비밀번호를 친 경우
+        String ip = freshIp();
+        for (int i = 0; i < 3; i++) {
+            login(typedSecret, PASSWORD, ip);
+        }
+        assertThat(output).contains("login failed").contains("login attempts locked").doesNotContain(typedSecret);
     }
 
     @Test
@@ -164,6 +199,29 @@ class AttemptLimitApiTests {
     }
 
     @Test
+    void anUnknownCameraLocksRecoveryAtTheSameAttempt() {
+        String ghost = "cam-" + UUID.randomUUID();
+        String ip = freshIp();
+        for (int i = 0; i < 3; i++) {
+            assertThat(recover(ghost, "wrong-secret-" + i, ip).getStatusCode().value()).isEqualTo(400);
+        }
+        assertThat(recover(ghost, "wrong-secret-x", ip).getStatusCode().value()).isEqualTo(429);   // 있는 카메라와 같은 시점
+    }
+
+    @Test
+    void aRecoverySuccessClearsTheCameraCounters() {
+        String[] camera = claimed(token(username));
+        String ip = freshIp();
+        recover(camera[0], "wrong-secret-1", ip);
+        recover(camera[0], "wrong-secret-2", ip);
+        assertThat(recover(camera[0], camera[1], ip).getStatusCode().value()).isEqualTo(200);
+        recover(camera[0], "wrong-secret-3", ip);
+        recover(camera[0], "wrong-secret-4", ip);
+
+        assertThat(recover(camera[0], camera[1], ip).getStatusCode().value()).isEqualTo(200);   // 합치면 4번이지만 성공이 비웠다
+    }
+
+    @Test
     void claimIsLimitedPerUserAndCameraNotPerAddress() {
         String[] camera = provision();
         String token = token(username);
@@ -176,12 +234,70 @@ class AttemptLimitApiTests {
         assertThat(claim(token(newUser()), camera[0], camera[1], freshIp()).getStatusCode().value()).isEqualTo(201);
     }
 
+    @Test
+    void reclaimingMyOwnCameraDoesNotResetTheAccountCounter() {
+        // 검토 S1: 이미 내 카메라 재등록(항상 200)이 userId 카운터를 지우면 한도 직전마다 리셋 수단이 된다
+        String token = token(username);
+        String[] mine = claimed(token);
+        for (int i = 0; i < 4; i++) {                                     // 카메라마다 쌍 1번 — 대상(userId)만 4까지 쌓인다
+            assertThat(claim(token, provision()[0], "wrong-secret", freshIp()).getStatusCode().value()).isEqualTo(400);
+        }
+        assertThat(claim(token, mine[0], mine[1], freshIp()).getStatusCode().value()).isEqualTo(200);
+        assertThat(claim(token, provision()[0], "wrong-secret", freshIp()).getStatusCode().value()).isEqualTo(400);   // 5번째
+
+        String[] fresh = provision();
+        assertThat(claim(token, fresh[0], fresh[1], freshIp()).getStatusCode().value()).isEqualTo(429);
+    }
+
+    @Test
+    void theRightSecretForSomeoneElsesCameraCountsAsAFailure() {
+        String[] taken = claimed(token(newUser()));
+        String token = token(username);
+        for (int i = 0; i < 3; i++) {
+            assertThat(claim(token, taken[0], taken[1], freshIp()).getStatusCode().value()).isEqualTo(400);
+        }
+        assertThat(claim(token, taken[0], taken[1], freshIp()).getStatusCode().value()).isEqualTo(429);
+    }
+
+    @Test
+    void aWrongSecretForAnUnclaimedCameraCountsAsAFailure() {
+        String[] camera = provision();
+        String token = token(username);
+        for (int i = 0; i < 3; i++) {
+            assertThat(claim(token, camera[0], "wrong-secret-" + i, freshIp()).getStatusCode().value()).isEqualTo(400);
+        }
+        assertThat(claim(token, camera[0], camera[1], freshIp()).getStatusCode().value()).isEqualTo(429);   // 주인 없음이어도
+    }
+
+    @Test
+    void onlyLoopbackPeersAreTrustedForForwardedAddresses() {
+        // 검토 S2: Tomcat 기본값(사설 대역 전체)이 아니라 loopback 만 — 배포에서는 TRUSTED_PROXIES 로 nginx 쪽 주소를 준다
+        java.util.regex.Pattern trusted = java.util.regex.Pattern.compile(tomcat.getRemoteip().getInternalProxies());
+        assertThat(trusted.matcher("127.0.0.1").matches()).isTrue();
+        assertThat(trusted.matcher("0:0:0:0:0:0:0:1").matches()).isTrue();
+        assertThat(trusted.matcher("10.0.0.5").matches()).isFalse();
+        assertThat(trusted.matcher("172.17.0.1").matches()).isFalse();
+        assertThat(trusted.matcher("192.168.0.10").matches()).isFalse();
+        assertThat(trusted.matcher("100.64.0.1").matches()).isFalse();
+    }
+
     private String newUser() {
         String name = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        signup(name);
+        return name;
+    }
+
+    private void signup(String name) {
         assertThat(post("/api/auth/signup", null, null,
                 Map.of("username", name, "password", PASSWORD, "privacyConsent", true)).getStatusCode().value())
                 .isEqualTo(201);
-        return name;
+    }
+
+    /** 이 사용자 계정에 붙인 카메라. @return {cameraId, deviceSecret} */
+    private String[] claimed(String token) {
+        String[] camera = provision();
+        assertThat(claim(token, camera[0], camera[1], freshIp()).getStatusCode().value()).isEqualTo(201);
+        return camera;
     }
 
     private String token(String user) {
