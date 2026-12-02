@@ -25,7 +25,8 @@ import software.amazon.awssdk.services.s3.presigner.S3Presigner;
  * S3 클라이언트·서명기. 모드(로컬 MinIO / AWS S3)와 자격 증명 선택 규칙은 {@link S3Properties}.
  *
  * <p>자격 증명 공급자는 빈 하나를 S3Client 와 S3Presigner 가 같이 쓴다 — 인스턴스 역할의 임시 자격 증명 캐시·갱신이 한 곳.
- * 기본 공급자 체인은 첫 요청 때 자격 증명을 찾는다(기동 시 IMDS 에 접속하지 않음) — 역할이 없으면 첫 S3 요청이 실패한다.
+ * 기본 공급자 체인은 빈을 만들 때가 아니라 첫 요청 때 자격 증명을 찾는다. 첫 요청은 기동 직후 warmUp 의 HeadBucket 이라
+ * 역할이 없거나 IMDS 에 닿지 않으면 그때 WARN 이 남는다(기동은 계속된다).
  */
 @Configuration(proxyBeanMethods = false)
 public class S3Config {
