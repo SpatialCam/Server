@@ -33,6 +33,10 @@ Docker 로 돌릴 때(설치 없이): `docker run --rm -e EVAL_USERNAME -e EVAL_
 
 통과 기준(threshold): 검색 p95 < `P95_MS`, 검색 실패율 < 1 %, 응답 검사 > 99 %, 검색이 1건 이상. 하나라도 넘으면 종료 코드 99.
 
+서버의 질의 임베딩 상한(`spatialcam.rag.query.concurrency`, 기본 8)이 차면 503 + `Retry-After: 1` 이 온다. 스크립트는 이것을
+`busy503` 으로 따로 세고 화면처럼 Retry-After 만큼 쉰 뒤 다시 보낸다(실패율에는 들어간다). 과부하 보호를 볼 때는 실패율보다
+**성공 처리량**(초당 200 수)이 포화 뒤에도 유지되는지를 본다.
+
 ## 어디서 재는가
 
 - **노트북**: 서버 `bootRun` + `docker compose --profile rag up -d`(임베딩·Qdrant). 값은 `[실측-노트북]` — 상대 비교용.

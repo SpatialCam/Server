@@ -138,12 +138,13 @@ public class SearchService {
 
     /**
      * 요청 한 건의 구간별 소요 — 검색 INFO 로그의 {@code stages=}(6-4 T4 지연 분해, 성능 예산 14절). 이전 구간 끝부터 {@link #lap} 까지를
-     * 그 이름에 더한다 → 구간 합 ≈ took. 지나간 구간만 순서대로 남는다(필터만 질의는 list, 의미 질의는 people·embed·clip·qdrant·present).
+     * 그 이름에 더한다 → 구간 합 ≈ took. 지나간 구간만 순서대로 남는다(필터만 질의는 list, 의미 질의는 people·gate·embed·clip·qdrant·present).
      * 이름은 고정 문자열이고 질의·이름 같은 원문은 없다(12절).
      * <ul>
      *   <li>names — 소유 카메라·등록 이름 읽기(Postgres), 요청 검증 포함</li>
      *   <li>parse — 질의 해석(규칙 파서)</li>
      *   <li>people — 사람 조건의 이벤트 id 풀기(Postgres)</li>
+     *   <li>gate — 질의 임베딩 자리({@link QueryGate})를 기다린 시간(필터 만들기 포함, 자리가 있으면 0 에 가깝다)</li>
      *   <li>embed — text 질의 임베딩(CLIP 질의를 풀에 맡기는 시간 포함)</li>
      *   <li>clip — text 임베딩 뒤 CLIP 질의 벡터를 더 기다린 시간(병렬이라 대개 0 에 가깝다)</li>
      *   <li>qdrant — 신호 batch 질의(이미지 거부 시 text 재질의 포함)</li>
@@ -230,6 +231,8 @@ public class SearchService {
     private SearchThresholds thresholds = SearchThresholds.NONE;
     /** 사람 조건 이벤트 상한(spatialcam.rag.people-max-events). 넘으면 최신 것만 — WARN(개수만). */
     private int peopleMaxEvents = DEFAULT_PEOPLE_MAX_EVENTS;
+    /** 질의 임베딩 동시 상한(텍스트·CLIP 질의를 한 자리로) — 넘치면 503 BUSY. 인덱싱 경로는 지나지 않는다. */
+    private final QueryGate gate;
     /** CLIP 질의의 연속 실패 수 — 첫 번째만 WARN, 회복 시 INFO 1회(degrade 는 응답에 드러나지 않으므로 로그로 남긴다). */
     private final AtomicInteger clipFailures = new AtomicInteger();
 
@@ -247,6 +250,7 @@ public class SearchService {
         this.qdrant = qdrant;
         this.status = status;
         this.clipQueries = properties.enabled() ? clipPool(CLIP_QUERY_THREADS, CLIP_QUERY_QUEUE) : null;
+        this.gate = new QueryGate(properties.query().concurrency(), properties.query().maxWait());
     }
 
     /** 테스트용 — CLIP 질의 풀을 바꿔 끼운다(대기열 가득·종료 중 분기). */
@@ -262,6 +266,7 @@ public class SearchService {
         this.qdrant = qdrant;
         this.status = status;
         this.clipQueries = clipQueries;
+        this.gate = new QueryGate(properties.query().concurrency(), properties.query().maxWait());
     }
 
     /** 고정 threads 개 + 대기열 queue(넘치면 RejectedExecutionException → 텍스트만). */
@@ -449,18 +454,25 @@ public class SearchService {
         EmbeddingClient embedder = embedding.getObject();
         long deadline = started + TimeUnit.MILLISECONDS.toNanos(CLIP_QUERY_WAIT_MS);
         boolean images = options.uses(QdrantClient.FRAME) || options.uses(QdrantClient.PERSON);
-        CompletableFuture<float[]> clip = images ? startClip(embedder, parsed.text(), deadline) : null;
+        CompletableFuture<float[]> clip = null;
         List<VectorQuery> queries = new ArrayList<>();
         List<List<ScoredPoint>> signals;
         Integer queryDim = null;
         try {
-            float[] vector = embedder.embedQuery(parsed.text());   // 질의 경로 timeout(1.5 s)
-            stages.lap("embed");
-            queryDim = vector.length;
-            queries.add(new VectorQuery(QdrantClient.TEXT, vector, filter, CANDIDATES));
-            ClipVector clipVector = clip == null ? null : awaitClip(clip, deadline);
-            if (clip != null) {
-                stages.lap("clip");
+            ClipVector clipVector;
+            // 질의 임베딩(텍스트 + CLIP) 동안만 자리를 잡는다 — 자리가 없으면 여기서 503 BUSY(임베딩 서비스에 닿기 전).
+            // Qdrant 는 병목이 아니므로 자리를 놓은 뒤에 묻는다. 예외가 나도 try-with-resources 가 반납한다
+            try (QueryGate.Permit permit = gate.enter()) {
+                stages.lap("gate");
+                clip = images ? startClip(embedder, parsed.text(), deadline) : null;
+                float[] vector = embedder.embedQuery(parsed.text());   // 질의 경로 timeout(1.5 s)
+                stages.lap("embed");
+                queryDim = vector.length;
+                queries.add(new VectorQuery(QdrantClient.TEXT, vector, filter, CANDIDATES));
+                clipVector = clip == null ? null : awaitClip(clip, deadline);
+                if (clip != null) {
+                    stages.lap("clip");
+                }
             }
             if (clipVector != null && clipVector.vector() == null) {
                 clipFailed(clipVector.failure());

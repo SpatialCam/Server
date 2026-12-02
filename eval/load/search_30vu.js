@@ -54,6 +54,8 @@ export const options = {
 
 const searchMs = { semantic: new Trend('search_semantic_ms', true), filter: new Trend('search_filter_ms', true) };
 const tooMany = new Counter('search_429');
+// 서버 bulkhead 거절(503 + Retry-After) — 장애 503(Retry-After 없음)과 따로 센다
+const busy = new Counter('search_busy');
 
 export function setup() {
   const user = __ENV.EVAL_USERNAME;
@@ -85,6 +87,12 @@ export default function (data) {
   if (res.status === 429) {
     tooMany.add(1);
   }
+  // Retry-After 가 있으면 화면처럼 그만큼 쉬고 다시(닫힌 루프에서 거절된 VU 가 쉬지 않고 두드리지 않게)
+  const retryAfter = Number(res.headers['Retry-After']);
+  if (res.status === 503 && retryAfter > 0) {
+    busy.add(1);
+    sleep(retryAfter);
+  }
   check(res, {
     'search 200': (r) => r.status === 200,
     'search answered (items or noMatch)': (r) => r.status === 200
@@ -112,7 +120,7 @@ export function handleSummary(data) {
     row('search', all ? { ...all, count: reqs ? reqs.count : undefined } : null),
     row('semantic', t('search_semantic_ms')),
     row('filter', t('search_filter_ms')),
-    `rps=${reqs ? reqs.rate.toFixed(1) : '-'}  failed=${failed ? (failed.rate * 100).toFixed(2) : '-'}%  429=${t('search_429') ? t('search_429').count : 0}`,
+    `rps=${reqs ? reqs.rate.toFixed(1) : '-'}  failed=${failed ? (failed.rate * 100).toFixed(2) : '-'}%  429=${t('search_429') ? t('search_429').count : 0}  busy503=${t('search_busy') ? t('search_busy').count : 0}`,
     `thresholds: ${Object.entries(m).filter(([, v]) => v.thresholds).map(([k, v]) => `${k} ${Object.values(v.thresholds).every((x) => x.ok) ? 'ok' : 'FAILED'}`).join('; ')}`,
     '',
   ];

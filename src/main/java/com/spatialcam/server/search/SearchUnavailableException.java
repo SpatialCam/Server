@@ -10,7 +10,12 @@ public class SearchUnavailableException extends RuntimeException {
         /** 꺼져 있음 — rag.enabled=false 일 때만. */
         DISABLED,
         /** 이 요청만 실패 — 의미 검색의 임베딩·Qdrant 호출 실패(장애, 컬렉션 준비 전, 차원 불일치). 다음 요청은 다시 시도한다. */
-        UNAVAILABLE
+        UNAVAILABLE,
+        /**
+         * 이 요청만 거절 — 질의 임베딩 자리가 모두 차 있음({@link QueryGate}). 응답은 UNAVAILABLE 과 같은 type·문구에
+         * Retry-After 만 더한다(대시보드는 같은 "잠시 후 다시" 처리). 서버 로그로만 구분한다.
+         */
+        BUSY
     }
 
     private final Kind kind;

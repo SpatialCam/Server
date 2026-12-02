@@ -15,6 +15,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param maxAttempts 한 이벤트의 <b>그 이벤트 고유 실패</b> 허용 횟수. 이만큼 실패하면 자동 재시도에서 빠진다(사용자 결정 5).
  *                    의존 서비스 장애는 세지 않는다({@link IndexingFailures})
  * @param indexing    인덱싱 워커 주기·배치·backoff
+ * @param query       검색 질의 임베딩 동시 상한({@link QueryGate})
  */
 @ConfigurationProperties("spatialcam.rag")
 public record RagProperties(
@@ -23,7 +24,8 @@ public record RagProperties(
         @DefaultValue("5") int maxAttempts,
         @DefaultValue Embedding embedding,
         @DefaultValue Qdrant qdrant,
-        @DefaultValue Indexing indexing) {
+        @DefaultValue Indexing indexing,
+        @DefaultValue Query query) {
 
     /**
      * 설정 값 검증 — 어기면 바인딩이 실패해 서버가 기동하지 않는다. 결정 A·21번의 "기동은 막지 않는다"는 <b>의존 서비스 상태</b>
@@ -33,6 +35,36 @@ public record RagProperties(
     public RagProperties {
         if (maxAttempts < 1) {
             throw new IllegalArgumentException("spatialcam.rag.max-attempts must be >= 1");
+        }
+        if (query == null) {
+            query = Query.DEFAULTS;
+        }
+        // 기다린 뒤 임베딩까지 query-timeout 안에 들어야 자리를 잡은 요청이 timeout 으로 버려지지 않는다
+        if (embedding != null && embedding.queryTimeout() != null && query.maxWait().compareTo(embedding.queryTimeout()) >= 0) {
+            throw new IllegalArgumentException("spatialcam.rag.query.max-wait must be shorter than spatialcam.rag.embedding.query-timeout");
+        }
+    }
+
+    /**
+     * 검색 질의 임베딩 bulkhead(6-4 k6 후속, {@link QueryGate}).
+     *
+     * @param concurrency 동시에 질의 임베딩을 하는 검색 수. 기본 8 = 노트북 실측 처리량(≈ 17 건/s) × 평시 지연(≈ 0.5 s) — 이만큼이면
+     *                    줄이 query-timeout 안에서 끝난다. EC2 실측으로 다시 정한다
+     * @param maxWait     자리가 없을 때 기다리는 상한(0 = 즉시 거절). query-timeout 보다 짧아야 한다
+     */
+    public record Query(
+            @DefaultValue("8") int concurrency,
+            @DefaultValue("200ms") Duration maxWait) {
+
+        static final Query DEFAULTS = new Query(8, Duration.ofMillis(200));
+
+        public Query {
+            if (concurrency < 1) {
+                throw new IllegalArgumentException("spatialcam.rag.query.concurrency must be >= 1");
+            }
+            if (maxWait == null || maxWait.isNegative()) {
+                throw new IllegalArgumentException("spatialcam.rag.query.max-wait must be >= 0");
+            }
         }
     }
 

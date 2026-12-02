@@ -139,6 +139,10 @@ public class SearchController {
         boolean disabled = e.kind() == SearchUnavailableException.Kind.DISABLED;
         pd.setType(disabled ? DISABLED_TYPE : UNAVAILABLE_TYPE);
         pd.setTitle(disabled ? "Search disabled" : "Search unavailable");
-        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(pd);
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE);
+        if (e.kind() == SearchUnavailableException.Kind.BUSY) {   // 자리가 곧 빈다 — 언제 다시 올지 알려 준다(본문은 같은 모양)
+            response.header(org.springframework.http.HttpHeaders.RETRY_AFTER, Long.toString(QueryGate.RETRY_AFTER_SECONDS));
+        }
+        return response.body(pd);
     }
 }

@@ -891,7 +891,7 @@ class SearchApiTests {
         search(alice, Map.of("query", "넘어진 사람"));
         String semantic = lastSearchLog(output);
         assertThat(semantic).containsPattern(
-                "stages=names:[0-9.]+,parse:[0-9.]+,embed:[0-9.]+,clip:[0-9.]+,qdrant:[0-9.]+,present:[0-9.]+ took=")
+                "stages=names:[0-9.]+,parse:[0-9.]+,gate:[0-9.]+,embed:[0-9.]+,clip:[0-9.]+,qdrant:[0-9.]+,present:[0-9.]+ took=")
                 .doesNotContain("넘어진");
 
         search(alice, Map.of("query", "어제", "referenceTime", REF));
@@ -1088,6 +1088,7 @@ class SearchApiTests {
     private static void assertUnavailable(ResponseEntity<Map> res, String type) {
         assertThat(res.getStatusCode().value()).isEqualTo(503);
         assertThat(res.getBody()).containsEntry("type", type).containsEntry("status", 503);
+        assertThat(res.getHeaders().getFirst("Retry-After")).isNull();   // 장애·꺼짐에는 언제 회복할지 모른다 — BUSY 만 Retry-After
     }
 
     /** 워커를 깨워 이 이벤트들이 인덱싱될 때까지 기다린다. */

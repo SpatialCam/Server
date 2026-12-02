@@ -178,7 +178,7 @@ class SearchServiceClipTests {
                 new RagProperties.Qdrant(URI.create("http://unused"), null, "events", Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
                 new RagProperties.Indexing(Duration.ZERO, Duration.ofMinutes(5), 32, Duration.ofSeconds(5),
-                        Duration.ofMinutes(10), 5, Duration.ZERO, true, true, 8));
+                        Duration.ofMinutes(10), 5, Duration.ZERO, true, true, 8), RagProperties.Query.DEFAULTS);
     }
 
     @SuppressWarnings("unchecked")

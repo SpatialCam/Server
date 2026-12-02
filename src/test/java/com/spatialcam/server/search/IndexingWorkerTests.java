@@ -1834,7 +1834,7 @@ class IndexingWorkerTests {
                 new RagProperties.Qdrant(URI.create("http://unused"), null, qdrant.alias(), Duration.ofSeconds(1),
                         Duration.ofSeconds(1)),
                 new RagProperties.Indexing(Duration.ZERO, sweep, batch, RETRY_BASE, RETRY_MAX, 5, chainDelay,
-                        images, personCrop, imageBatch));
+                        images, personCrop, imageBatch), RagProperties.Query.DEFAULTS);
         return new IndexingWorker(ledger, in, r, embedder, qdrant, storage, props, status, clock);
     }
 
