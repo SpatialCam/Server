@@ -66,8 +66,10 @@ public class SearchController {
     /**
      * @param query         검색어 (1~200자)
      * @param referenceTime 평가 전용 — spatialcam.rag.eval-mode=true 일 때만, offset 포함 ISO-8601. 대시보드는 보내지 않는다
+     * @param ablation      평가 전용 — eval-mode 일 때만(아니면 400). 절제 표의 열: 신호 부분집합·필터 끔·τ′ 끔
+     *                      ({@link SearchService.Ablation}). 대시보드는 보내지 않는다
      */
-    public record SearchRequest(String query, String referenceTime) {
+    public record SearchRequest(String query, String referenceTime, SearchService.Ablation ablation) {
     }
 
     /**
@@ -105,7 +107,7 @@ public class SearchController {
         if (req == null) {
             throw new InvalidRequestException("query is required");
         }
-        SearchService.Result r = search.search(CurrentUser.id(auth), req.query(), req.referenceTime());
+        SearchService.Result r = search.search(CurrentUser.id(auth), req.query(), req.referenceTime(), req.ablation());
         ParsedQuery p = r.parsed();
         return new SearchResponse(req.query(),
                 new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), p.people(), p.text()),

@@ -2,6 +2,7 @@ package com.spatialcam.server.search;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -53,6 +54,17 @@ class SearchDisabledTests {
 
         assertThat(res.getStatusCode().value()).isEqualTo(400);
         assertThat((String) res.getBody().get("detail")).contains("evaluation mode");
+    }
+
+    /** 절제 선택(6-4 S1)도 평가 전용 — 운영(eval-mode=false)에서는 값이 맞아도 400. */
+    @Test
+    void ablationOutsideEvaluationModeIs400() {
+        RestClient http = client();
+        ResponseEntity<Map> res = post(http, login(http),
+                Map.of("query", "넘어진 사람", "ablation", Map.of("signals", List.of("text"))));
+
+        assertThat(res.getStatusCode().value()).isEqualTo(400);
+        assertThat((String) res.getBody().get("detail")).contains("evaluation mode").doesNotContain("넘어진");
     }
 
     @Test

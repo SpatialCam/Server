@@ -2195,11 +2195,14 @@ class IndexingWorkerTests {
         /** 질의 → 그 질의가 "의미상 같은" 문장 — 검색 테스트가 순위를 결정적으로 만들려고(없으면 질의 자체의 해시 벡터). */
         final Map<String, String> queryMeans = new ConcurrentHashMap<>();
         final AtomicInteger queryCalls = new AtomicInteger();
+        /** 마지막으로 임베딩한 질의 문장 — 절제 "필터 끔" 이 검색어 전체를 쓰는지 확인용. */
+        volatile String lastQuery;
 
         @Override
         public float[] embedQuery(String query) {
             return tracker.around(() -> {
                 queryCalls.incrementAndGet();
+                lastQuery = query;
                 if (down != null) {
                     throw down;
                 }

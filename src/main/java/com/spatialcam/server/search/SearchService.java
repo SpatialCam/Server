@@ -87,6 +87,54 @@ public class SearchService {
     /** 사람 조건으로 거를 이벤트 상한 기본값(6-3 계획 ⑦ — has_id 5,000 UUID ≈ 200 KB [계산], 6-4 측정으로 조정). */
     static final int DEFAULT_PEOPLE_MAX_EVENTS = 5000;
 
+    /**
+     * 절제(ablation) 실험의 한 열 — <b>평가 전용</b>(eval-mode 일 때만, 운영은 400; rag_design 13.2 절제 표, 2절 18번과 같은 원칙:
+     * 운영 계약에 평가 전용 값을 섞지 않는다). 재기동 없이 한 실행에서 절제 표의 모든 열(text → +frame → +person → +필터 → +τ′)을 잰다.
+     * 빠진 값은 운영 동작 그대로.
+     *
+     * @param signals          쓸 신호 — "text" 는 반드시 포함("frame"·"person" 은 선택). null 이면 셋 다
+     * @param filters          false 면 해석한 시간·사람 조건으로 거르지 않고, <b>검색어 전체</b>를 의미 문장으로 임베딩한다(해석기가
+     *                         없는 시스템의 기준선 — 조건 표현을 뺀 나머지만 임베딩하면 정보를 잃은 기준선이 된다). 응답의
+     *                         interpreted 는 해석 결과 그대로. null 이면 true
+     * @param relaxedThreshold false 면 시간·사람 조건이 있어도 완화 임계 τ′ 대신 τ. null 이면 true
+     */
+    public record Ablation(List<String> signals, Boolean filters, Boolean relaxedThreshold) {
+
+        /** 운영 동작(모든 신호·필터·τ′). */
+        public static final Ablation NONE = new Ablation(ALL_SIGNALS, true, true);
+
+        /** 검증한 값 — 신호는 ALL_SIGNALS 순서(text 먼저, fuse·degrade 가 그 순서를 쓴다), null 은 기본값으로. */
+        static Ablation validated(Ablation a) {
+            if (a == null) {
+                return NONE;
+            }
+            List<String> signals = ALL_SIGNALS;
+            if (a.signals() != null) {
+                if (a.signals().isEmpty() || !a.signals().stream().allMatch(ALL_SIGNALS::contains)) {
+                    throw new InvalidRequestException("ablation.signals must be a non-empty subset of " + ALL_SIGNALS);
+                }
+                if (!a.signals().contains(QdrantClient.TEXT)) {
+                    throw new InvalidRequestException("ablation.signals must include text");
+                }
+                signals = ALL_SIGNALS.stream().filter(a.signals()::contains).toList();
+            }
+            return new Ablation(signals, a.filters() == null || a.filters(),
+                    a.relaxedThreshold() == null || a.relaxedThreshold());
+        }
+
+        boolean uses(String signal) {
+            return signals.contains(signal);
+        }
+
+        /** 로그용(원문 없음): none 또는 "text+frame,filters=off,relaxed=off". */
+        String label() {
+            if (equals(NONE)) {
+                return "none";
+            }
+            return String.join("+", signals) + (filters ? "" : ",filters=off") + (relaxedThreshold ? "" : ",relaxed=off");
+        }
+    }
+
     static final String DISABLED_DETAIL = "search is disabled";
     static final String UNAVAILABLE_DETAIL = "search is temporarily unavailable";
 
@@ -201,9 +249,19 @@ public class SearchService {
      * @throws SearchUnavailableException rag.enabled=false(DISABLED), 그 요청의 임베딩·Qdrant 실패(UNAVAILABLE) (→ 503)
      */
     public Result search(long ownerId, String query, String referenceTime) {
+        return search(ownerId, query, referenceTime, null);
+    }
+
+    /**
+     * 절제 실험을 고를 수 있는 검색 — {@code ablation} 은 평가 전용({@link Ablation}).
+     *
+     * @throws InvalidRequestException 위와 같고, 운영(eval-mode=false)에서 ablation 이 오거나 값이 틀리면 (→ 400)
+     */
+    public Result search(long ownerId, String query, String referenceTime, Ablation ablation) {
         long started = System.nanoTime();
         String q = validQuery(query);
         Instant reference = reference(referenceTime);
+        Ablation options = ablation(ablation);
         if (!properties.enabled()) {
             throw new SearchUnavailableException(SearchUnavailableException.Kind.DISABLED, DISABLED_DETAIL);
         }
@@ -225,23 +283,25 @@ public class SearchService {
         Interpretation interpretation = interpreter.interpret(
                 new QueryContext(q, reference == null ? clock.instant() : reference, display.values()));
         ParsedQuery parsed = interpretation.parsed();
+        // 절제 "필터 끔": 조건 없이 검색어 전체를 의미 문장으로(해석 결과는 응답의 interpreted 로만 나간다)
+        ParsedQuery effective = options.filters() ? parsed : new ParsedQuery(null, null, null, q, List.of());
         Set<String> people = new java.util.LinkedHashSet<>();
-        parsed.people().forEach(n -> people.addAll(              // 여러 이름 = OR (미결 9)
+        effective.people().forEach(n -> people.addAll(           // 여러 이름 = OR (미결 9)
                 byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of())));
         List<Item> items;
-        if (cameras.isEmpty() || (parsed.filterOnly() && !parsed.hasTimeCondition() && !parsed.hasPeople())) {
+        if (cameras.isEmpty() || (effective.filterOnly() && !effective.hasTimeCondition() && !effective.hasPeople())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
-        } else if (parsed.filterOnly()) {
-            items = filterOnly(ownerId, cameras, parsed, people);
+        } else if (effective.filterOnly()) {
+            items = filterOnly(ownerId, cameras, effective, people);
         } else {
-            items = semantic(ownerId, cameras, parsed, people, started);
+            items = semantic(ownerId, cameras, effective, people, started, options);
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
-        log.info("search: length={} interpreter={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} took={}ms",
+        log.info("search: length={} interpreter={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} ablation={} took={}ms",
                 q.codePointCount(0, q.length()), interpretation.label(), parsed.hasDateRange(), parsed.hoursKst() != null,
-                parsed.people().size(), !parsed.filterOnly(), cameras.size(), items.size(),
-                indexer == null ? "none" : indexer.state(), (System.nanoTime() - started) / 1_000_000);
+                parsed.people().size(), !effective.filterOnly(), cameras.size(), items.size(),
+                indexer == null ? "none" : indexer.state(), options.label(), (System.nanoTime() - started) / 1_000_000);
         return new Result(parsed, items.isEmpty(), items, interpretation.source());
     }
 
@@ -272,6 +332,17 @@ public class SearchService {
         }
     }
 
+    /** ablation: 평가 모드에서만(referenceTime 과 같은 원칙). 없으면 운영 동작. */
+    private Ablation ablation(Ablation ablation) {
+        if (ablation == null) {
+            return Ablation.NONE;
+        }
+        if (!properties.evalMode()) {
+            throw new InvalidRequestException("ablation is accepted only in evaluation mode");
+        }
+        return Ablation.validated(ablation);
+    }
+
     /**
      * 의미 문장이 있는 질의: text 질의 벡터 ∥ CLIP 질의 벡터 → Qdrant batch 1회(text·frame·person, 같은 필터) → RRF → 접기 →
      * 소유 재확인 → 상위 N. CLIP 질의가 실패·지연되거나 세 신호 batch 가 거부되면 text 신호만으로.
@@ -281,9 +352,10 @@ public class SearchService {
      *
      * @param people  사람 조건의 프로필 id 들(OR), 없으면 빈 집합
      * @param started 요청 시작(nanoTime) — CLIP 대기 deadline 의 기준
+     * @param options 절제 실험(평가 전용) — 운영은 {@link Ablation#NONE}. 이미지 신호를 하나도 안 쓰면 CLIP 질의를 시작하지 않는다
      */
     private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
-                                long started) {
+                                long started, Ablation options) {
         Set<String> eventIds = null;
         if (!people.isEmpty()) {
             List<String> ids = store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
@@ -303,7 +375,8 @@ public class SearchService {
                 parsed.hoursKst(), eventIds);
         EmbeddingClient embedder = embedding.getObject();
         long deadline = started + TimeUnit.MILLISECONDS.toNanos(CLIP_QUERY_WAIT_MS);
-        CompletableFuture<float[]> clip = startClip(embedder, parsed.text(), deadline);
+        boolean images = options.uses(QdrantClient.FRAME) || options.uses(QdrantClient.PERSON);
+        CompletableFuture<float[]> clip = images ? startClip(embedder, parsed.text(), deadline) : null;
         List<VectorQuery> queries = new ArrayList<>();
         List<List<ScoredPoint>> signals;
         Integer queryDim = null;
@@ -311,25 +384,32 @@ public class SearchService {
             float[] vector = embedder.embedQuery(parsed.text());   // 질의 경로 timeout(1.5 s)
             queryDim = vector.length;
             queries.add(new VectorQuery(QdrantClient.TEXT, vector, filter, CANDIDATES));
-            ClipVector clipVector = awaitClip(clip, deadline);
-            if (clipVector.vector() == null) {
+            ClipVector clipVector = clip == null ? null : awaitClip(clip, deadline);
+            if (clipVector != null && clipVector.vector() == null) {
                 clipFailed(clipVector.failure());
-            } else {
-                queries.add(new VectorQuery(QdrantClient.FRAME, clipVector.vector(), filter, CANDIDATES));
-                queries.add(new VectorQuery(QdrantClient.PERSON, clipVector.vector(), filter, CANDIDATES));
+            } else if (clipVector != null) {
+                for (String imageSignal : List.of(QdrantClient.FRAME, QdrantClient.PERSON)) {
+                    if (options.uses(imageSignal)) {
+                        queries.add(new VectorQuery(imageSignal, clipVector.vector(), filter, CANDIDATES));
+                    }
+                }
             }
             signals = query(queries);
         } catch (RagDependencyException e) {
-            clip.cancel(true);
+            if (clip != null) {
+                clip.cancel(true);
+            }
             failures.failed(e, queryDim);
             throw new SearchUnavailableException(SearchUnavailableException.Kind.UNAVAILABLE, UNAVAILABLE_DETAIL);
         }
         failures.succeeded();
-        List<String> names = ALL_SIGNALS.subList(0, signals.size());
+        // 실제로 물은 신호(text 먼저 — 이미지가 빠지거나 거부되면 text 만). queries 와 같은 순서
+        List<String> names = queries.subList(0, signals.size()).stream().map(VectorQuery::using).toList();
         List<Item> items = present(ownerId, fold(fuse(names, signals)));
-        if (!items.isEmpty() && !thresholds.forQuery(parsed).passes(cosines(names, signals, items.get(0).event().eventId()))) {
-            log.info("search: top result below the threshold, answering no match (relaxed={})",
-                    SearchThresholds.relaxed(parsed));
+        boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
+        SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
+        if (!items.isEmpty() && !threshold.passes(cosines(names, signals, items.get(0).event().eventId()))) {
+            log.info("search: top result below the threshold, answering no match (relaxed={})", relaxed);
             return List.of();
         }
         return items;

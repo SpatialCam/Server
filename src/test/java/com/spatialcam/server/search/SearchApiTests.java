@@ -758,6 +758,94 @@ class SearchApiTests {
                 .containsEntry("matchedBy", List.of("text"));
     }
 
+    // ---------------------------------------------------------------- 6-4 S1 절제(평가 전용)
+
+    private Map<String, Object> ablated(String query, Map<String, ?> ablation) {
+        return search(alice, Map.of("query", query, "referenceTime", REF, "ablation", ablation)).getBody();
+    }
+
+    /** 절제 표의 신호 열: text 만이면 CLIP 질의를 시작하지도 않고, 고른 이미지 신호만 순위에 들어간다. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void ablationSignalsChooseWhichVectorsAreQueried() throws Exception {
+        String plain = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String pictured = save(fall(camA, "2026-11-24T18:00:00+09:00"));
+        indexed(plain, pictured);
+        float[] clip = FakeEmbedder.vector("clip:" + "사람이 넘어졌다.", 3);
+        qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME, clip, QdrantClient.PERSON, clip));
+
+        int clips = embedder.clipQueryCalls.get();
+        List<Map<String, Object>> textOnly = (List<Map<String, Object>>) ablated("넘어진 사람",
+                Map.of("signals", List.of("text"))).get("items");
+        assertThat(embedder.clipQueryCalls.get()).isEqualTo(clips);                 // CLIP 질의 없음
+        assertThat(textOnly).allSatisfy(i -> assertThat(i).containsEntry("matchedBy", List.of("text")));
+
+        List<Map<String, Object>> withFrame = (List<Map<String, Object>>) ablated("넘어진 사람",
+                Map.of("signals", List.of("frame", "text"))).get("items");          // 순서 무관
+        assertThat(withFrame.get(0)).containsEntry("eventId", pictured).containsEntry("matchedBy", List.of("text", "frame"));
+
+        List<Map<String, Object>> withPerson = (List<Map<String, Object>>) ablated("넘어진 사람",
+                Map.of("signals", List.of("text", "person"))).get("items");
+        assertThat(withPerson.get(0)).containsEntry("eventId", pictured).containsEntry("matchedBy", List.of("text", "person"));
+
+        List<Map<String, Object>> all = (List<Map<String, Object>>) ablated("넘어진 사람", Map.of()).get("items");
+        assertThat(all.get(0)).containsEntry("matchedBy", List.of("text", "frame", "person"));   // 빠진 값 = 운영 동작
+    }
+
+    /**
+     * 절제 "필터 끔": 해석한 시간 조건으로 거르지 않고 검색어 전체를 임베딩한다(해석기 없는 기준선). 응답의 interpreted 는 해석 결과
+     * 그대로. 필터만 질의("어제")도 의미 검색이 된다.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void ablationWithoutFiltersEmbedsTheWholeQueryAndIgnoresConditions() throws Exception {
+        String yesterday = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String today = save(fall(camA, "2026-11-25T10:00:00+09:00"));
+        indexed(yesterday, today);
+
+        Map<String, Object> body = ablated("어제 넘어진 사람", Map.of("filters", false));
+
+        assertThat(embedder.lastQuery).isEqualTo("어제 넘어진 사람");
+        assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactlyInAnyOrder(yesterday, today);
+        assertThat((Map<String, Object>) body.get("interpreted"))
+                .containsEntry("from", "2026-11-24T00:00:00+09:00").containsEntry("text", "넘어진 사람");
+
+        int queries = embedder.queryCalls.get();
+        List<Map<String, Object>> filterOnly = (List<Map<String, Object>>) ablated("어제", Map.of("filters", false))
+                .get("items");
+        assertThat(embedder.queryCalls.get()).isEqualTo(queries + 1);
+        assertThat(filterOnly).allSatisfy(i -> assertThat(i.get("score")).isNotNull());
+
+        assertThat(ids((List<Map<String, Object>>) ablated("어제 넘어진 사람", Map.of("filters", true)).get("items")))
+                .containsExactly(yesterday);
+    }
+
+    /** 절제 "τ′ 끔": 시간 조건이 있어도 τ 로 판정한다. */
+    @Test
+    void ablationWithoutTheRelaxedThresholdJudgesByTheStrictOne() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+        setThresholds(new SearchThresholds(1, 1, 1, new SearchThresholds.Signals(-1, -1, -1)));
+        try {
+            assertThat(ablated("어제 강아지", Map.of())).containsEntry("noMatch", false);                   // τ′
+            assertThat(ablated("어제 강아지", Map.of("relaxedThreshold", false))).containsEntry("noMatch", true);
+        } finally {
+            setThresholds(SearchThresholds.NONE);
+        }
+    }
+
+    /** 틀린 절제 값은 400 — 신호 이름·text 누락·빈 목록·모양이 틀린 JSON. 메시지에 검색어 없음. */
+    @Test
+    void invalidAblationsAre400() {
+        String secret = "비밀스러운 검색어";
+        for (Object ablation : List.<Object>of(Map.of("signals", List.of()), Map.of("signals", List.of("frame")),
+                Map.of("signals", List.of("text", "colour")), Map.of("signals", "text"), "text")) {
+            ResponseEntity<Map> res = search(alice, Map.of("query", secret, "ablation", ablation));
+            assertThat(res.getStatusCode().value()).as(String.valueOf(ablation)).isEqualTo(400);
+            assertThat(String.valueOf(res.getBody())).doesNotContain(secret);
+        }
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     void clipQueryFailureFallsBackToTextOnly(CapturedOutput output) throws Exception {
