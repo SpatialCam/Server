@@ -37,7 +37,27 @@ test -n "$(git branch -r --contains HEAD 2>/dev/null)" || echo "release: WARNING
 test -n "$(git -C "$DSH" branch -r --contains HEAD 2>/dev/null)" || echo "release: WARNING dashboard HEAD $DSHA is not on any remote branch" >&2
 
 aws sts get-caller-identity --query Arn --output text >/dev/null || fail "no AWS session — aws sso login"
-aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY" >/dev/null
+
+# 이 실행의 임시 파일(docker 설정·묶음)은 한 폴더에 두고 끝나면 지운다
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+# docker login 은 임시 DOCKER_CONFIG 에 — 평소 config 의 credsStore(WSL + Docker Desktop 은 desktop.exe = Windows 자격 증명
+# 관리자)는 ECR 토큰 크기를 저장하지 못해 "The stub received bad data" 로 실패하고, 저장되는 곳이라도 토큰이 남는다.
+# 어느 데몬인지(context)는 바꾸기 전에 고정하고, cli-plugins·buildx·contexts 는 원래 것을 symlink 한다. 토큰은 실행 끝에 지워진다.
+[ -n "${DOCKER_HOST:-}" ] || export DOCKER_CONTEXT="${DOCKER_CONTEXT:-$(docker context show)}"
+ORIG_DOCKER_CONFIG=${DOCKER_CONFIG:-$HOME/.docker}
+mkdir -m 700 "$TMP/docker"
+for f in "$ORIG_DOCKER_CONFIG"/* "$ORIG_DOCKER_CONFIG"/.[!.]*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ "${f##*/}" = config.json ] && continue
+    ln -s "$f" "$TMP/docker/${f##*/}"
+done
+(umask 077 && echo '{}' > "$TMP/docker/config.json")
+export DOCKER_CONFIG="$TMP/docker"
+# 성공 때 나오는 "credentials stored unencrypted" 경고는 위 임시 폴더(0700, 끝나면 삭제) 이야기라 출력하지 않는다
+out=$(aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY" 2>&1) \
+    || fail "docker login to ECR failed: $out"
+docker buildx version >/dev/null 2>&1 || fail "docker buildx not found under the temporary DOCKER_CONFIG"
 
 # 태그가 ECR 에 있는가: 있음 0 / 없음(ImageNotFoundException) 1 / 그 밖의 오류(권한·세션·리포 없음)는 멈춘다 — "없음" 으로 오해해 덮어쓰지 않게
 in_ecr() {
@@ -81,8 +101,8 @@ else
 fi
 
 # EC2 용 설정 묶음: compose·nginx·백업 스크립트·런북·.env 예시·k6 스크립트 + release.env(이미지 태그). .env(비밀값)는 넣지 않는다
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+WORK="$TMP/work"
+mkdir "$WORK"
 git archive --format=tar HEAD compose.prod.yaml .env.example deploy eval/load/search_30vu.js eval/load/README.md > "$WORK/bundle.tar"
 cat > "$WORK/release.env" <<EOF
 SERVER_TAG=$REL

@@ -45,6 +45,9 @@
 - AWS CLI v2 + `session-manager-plugin`, `aws configure sso`(IAM Identity Center — 장기 액세스 키 없음, 리전 `ap-northeast-2`).
   권한 세트에 필요한 것: `ecr:GetAuthorizationToken`, `spatialcam/*` 리포의 `ecr:DescribeImages`·`BatchCheckLayerAvailability`·`InitiateLayerUpload`·
   `UploadLayerPart`·`CompleteLayerUpload`·`PutImage`·`BatchGetImage`, 버킷 `deploy/*` 의 `s3:PutObject`, 인스턴스에 대한 `ssm:StartSession`.
+- release.sh 는 `docker login` 을 실행마다 만드는 임시 DOCKER_CONFIG 에서 한다 — WSL + Docker Desktop 의 `credsStore: desktop.exe`
+  (Windows 자격 증명 관리자)는 ECR 토큰이 커서 `The stub received bad data` 로 실패한다. 평소 `~/.docker/config.json` 은 건드리지 않고,
+  토큰은 실행이 끝나면 지워진다(그래서 ECR 을 손으로 다룰 때는 `docker login` 을 따로 해야 한다).
 - 셸 환경(계정 값은 여기에만):
   ```bash
   export AWS_PROFILE=<SSO 프로필> ECR_REGISTRY=<계정>.dkr.ecr.ap-northeast-2.amazonaws.com S3_BUCKET=<버킷>
