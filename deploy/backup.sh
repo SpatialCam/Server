@@ -9,6 +9,8 @@ PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
 
 BUCKET="${1:?usage: backup.sh <bucket>}"
 CONTAINER=spatialcam-prod-postgres-1
+# 리전을 박아 둔다 — CLI 기본(us-east-1)으로 가면 관리 계정 SCP(RegionFloor)에 막혀 AccessDenied
+export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-ap-northeast-2}"
 DIR="$HOME/backups"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 FILE="$DIR/spatialcam-$STAMP.dump"

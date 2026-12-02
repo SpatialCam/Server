@@ -44,8 +44,10 @@ Docker 로 돌릴 때(설치 없이): `docker run --rm -e EVAL_USERNAME -e EVAL_
 - **노트북**: 서버 `bootRun` + `docker compose --profile rag up -d`(임베딩·Qdrant). 값은 `[실측-노트북]` — 상대 비교용.
 - **EC2**(m7i-flex.large): 서버 호스트에서 `BASE_URL=http://127.0.0.1:8080`(published 포트, 앱 직접). flex 는 고정 성능이 아니다
   (AWS 설명: 기준 40 %, 대부분의 시간 100 %까지 [측정 아님]) — 같은 조건으로 **3회 돌려 중앙값**, 회차별 값도 같이 적는다.
-  SSH 가 없으므로 SSM 세션에서 k6 이미지로 돌린다(`docker run --network host …`, 이때는 호스트 네트워크라 127.0.0.1 이 닿는다). 바깥에서 재려면 SSH 터널(`ssh -L 8080:127.0.0.1:8080`)
-  — 이때 값에는 회선 왕복이 섞인다. 값은 `[실측-EC2 <인스턴스 타입>]`.
+  SSH 가 없으므로 SSM 세션에서 k6 이미지로 돌린다 — 스크립트는 배포 묶음에 들어 있고 받는 법·자격 증명은 deploy/RUNBOOK.md 12절:
+  `docker run --rm --network host --env-file ~/load/eval.env -v ~/load:/scripts:ro grafana/k6 run /scripts/search_30vu.js`
+  (호스트 네트워크라 127.0.0.1:8080 이 닿고, Docker Desktop 중계가 없다). 바깥 회선에서 재지 않는다(관리 접속은 SSM 셸만).
+  값은 `[실측-EC2 m7i-flex.large]`.
 - 부하 중 `docker stats` 를 같이 기록한다(임베딩 CPU·RSS, JVM RSS — 계획 §7 "vCPU 수 결정").
 
 ## 기록 형식 (보고서 T4)

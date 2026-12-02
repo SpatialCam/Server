@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
-# 서버 이미지(운영 compose.prod.yaml 이 빌드). 개발은 지금처럼 호스트에서 ./gradlew bootRun.
+# 서버 이미지(운영은 deploy/release.sh 가 빌드해 ECR 로 — compose.prod.yaml 은 받기만 한다). 개발은 지금처럼 호스트에서 ./gradlew bootRun.
 #
-# 빌드 컨텍스트 = 이 레포(proto submodule 포함 — git archive 는 submodule 을 빼므로 proto/ 를 따로 넣는다, 런북) +
+# 빌드 컨텍스트 = 이 레포 작업 트리(proto submodule 이 커밋의 포인터에 체크아웃돼 있어야 한다 — release.sh 가 확인) +
 # 대시보드 빌드 산출물(named context "dashboard" — jar 의 static/ 에 들어가 같은 출처로 서빙된다):
 #   docker build --build-context dashboard=../spatialcam-dashboard/dist -t spatialcam-server:local .
 # 운영 이미지는 deploy/release.sh 가 같은 방식으로 빌드해 ECR 에 올린다(EC2 는 빌드하지 않음).

@@ -6,19 +6,23 @@
 #   sh deploy/release.sh     # spatialcam-server 의 깨끗한 트리에서
 #
 # 계정 ID·버킷 이름은 레포에 넣지 않는다 — 위 환경 변수로만. 장기 액세스 키를 쓰지 않는다(IAM Identity Center 세션).
-# 태그: 서버 = 서버 커밋 SHA(대시보드·proto SHA 는 이미지 라벨과 release.env), 임베딩 = embedding/ 트리 해시(코드가 그대로면 다시 올리지 않는다).
-# 출력 마지막의 SHA·sha256 두 줄을 EC2 쪽 명령에 그대로 쓴다.
+# 태그(= 릴리스 이름 REL): 서버 = "<서버 SHA>-<대시보드 SHA>" — 대시보드만 바뀐 배포도 새 태그·새 묶음 키가 되어 옛 것을 덮어쓰지 않는다
+# (ECR 이 Mutable 이라 같은 태그를 다시 올리면 되돌릴 이미지가 사라진다). 같은 두 SHA 가 이미 ECR 에 있으면 다시 빌드하지 않는다.
+# 임베딩 = embedding/ 트리 해시(코드가 그대로면 다시 올리지 않는다). 출력 마지막의 REL·SUM 두 줄을 EC2 쪽 명령에 그대로 쓴다.
 set -eu
 
 : "${ECR_REGISTRY:?set ECR_REGISTRY (<account>.dkr.ecr.<region>.amazonaws.com)}"
 : "${S3_BUCKET:?set S3_BUCKET}"
 : "${AWS_PROFILE:?set AWS_PROFILE (aws configure sso)}"
 REGION=${AWS_REGION:-ap-northeast-2}
-DSH=${DASHBOARD_DIR:-../spatialcam-dashboard}
 export AWS_REGION="$REGION"
 
 cd "$(dirname "$0")/.."
 fail() { echo "release: $*" >&2; exit 1; }
+DSH=$(cd "${DASHBOARD_DIR:-../spatialcam-dashboard}" && pwd) || fail "dashboard checkout not found (DASHBOARD_DIR)"
+
+case "$ECR_REGISTRY" in *.dkr.ecr."$REGION".amazonaws.com) ;; *) fail "ECR_REGISTRY is not in $REGION" ;; esac
+ACCOUNT=${ECR_REGISTRY%%.*}
 
 test -z "$(git status --porcelain)" || fail "server tree is not clean — commit first (the image must match the SHA)"
 test -z "$(git -C "$DSH" status --porcelain)" || fail "dashboard tree is not clean"
@@ -26,42 +30,64 @@ SHA=$(git rev-parse --short=12 HEAD)
 PROTO=$(git rev-parse --short=12 HEAD:proto)
 EMB=$(git rev-parse --short=12 HEAD:embedding)
 DSHA=$(git -C "$DSH" rev-parse --short=12 HEAD)
+REL="$SHA-$DSHA"
 test "$(git -C proto rev-parse --short=12 HEAD)" = "$PROTO" || fail "proto submodule is not at the commit's pointer (git submodule update)"
-case "$ECR_REGISTRY" in *.dkr.ecr."$REGION".amazonaws.com) ;; *) fail "ECR_REGISTRY is not in $REGION" ;; esac
+# 배포한 커밋이 원격에 없으면 나중에 그 SHA 를 다시 만들 수 없다 — 막지는 않고 알린다
+test -n "$(git branch -r --contains HEAD 2>/dev/null)" || echo "release: WARNING server HEAD $SHA is not on any remote branch (push it)" >&2
+test -n "$(git -C "$DSH" branch -r --contains HEAD 2>/dev/null)" || echo "release: WARNING dashboard HEAD $DSHA is not on any remote branch" >&2
 
 aws sts get-caller-identity --query Arn --output text >/dev/null || fail "no AWS session — aws sso login"
 aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY" >/dev/null
 
-echo "== dashboard $DSHA: npm ci && npm run build"
-(cd "$DSH" && npm ci && npm run build)
-test -f "$DSH/dist/index.html" || fail "dashboard build produced no index.html"
+# 태그가 ECR 에 있는가: 있음 0 / 없음(ImageNotFoundException) 1 / 그 밖의 오류(권한·세션·리포 없음)는 멈춘다 — "없음" 으로 오해해 덮어쓰지 않게
+in_ecr() {
+    if out=$(aws ecr describe-images --registry-id "$ACCOUNT" --repository-name "$1" --image-ids imageTag="$2" 2>&1 >/dev/null); then
+        return 0
+    fi
+    case "$out" in
+        *ImageNotFoundException*) return 1 ;;
+        *) fail "ecr describe-images $1:$2 failed: $out" ;;
+    esac
+}
 
-SERVER_IMAGE="$ECR_REGISTRY/spatialcam/server:$SHA"
-echo "== server image $SERVER_IMAGE"
-docker build --platform linux/amd64 --build-context dashboard="$DSH/dist" \
-    --label org.opencontainers.image.revision="$SHA" \
-    --label spatialcam.dashboard.revision="$DSHA" \
-    --label spatialcam.proto.revision="$PROTO" \
-    -t "$SERVER_IMAGE" .
-docker push "$SERVER_IMAGE"
+# provenance·SBOM attestation 을 붙이지 않는다 — containerd image store 에서는 태그 하나가 index + 자식 manifest 여러 개가 되어
+# ECR 수명 주기("최근 5개 유지")가 이미지 수를 다르게 센다. 이미지 하나 = manifest 하나
+BUILD="docker build --platform linux/amd64 --provenance=false --sbom=false"
+
+SERVER_IMAGE="$ECR_REGISTRY/spatialcam/server:$REL"
+if in_ecr spatialcam/server "$REL"; then
+    echo "== server image $SERVER_IMAGE already in ECR (same server and dashboard commits) — not rebuilt"
+else
+    echo "== dashboard $DSHA: npm ci && npm run build"
+    (cd "$DSH" && npm ci && npm run build)
+    test -f "$DSH/dist/index.html" || fail "dashboard build produced no index.html"
+    echo "== server image $SERVER_IMAGE"
+    $BUILD --build-context dashboard="$DSH/dist" \
+        --label org.opencontainers.image.revision="$SHA" \
+        --label spatialcam.dashboard.revision="$DSHA" \
+        --label spatialcam.proto.revision="$PROTO" \
+        -t "$SERVER_IMAGE" .
+    docker push "$SERVER_IMAGE"
+fi
 
 EMBEDDING_IMAGE="$ECR_REGISTRY/spatialcam/embedding:$EMB"
-if aws ecr describe-images --repository-name spatialcam/embedding --image-ids imageTag="$EMB" >/dev/null 2>&1; then
+if in_ecr spatialcam/embedding "$EMB"; then
     echo "== embedding image $EMBEDDING_IMAGE already in ECR — not rebuilt"
 else
     # 첫 push 는 약 3.9 GB(압축 전) — 집 상향 회선에 따라 수십 분 [추정]. 이후에는 바뀐 layer 만 올라간다
     echo "== embedding image $EMBEDDING_IMAGE"
-    docker build --platform linux/amd64 --label org.opencontainers.image.revision="$EMB" -t "$EMBEDDING_IMAGE" embedding
+    $BUILD --label org.opencontainers.image.revision="$EMB" -t "$EMBEDDING_IMAGE" embedding
     docker push "$EMBEDDING_IMAGE"
 fi
 
-# EC2 용 설정 묶음: compose·nginx·백업 스크립트·런북·.env 예시 + release.env(이미지 태그). .env(비밀값)는 넣지 않는다
+# EC2 용 설정 묶음: compose·nginx·백업 스크립트·런북·.env 예시·k6 스크립트 + release.env(이미지 태그). .env(비밀값)는 넣지 않는다
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-git archive --format=tar HEAD compose.prod.yaml .env.example deploy > "$WORK/bundle.tar"
+git archive --format=tar HEAD compose.prod.yaml .env.example deploy eval/load/search_30vu.js eval/load/README.md > "$WORK/bundle.tar"
 cat > "$WORK/release.env" <<EOF
-SERVER_TAG=$SHA
+SERVER_TAG=$REL
 EMBEDDING_TAG=$EMB
+SERVER_SHA=$SHA
 DASHBOARD_SHA=$DSHA
 PROTO_SHA=$PROTO
 EOF
@@ -69,9 +95,9 @@ tar -rf "$WORK/bundle.tar" -C "$WORK" release.env
 gzip -n "$WORK/bundle.tar"
 SUM=$(sha256sum "$WORK/bundle.tar.gz" | cut -d' ' -f1)
 # 단일 PUT(s3api put-object) — multipart 를 쓰지 않는다(역할·세션에 AbortMultipartUpload 가 없어도 되게)
-aws s3api put-object --bucket "$S3_BUCKET" --key "deploy/spatialcam-$SHA.tar.gz" --body "$WORK/bundle.tar.gz" >/dev/null
+aws s3api put-object --bucket "$S3_BUCKET" --key "deploy/spatialcam-$REL.tar.gz" --body "$WORK/bundle.tar.gz" >/dev/null
 
 echo
-echo "release server=$SHA embedding=$EMB dashboard=$DSHA proto=$PROTO"
-echo "REL=$SHA"
+echo "release server=$SHA dashboard=$DSHA embedding=$EMB proto=$PROTO"
+echo "REL=$REL"
 echo "SUM=$SUM"

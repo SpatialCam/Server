@@ -35,6 +35,7 @@
 - [ ] **Credits** 잔액(Billing → Credits).
 - [ ] DLM 첫 스냅샷이 생겼는지(배포 다음 날): `aws ec2 describe-snapshots --owner-ids self --filters Name=tag:aws:dlm:lifecycle-policy-id,Values=<정책>`.
 - [ ] 버킷 `backups/` 접두사 7일 만료 수명 주기 규칙(10절).
+- [ ] Systems Manager → Session Manager → **Preferences** 에서 S3·CloudWatch 세션 로깅이 꺼져 있다(아래 "하지 않는 것").
 - [ ] 시험이 끝나면(늦어도 시연 전) 12절 임시 운영 세션을 **제거**하고 확인 명령까지.
 
 ## 1. 준비 (처음 한 번)
@@ -42,7 +43,8 @@
 ### 1-1. 노트북
 
 - AWS CLI v2 + `session-manager-plugin`, `aws configure sso`(IAM Identity Center — 장기 액세스 키 없음, 리전 `ap-northeast-2`).
-  권한 세트가 ECR push(`spatialcam/*`), 버킷 `deploy/` 쓰기, `ssm:StartSession` 을 허용해야 한다.
+  권한 세트에 필요한 것: `ecr:GetAuthorizationToken`, `spatialcam/*` 리포의 `ecr:DescribeImages`·`BatchCheckLayerAvailability`·`InitiateLayerUpload`·
+  `UploadLayerPart`·`CompleteLayerUpload`·`PutImage`·`BatchGetImage`, 버킷 `deploy/*` 의 `s3:PutObject`, 인스턴스에 대한 `ssm:StartSession`.
 - 셸 환경(계정 값은 여기에만):
   ```bash
   export AWS_PROFILE=<SSO 프로필> ECR_REGISTRY=<계정>.dkr.ecr.ap-northeast-2.amazonaws.com S3_BUCKET=<버킷>
@@ -94,9 +96,9 @@ EC2 는 노트북이 출력한 **sha256 이 맞을 때만** 푼다.
 ```bash
 # 노트북 (spatialcam-server 의 깨끗한 트리, 1-1 의 환경 변수)
 sh deploy/release.sh
-#   … release server=<SHA> embedding=<트리> dashboard=<SHA> proto=<SHA>
-#   REL=<SHA>
-#   SUM=<sha256>          ← 두 줄을 EC2 세션에 그대로 붙여 넣는다
+#   … release server=<SHA> dashboard=<SHA> embedding=<트리> proto=<SHA>
+#   REL=<서버 SHA>-<대시보드 SHA>     ← 서버 이미지 태그·묶음 이름. 대시보드만 바뀌어도 새 REL(옛 것을 덮어쓰지 않아 되돌릴 수 있다)
+#   SUM=<sha256>                      ← 두 줄을 EC2 세션에 그대로 붙여 넣는다
 ```
 임베딩 첫 push 는 약 3.9 GB(압축 전) — 집 상향 회선에 따라 **수십 분 [추정]**, 배포 전날 미리 한 번 해 둔다. 이후 서버만 바뀐 배포는
 서버 이미지(≈ 0.5 GB, 대부분 기반 layer 재사용)만 올라간다.
@@ -104,10 +106,10 @@ sh deploy/release.sh
 ```bash
 # EC2 (ubuntu) — 빈 스테이징에 받고, sha256 과 핵심 파일이 맞을 때만 rsync --delete 로 맞춘다(.env 는 묶음에 없으므로 제외해 보존).
 # 전부 한 subshell(set -e) — 받기·검증이 실패하면 rsync 까지 가지 않는다
-REL=<SHA>; SUM=<sha256>; BUCKET=<버킷>
+REL=<서버SHA-대시보드SHA>; SUM=<sha256>; BUCKET=<버킷>
 ( set -e
   cd ~/spatialcam && rm -rf stage stage.tgz && mkdir stage
-  aws s3api get-object --bucket "$BUCKET" --key "deploy/spatialcam-$REL.tar.gz" stage.tgz > /dev/null
+  aws s3api get-object --region ap-northeast-2 --bucket "$BUCKET" --key "deploy/spatialcam-$REL.tar.gz" stage.tgz > /dev/null
   echo "$SUM  stage.tgz" | sha256sum -c -
   tar -xzf stage.tgz -C stage
   for f in compose.prod.yaml release.env .env.example deploy/backup.sh \
@@ -152,7 +154,6 @@ aws ecr get-login-password --region ap-northeast-2 | docker login --username AWS
 dc pull                                  # 첫 pull: 임베딩 ≈ 3.9 GB — 같은 리전 ECR 이라 수 분 [추정]
 dc up -d postgres qdrant embedding server
 dc ps                                    # server healthy 까지 ≈ 20 s(노트북 실측 18 s) + 임베딩 모델 적재
-docker image prune -f                    # 옛 태그의 dangling 이미지 정리(디스크 40 GiB)
 ```
 
 확인:
@@ -236,9 +237,9 @@ curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
    `clip.url` 이 **null 이 아니고** `X-Amz-Credential=ASIA…%2Fap-northeast-2%2Fs3%2Faws4_request` 와 `X-Amz-Security-Token` 이 있다
    (ASIA = 역할의 임시 자격 증명. AKIA 면 어딘가에 정적 키가 있다 — 멈추고 확인).
 4. `clip.url` 이 null 이면: 서버 로그 `cannot sign object storage links` → 역할 연결·IMDS hop limit 2 확인
-   (`aws ec2 describe-instances` 의 `MetadataOptions.HttpPutResponseHopLimit`). 고치면 30 s 안에 링크가 돌아온다.
+   (노트북에서 `aws ec2 describe-instances` 의 `MetadataOptions.HttpPutResponseHopLimit`). 고치면 30 s 안에 링크가 돌아온다.
 5. 실제 회선에서: 노트북(Wi-Fi)·휴대폰(LTE)에서 각각 틀린 로그인 → 한쪽의 잠금이 다른 쪽에 번지지 않는다(4절 시험의 실전판).
-6. 백업이 돌고 있다: `aws s3 ls s3://<버킷>/backups/ | tail -1` 의 날짜가 오늘(또는 어제 03:15 KST 이후), `tail -3 ~/backups/backup.log` 에 FAILED 없음.
+6. 백업이 돌고 있다: `aws s3 ls --region ap-northeast-2 s3://<버킷>/backups/ | tail -1` 의 날짜가 오늘(또는 어제 03:15 KST 이후), `tail -3 ~/backups/backup.log` 에 FAILED 없음.
 
 시스템 테스트 전체는 `.local/plans/ec2_deploy_plan.md` §8(포트, 누출 grep, 백업 복원 등).
 
@@ -251,10 +252,20 @@ cd ~/spatialcam/app
 aws ecr get-login-password --region ap-northeast-2 | docker login --username AWS --password-stdin "$(grep ^ECR_REGISTRY= .env | cut -d= -f2)"
 dc pull server embedding                 # 임베딩 태그가 그대로면 받을 것이 없다
 dc up -d server embedding                # 서버 ≈ 1분 중단 — 엣지는 nginx error_page 덕에 14 로 받아 보관 후 재전송
+```
+옛 이미지 정리(디스크 40 GiB — `docker image prune` 은 태그가 붙은 옛 이미지를 지우지 않는다). 리포마다 최근 3개만 남긴다 —
+돌고 있는 컨테이너의 이미지는 docker 가 거부하므로 지워지지 않는다:
+```bash
+REG=$(grep ^ECR_REGISTRY= .env | cut -d= -f2)
+for repo in spatialcam/server spatialcam/embedding; do
+  docker image ls "$REG/$repo" --format '{{.CreatedAt}}|{{.Repository}}:{{.Tag}}' | sort -r | tail -n +4 | cut -d'|' -f2 \
+    | xargs -r docker image rm
+done
 docker image prune -f
 ```
 그 뒤 7절. nginx 설정이 바뀌었으면 `docker exec spatialcam-prod-nginx-1 nginx -t && docker exec spatialcam-prod-nginx-1 nginx -s reload`.
-**되돌리기**: 이전 REL·SUM 으로 2절 받기(묶음은 버킷 `deploy/` 에 남아 있다) → `dc up -d server`. ECR 은 최근 5개 이미지만 남는다 —
+**되돌리기**: 이전 REL·SUM 으로 2절 받기(묶음은 버킷 `deploy/` 에 남아 있다) → ECR 재로그인(4절 첫 줄) → `dc pull server embedding && dc up -d server embedding`.
+ECR 은 최근 5개 이미지만 남는다 —
 그보다 오래된 SHA 는 노트북에서 다시 release. Flyway 는 되돌리지 않으므로 마이그레이션이 든 배포는 앞으로만 고친다.
 
 ## 9. 평가 모드 (RAG_EVAL_MODE)
@@ -279,14 +290,14 @@ docker image prune -f
 `backup FAILED at <단계>` 한 줄. 업로드 실패로 남은 로컬 사본은 7일 뒤 지운다.
 
 ```bash
-sh ~/spatialcam/app/deploy/backup.sh <버킷>          # 처음 한 번 손으로 → aws s3 ls s3://<버킷>/backups/
+sh ~/spatialcam/app/deploy/backup.sh <버킷>          # 처음 한 번 손으로 → aws s3 ls --region ap-northeast-2 s3://<버킷>/backups/
 crontab -e    # (ubuntu) 아래 한 줄 — % 가 없는 줄(crontab 에서 % 는 줄바꿈이다)
 # 15 18 * * * sh /home/ubuntu/spatialcam/app/deploy/backup.sh <버킷> >> /home/ubuntu/backups/backup.log 2>&1
 ```
 (18:15 UTC = 03:15 KST — 스냅샷 15분 뒤.) **복원 연습 1회**(배포 직후):
 ```bash
 docker exec spatialcam-prod-postgres-1 createdb -U spatialcam restore_test
-aws s3 cp s3://<버킷>/backups/<파일>.dump - | docker exec -i spatialcam-prod-postgres-1 pg_restore -U spatialcam -d restore_test --no-owner
+aws s3 cp --region ap-northeast-2 s3://<버킷>/backups/<파일>.dump - | docker exec -i spatialcam-prod-postgres-1 pg_restore -U spatialcam -d restore_test --no-owner
 docker exec spatialcam-prod-postgres-1 psql -U spatialcam -d restore_test -c 'select count(*) from events'   # 운영 DB 와 비교
 docker exec spatialcam-prod-postgres-1 dropdb -U spatialcam restore_test
 ```
@@ -319,6 +330,18 @@ curl -fsSL https://claude.ai/install.sh | bash     # 네이티브 설치(Node �
 #   (대안) NodeSource 등으로 Node LTS 설치 → sudo npm i -g @anthropic-ai/claude-code   — 이 경우 제거 때 npm uninstall·Node 제거도
 claude                                            # 로그인(화면의 URL 을 노트북 브라우저에서 열어 코드 붙여 넣기) → Remote Control 켜기
 ```
+Remote Control 은 **claude.ai 계정이 이 서버로 들어오는 길**이다(IAM·SSM 밖) — 그 계정에 MFA 가 켜져 있을 때만 쓴다.
+
+k6 스크립트와 평가 계정 자격 증명 — 사용자가 `ubuntu` 세션에서 넣는다(claude-ops 는 sudo 가 없고 ubuntu 홈을 읽지 못한다):
+```bash
+sudo install -d -o claude-ops -g claude-ops -m 700 /home/claude-ops/load
+sudo install -o claude-ops -g claude-ops -m 644 ~/spatialcam/app/eval/load/search_30vu.js /home/claude-ops/load/
+# 평가 사용자(관리자 아님) 이름 Enter, 비밀번호 Enter(비밀번호는 화면에 안 보인다) — 셸 기록·argv 에 남지 않는다
+sudo -u claude-ops sh -c 'umask 077; read -r u; stty -echo; read -r p; stty echo; echo; printf "EVAL_USERNAME=%s\nEVAL_PASSWORD=%s\n" "$u" "$p" > /home/claude-ops/load/eval.env'
+```
+(값은 셸 내장 `read`·`printf` 로만 다룬다. 평가 계정의 비밀번호는 에이전트가 읽을 수 있다는 전제다 — 관리자 계정을 쓰지 않고,
+시험이 끝나면 대시보드에서 그 비밀번호를 바꾼다.) 에이전트는 eval/load/README 의 EC2 명령(`docker run --env-file ~/load/eval.env …`)으로 돌린다 — 파일을 셸로 source 하거나
+cat 하지 않는다(docker 가 줄을 그대로 읽으므로 공백·특수문자가 있는 비밀번호도 된다). 배포마다 스크립트가 바뀌었으면 첫 `install` 줄만 다시.
 시작 전 메모리: `free -m` 의 available 이 **1 GB 이상**일 때만(compose mem_limit 합 ≈ 7.3 GB / 8 GiB, swap 2 GB). 모자라면 시작하지 않는다.
 
 **규칙 (Jetson 과 같음 — 세션 첫 메시지로 그대로 준다)**:
@@ -329,11 +352,13 @@ claude                                            # 로그인(화면의 URL 을 
 
 **제거 (사용자, 시험 끝 — 늦어도 시연 전)**:
 ```bash
-sudo -iu claude-ops claude /logout 2>/dev/null || true    # 로그인 토큰 무효화(되면)
-sudo pkill -u claude-ops || true
-sudo userdel -r claude-ops                                 # 홈(~/.claude*·~/.local 의 설치본·토큰) 통째로
+sudo pkill -u claude-ops; sleep 2; sudo pkill -9 -u claude-ops; sleep 1     # 남은 프로세스(돌던 세션 포함)를 끝낸다
+sudo userdel -r claude-ops || { sleep 3; sudo pkill -9 -u claude-ops; sudo userdel -r claude-ops; }   # 홈(설치본·토큰·eval.env) 통째로
+sudo find /tmp /var/tmp -mindepth 1 -maxdepth 1 -uid "$(getent passwd claude-ops | cut -d: -f3)" -exec rm -rf {} + 2>/dev/null || true   # (uid 가 이미 없으면 건너뜀)
+docker image rm grafana/k6 2>/dev/null || true
 # npm 방식으로 설치했다면 추가로: sudo npm uninstall -g @anthropic-ai/claude-code, Node 를 지울지 결정(서버는 Node 를 쓰지 않는다)
 id claude-ops; ls -d /home/claude-ops; getent group docker      # "no such user", 없음, docker 그룹에 claude-ops 없음
 command -v claude || echo "claude not on PATH"
 ```
-그리고 claude.ai 계정 설정에서 이 기기의 로그인·Remote Control 세션을 지운다.
+로그인 토큰은 홈과 함께 파일째 지워졌다. 무효화는 claude.ai 계정 설정에서 이 기기의 로그인·Remote Control 세션을 지워서 한다.
+평가 계정 비밀번호도 이때 바꾼다.
