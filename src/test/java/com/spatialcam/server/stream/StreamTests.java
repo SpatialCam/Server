@@ -269,9 +269,12 @@ class StreamTests {
                     .doesNotContain("엄마").doesNotContain("소파");
             assertThat(b.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
 
-            // 되돌리기도 description 이 바뀌므로 같은 신호
-            ResponseEntity<Map> reverted = patch(alice, "/api/events/" + eventId + "/tag", Collections.singletonMap("text", null));
-            assertThat(reverted.getStatusCode().value()).isEqualTo(200);
+            // 다시 고쳐도 같은 신호. 거절된 요청(text null — 되돌리기 없음)은 신호가 없다
+            ResponseEntity<Map> rejected = patch(alice, "/api/events/" + eventId + "/tag", Collections.singletonMap("text", null));
+            assertThat(rejected.getStatusCode().value()).isEqualTo(400);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+            ResponseEntity<Map> replaced = patch(alice, "/api/events/" + eventId + "/tag", Map.of("text", "엄마가 현관에서 넘어졌다"));
+            assertThat(replaced.getStatusCode().value()).isEqualTo(200);
             assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + eventId + "\"");
         }
     }

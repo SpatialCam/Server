@@ -31,10 +31,12 @@ import lombok.RequiredArgsConstructor;
  *   <li><b>같은 트랜잭션</b>: 수정본 쓰기 + 장부 한 문장({@link EventIndexStore#tagEdited} — text 무효화, 세대 +1, 실패 횟수 0).
  *       세대 번호 덕분에 렌더링 중이던 워커가 옛 문장으로 "인덱싱됨" 을 덮어쓰지 못한다. 포기한 이벤트도 다시 인덱싱된다.
  *       커밋 뒤 {@link EventTagEdited} 로 워커를 깨우고, 주인의 다른 기기에 SSE event.updated 가 간다(롤백되면 둘 다 없음).</li>
- *   <li><b>바뀐 게 없으면 no-op</b>: 같은 문장(정규화 뒤)을 다시 저장하거나 수정본이 없는데 되돌리면 응답은 같고(200) 장부·이벤트·
- *       감사 로그는 없다 — 연타가 재색인·SSE 재조회를 부르지 않게. 그래서 인덱싱을 포기한 이벤트에 <b>같은</b> 문장을 다시
- *       저장해도 되살아나지 않는다(재검토 N-5) — 다른 문장으로 고치거나 되돌리면 되살아난다.</li>
- *   <li><b>감사 로그</b>: event_id·사용자 id·설정/되돌리기만 — 문장 원문은 남기지 않는다(이름이 들어갈 수 있다).</li>
+ *   <li><b>바뀐 게 없으면 no-op</b>: 같은 문장(정규화 뒤)을 다시 저장하면 응답은 같고(200) 장부·이벤트·감사 로그는 없다 — 연타가
+ *       재색인·SSE 재조회를 부르지 않게. 그래서 인덱싱을 포기한 이벤트에 <b>같은</b> 문장을 다시 저장해도 되살아나지 않는다
+ *       (재검토 N-5) — 다른 문장으로 고치면 되살아난다.</li>
+ *   <li><b>자동 설명으로 되돌리기는 없다</b>(사용자 결정 12-02) — 사용자 API 는 문장 교체만. 수정본이 지워지는 경로는 프로필 삭제의
+ *       이름 정리({@link #revertOverridesNaming}, 개인정보 삭제) 하나뿐이다.</li>
+ *   <li><b>감사 로그</b>: event_id·사용자 id 만 — 문장 원문은 남기지 않는다(이름이 들어갈 수 있다).</li>
  * </ul>
  */
 @Service
@@ -54,13 +56,13 @@ public class EventTagService {
     private final ApplicationEventPublisher events;
 
     /**
-     * @param text 새 설명. null 이면 되돌리기(수정본 삭제 → 템플릿 문장)
+     * @param text 새 설명(필수)
      * @throws NotFoundException       내 카메라의 이벤트가 아님(없음 포함) → 404
-     * @throws InvalidRequestException 렌더링 대상이 아닌 종류, 정규화 뒤 비었거나 {@value #MAX_LENGTH}자 초과 → 400
+     * @throws InvalidRequestException null, 렌더링 대상이 아닌 종류, 정규화 뒤 비었거나 {@value #MAX_LENGTH}자 초과 → 400
      */
     @Transactional
     public void setTag(long ownerId, String eventId, String text) {
-        String clean = text == null ? null : valid(text);
+        String clean = valid(text);
         Owned event = jdbc.sql("""
                         select e.type, e.camera_id from events e
                         join cameras c on c.camera_id = e.camera_id
@@ -72,25 +74,20 @@ public class EventTagService {
         if (!TAGGABLE.contains(event.type())) {
             throw new InvalidRequestException("only loitering, fall and transit events have an editable description");
         }
-        // 바뀐 게 없으면(같은 문장 다시 저장 / 수정본이 없는데 되돌리기) 영향 행 0 → 장부·깨우기·SSE·감사 로그를 건너뛴다(검토 nit,
-        // 중복 요청 계획 B1). 판정이 쓰기 문장 안에 있어 같은 문장 두 요청이 동시에 와도 하나만 1행이다
-        int changed;
-        if (clean == null) {
-            changed = jdbc.sql("delete from event_tag_overrides where event_id = :id").param("id", eventId).update();
-        } else {
-            changed = jdbc.sql("""
-                            insert into event_tag_overrides (event_id, text) values (:id, :text)
-                            on conflict (event_id) do update set text = excluded.text, updated_at = now()
-                            where event_tag_overrides.text is distinct from excluded.text
-                            """)
-                    .param("id", eventId).param("text", clean).update();
-        }
+        // 바뀐 게 없으면(같은 문장 다시 저장) 영향 행 0 → 장부·깨우기·SSE·감사 로그를 건너뛴다(검토 nit, 중복 요청 계획 B1).
+        // 판정이 쓰기 문장 안에 있어 같은 문장 두 요청이 동시에 와도 하나만 1행이다
+        int changed = jdbc.sql("""
+                        insert into event_tag_overrides (event_id, text) values (:id, :text)
+                        on conflict (event_id) do update set text = excluded.text, updated_at = now()
+                        where event_tag_overrides.text is distinct from excluded.text
+                        """)
+                .param("id", eventId).param("text", clean).update();
         if (changed == 0) {
             return;
         }
         ledger.tagEdited(eventId);
         events.publishEvent(new EventTagEdited(eventId, event.cameraId()));
-        log.info("event tag {} for event {} by user {}", clean == null ? "reverted" : "set", eventId, ownerId);
+        log.info("event tag set for event {} by user {}", eventId, ownerId);
     }
 
     /**
@@ -188,9 +185,12 @@ public class EventTagService {
     }
 
     private static String valid(String text) {
+        if (text == null) {
+            throw new InvalidRequestException("text is required");
+        }
         String clean = TextNormalizer.normalize(text).strip();
         if (clean.isEmpty()) {
-            throw new InvalidRequestException("text must not be blank (send null to revert)");
+            throw new InvalidRequestException("text must not be blank");
         }
         if (clean.codePointCount(0, clean.length()) > MAX_LENGTH) {
             throw new InvalidRequestException("text must be at most " + MAX_LENGTH + " characters");

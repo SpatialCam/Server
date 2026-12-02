@@ -391,7 +391,7 @@ class EventFeedTests {
 
     @Test
     @SuppressWarnings("unchecked")
-    void theOwnerCanReplaceAndRevertADescription(CapturedOutput output) {
+    void theOwnerCanReplaceADescription(CapturedOutput output) {
         String fall = event(cameraA, FALL, base, null, "unknown-1");
 
         ResponseEntity<Map> set = patchTag(alice, fall, "거실 소파 앞에서 할머니가 미끄러졌다");
@@ -405,13 +405,13 @@ class EventFeedTests {
                 .containsEntry("attempts", 0);
         assertThat(output).contains("event tag set for event " + fall).doesNotContain("미끄러졌다");   // 감사 로그 — 원문 없음
 
-        Map<String, Object> reverted = patchTag(alice, fall, null).getBody();
-        assertThat(reverted).containsEntry("description", "등록되지 않은 사람이 넘어졌다.");
+        Map<String, Object> replaced = patchTag(alice, fall, "현관 앞에서 할머니가 넘어졌다").getBody();   // 다시 고치기 = 교체
+        assertThat(replaced).containsEntry("description", "현관 앞에서 할머니가 넘어졌다");
         assertThat(jdbc.sql("select count(*) from event_tag_overrides where event_id = ?").param(fall)
-                .query(Integer.class).single()).isZero();
+                .query(Integer.class).single()).isEqualTo(1);
         assertThat(jdbc.sql("select text_generation from event_index where event_id = ?").param(fall)
                 .query(Long.class).single()).isEqualTo(2L);
-        assertThat(output).contains("event tag reverted for event " + fall);
+        assertThat(output).doesNotContain("event tag reverted");
     }
 
     /** 남의 것·없는 것은 404(구분 없음), 렌더링 대상이 아닌 종류·빈 문장·200자 초과는 400 — 오류에 원문을 넣지 않는다. */
@@ -443,15 +443,18 @@ class EventFeedTests {
                 .isEqualTo(400);                                                          // 본문 없음
     }
 
-    /** 검토 S-1: 되돌리기는 명시적인 {"text": null} 만 — {}·키 오타·문자열이 아닌 값은 400 이고 수정본을 건드리지 않는다. */
+    /**
+     * 되돌리기는 없다(사용자 결정 12-02): text 는 필수 문자열 — null·{}·키 오타·문자열이 아닌 값은 400 이고 수정본을 건드리지 않는다.
+     */
     @Test
-    void onlyAnExplicitNullTextReverts() {
+    void textMustBeAStringAndNothingReverts(CapturedOutput output) {
         String fall = event(cameraA, FALL, base, null, null);
-        Object template = itemOf(alice, fall).get("description");
         assertThat(patchTag(alice, fall, "지키고 싶은 설명").getStatusCode().value()).isEqualTo(200);
+        long generation = jdbc.sql("select text_generation from event_index where event_id = ?").param(fall)
+                .query(Long.class).single();
 
-        for (Object body : List.of(Map.of(), Map.of("txt", "오타"), Map.of("text", 123), Map.of("text", true),
-                Map.of("text", Map.of("nested", "x")), Map.of("text", List.of("a")))) {
+        for (Object body : List.of(java.util.Collections.singletonMap("text", null), Map.of(), Map.of("txt", "오타"),
+                Map.of("text", 123), Map.of("text", true), Map.of("text", Map.of("nested", "x")), Map.of("text", List.of("a")))) {
             assertThat(patchBody(alice, fall, body).getStatusCode().value()).as("body %s", body).isEqualTo(400);
         }
         // 깨진 JSON·배열 본문도 같은 ProblemDetail 400(재검토 N-3) — 상세에 입력 조각이 없다
@@ -474,23 +477,20 @@ class EventFeedTests {
         assertThat(login.getBody()).containsEntry("status", 400);
         assertThat(String.valueOf(login.getBody())).doesNotContain("비밀아이디");
         assertThat(itemOf(alice, fall)).containsEntry("description", "지키고 싶은 설명");   // 그대로
-
-        assertThat(patchTag(alice, fall, null).getStatusCode().value()).isEqualTo(200);    // 명시적 null 만 되돌린다
-        assertThat(itemOf(alice, fall)).containsEntry("description", template);
+        assertThat(jdbc.sql("select count(*) from event_tag_overrides where event_id = ?").param(fall)
+                .query(Integer.class).single()).isEqualTo(1);
+        assertThat(jdbc.sql("select text_generation from event_index where event_id = ?").param(fall)
+                .query(Long.class).single()).isEqualTo(generation);                       // 장부도 그대로
+        assertThat(output).doesNotContain("event tag reverted");
     }
 
     /**
-     * 검토 nit(= 중복 요청 계획 B1): 바뀐 게 없는 수정(같은 문장 다시 저장, 수정본이 없는데 되돌리기)은 200 + 같은 응답이지만 장부 세대·
-     * 워커 깨우기·SSE·감사 로그를 건너뛴다 — 연타가 재색인·재조회를 부르지 않게.
+     * 검토 nit(= 중복 요청 계획 B1): 바뀐 게 없는 수정(같은 문장 다시 저장)은 200 + 같은 응답이지만 장부 세대·워커 깨우기·SSE·
+     * 감사 로그를 건너뛴다 — 연타가 재색인·재조회를 부르지 않게.
      */
     @Test
     void unchangedTagEditsAreNoOps(CapturedOutput output) {
         String fall = event(cameraA, FALL, base, null, null);
-        assertThat(patchTag(alice, fall, null).getStatusCode().value()).isEqualTo(200);    // 수정본 없음 → no-op
-        assertThat(jdbc.sql("select count(*) from event_index where event_id = ?").param(fall)
-                .query(Integer.class).single()).isZero();
-        assertThat(output).doesNotContain("event tag reverted for event " + fall);
-
         assertThat(patchTag(alice, fall, "같은 문장").getStatusCode().value()).isEqualTo(200);
         ResponseEntity<Map> again = patchTag(alice, fall, " 같은 문장 ");                    // 정규화하면 같다
         assertThat(again.getStatusCode().value()).isEqualTo(200);
@@ -1011,7 +1011,7 @@ class EventFeedTests {
     @SuppressWarnings("rawtypes")
     private ResponseEntity<Map> patchTag(String token, String eventId, String text) {
         Map<String, Object> body = new HashMap<>();
-        body.put("text", text);   // null 도 키째 보낸다(되돌리기)
+        body.put("text", text);
         return patchBody(token, eventId, body);
     }
 

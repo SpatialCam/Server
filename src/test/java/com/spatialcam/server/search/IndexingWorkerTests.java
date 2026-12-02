@@ -179,9 +179,12 @@ class IndexingWorkerTests {
         assertThat(profileVersion(named)).isEqualTo(version);
     }
 
-    /** 6-3 D: 설명 수정본 → 그 문장으로 재임베딩(세대 기록), 되돌리면 템플릿으로. 포기한 이벤트도 수정으로 되살아난다. */
+    /**
+     * 6-3 D: 설명 수정본 → 그 문장으로 재임베딩(세대 기록). 수정본이 지워지면(사용자 되돌리기는 없다 — 프로필 삭제의 이름 정리 경로)
+     * 템플릿으로. 포기한 이벤트도 수정으로 되살아난다.
+     */
     @Test
-    void aTagOverrideIsEmbeddedAndCanBeReverted() {
+    void aTagOverrideIsEmbeddedAndItsRemovalRestoresTheTemplate() {
         String fall = save(fall("unknown-1"));
         worker.cycle();
         db.sql("insert into event_tag_overrides (event_id, text) values (:id, '할머니가 소파에서 미끄러졌다')")
@@ -200,7 +203,7 @@ class IndexingWorkerTests {
     }
 
     /**
-     * 6-3 D 검토 M-1 (ABA): 새 문장 B 를 Qdrant 에 쓴 뒤 장부 기록 전에 A 로 되돌리면, 다음 사이클은 A 로 다시 임베딩해야 한다.
+     * 6-3 D 검토 M-1 (ABA): 새 문장 B 를 Qdrant 에 쓴 뒤 장부 기록 전에 다시 A 로 고치면, 다음 사이클은 A 로 다시 임베딩해야 한다.
      * 태그 수정이 text_hash 를 남겼다면 "hash == H(A)" 로 생략돼 description A · 벡터 B 로 굳었다.
      */
     @Test
@@ -215,7 +218,7 @@ class IndexingWorkerTests {
         setOverride(fall, "강아지가 소파 위로 뛰어올랐다");               // B
         tagEdited(fall);
         TrackedLedger tracked = (TrackedLedger) ledger;
-        tracked.beforeMarkText = id -> {                             // B 를 Qdrant 에 쓴 뒤, 장부 기록 전에 A 로 되돌림
+        tracked.beforeMarkText = id -> {                             // B 를 Qdrant 에 쓴 뒤, 장부 기록 전에 다시 A 로 고침
             tracked.beforeMarkText = null;
             setOverride(id, "할머니가 소파에서 미끄러졌다");
             tagEdited(id);

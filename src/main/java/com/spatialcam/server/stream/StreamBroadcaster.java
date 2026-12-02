@@ -92,7 +92,7 @@ public class StreamBroadcaster {
     }
 
     /**
-     * 설명 수정·되돌리기(6-3 D) → 피드 항목의 description 이 바뀌었다. 클립 도착과 같은 신호라 대시보드는 그 항목만 다시 받는다
+     * 설명 수정(6-3 D)·프로필 삭제의 이름 정리 → 피드 항목의 description 이 바뀌었다. 클립 도착과 같은 신호라 대시보드는 그 항목만 다시 받는다
      * (다른 기기에도 반영). 수정 요청은 트랜잭션 안이라 롤백되면 신호도 없다. 문장은 싣지 않는다 — 식별자만.
      */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
