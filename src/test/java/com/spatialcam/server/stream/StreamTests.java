@@ -268,6 +268,77 @@ class StreamTests {
         }
     }
 
+    /** S-3: 프로필 삭제가 되돌린 설명마다 event.updated(식별자만) — 다른 기기의 피드가 자동 문장으로 바뀌게. */
+    @Test
+    void deletingAProfileSignalsEventUpdatedForRevertedDescriptions() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String profileId = registerMom(a);
+            String eventId = seedFall(cameraA);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            assertThat(patch(alice, "/api/events/" + eventId + "/tag", Map.of("text", "엄마가 소파 앞에서 넘어졌다"))
+                    .getStatusCode().value()).isEqualTo(200);
+            a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES);
+
+            assertThat(http.delete().uri("/api/profiles/" + profileId).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                    .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES))
+                    .contains("\"eventId\":\"" + eventId + "\"").doesNotContain("엄마");
+        }
+    }
+
+    /** 프로필 삭제가 롤백되면 설명 되돌리기도 롤백 — 수정본·세대 그대로, 신호 없음. */
+    @Test
+    void rolledBackProfileDeletionKeepsTheDescriptions() throws Exception {
+        long aliceId = jdbc.sql("select id from users where username = ?").param(aliceName).query(Long.class).single();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String profileId = registerMom(a);
+            String eventId = seedFall(cameraA);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            tags.setTag(aliceId, eventId, "엄마가 넘어졌다");
+            a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES);
+
+            tx.executeWithoutResult(status -> {
+                profiles.delete(aliceId, profileId);
+                status.setRollbackOnly();
+            });
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+            assertThat(jdbc.sql("select text from event_tag_overrides where event_id = ?").param(eventId)
+                    .query(String.class).single()).isEqualTo("엄마가 넘어졌다");
+            assertThat(jdbc.sql("select text_generation from event_index where event_id = ?").param(eventId)
+                    .query(Long.class).single()).isEqualTo(1L);
+            assertThat(jdbc.sql("select deleted from profiles where profile_id = ?").param(profileId)
+                    .query(Boolean.class).single()).isFalse();
+        }
+    }
+
+    /** B2: 같은 이름으로 바꾸면 version 이 그대로이므로 profile.changed 도 없다(엣지·다른 기기가 다시 조회하지 않게). */
+    @Test
+    void renamingToTheSameNameSendsNoProfileChange() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String profileId = registerMom(a);
+
+            assertThat(patch(alice, "/api/profiles/" + profileId, Map.of("name", " 엄마 ")).getStatusCode().value())
+                    .isEqualTo(200);
+            assertThat(a.awaitEvent(StreamBroadcaster.PROFILE_CHANGED, SILENCE)).isNull();
+
+            assertThat(patch(alice, "/api/profiles/" + profileId, Map.of("name", "어머니")).getStatusCode().value())
+                    .isEqualTo(200);
+            assertThat(a.awaitEvent(StreamBroadcaster.PROFILE_CHANGED, ARRIVES)).contains("\"kind\":\"renamed\"");
+        }
+    }
+
+    /** cameraA 에 "엄마" 프로필을 등록하고 그 신호까지 비운다. */
+    private String registerMom(SseTestClient a) throws InterruptedException {
+        String unknown = seedViaIngest(cameraA);
+        a.awaitEvent(StreamBroadcaster.UNKNOWN_CREATED, ARRIVES);
+        ResponseEntity<Map> created = post(alice, "/api/profiles", Map.of("name", "엄마", "unknownEventIds", List.of(unknown)));
+        assertThat(created.getStatusCode().value()).isEqualTo(201);
+        a.awaitEvent(StreamBroadcaster.PROFILE_CHANGED, ARRIVES);
+        return (String) created.getBody().get("profileId");
+    }
+
     @Test
     void heartbeatKeepsTheConnectionAlive() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice)) {

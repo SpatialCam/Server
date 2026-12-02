@@ -382,20 +382,28 @@ class ProfileApiTests {
         assertThat(same.getBody()).containsEntry("name", "아버지");
         assertThat(version(same)).isEqualTo(2);
         assertThat(jdbc.sql(cameraVersion).param(id).query(Long.class).single()).isEqualTo(before);
+        // 대소문자만 다른 이름은 표기가 바뀌므로 변경(version +1)
+        ResponseEntity<Map> upper = http.patch().uri("/api/profiles/" + id)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("name", "Dad")).retrieve().toEntity(Map.class);
+        assertThat(version(upper)).isEqualTo(3);
+        ResponseEntity<Map> lower = http.patch().uri("/api/profiles/" + id)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("name", "dad")).retrieve().toEntity(Map.class);
+        assertThat(lower.getBody()).containsEntry("name", "dad");
+        assertThat(version(lower)).isEqualTo(4);
 
         ResponseEntity<Map> attached = post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(b)));
         assertThat((List<String>) attached.getBody().get("localIds")).containsExactly("unknown-5", "unknown-9");
-        assertThat(version(attached)).isEqualTo(3);
+        assertThat(version(attached)).isEqualTo(5);
 
         int deleted = http.delete().uri("/api/profiles/" + id).retrieve().toBodilessEntity().getStatusCode().value();
         assertThat(deleted).isEqualTo(204);
 
-        // tombstone: 목록에서는 빠지지만 행은 남아 version 4 로 삭제를 기록한다. 식별 정보는 지워진다.
+        // tombstone: 목록에서는 빠지지만 행은 남아 version 6 으로 삭제를 기록한다. 식별 정보는 지워진다.
         assertThat(profiles()).extracting(p -> p.get("profileId")).doesNotContain(id);
         Map<String, Object> row = jdbc.sql("""
                         select deleted, name, version, embedding is null as no_embedding from profiles
                         where profile_id = ?""").param(id).query().singleRow();
-        assertThat(row).containsEntry("deleted", true).containsEntry("version", 4L)
+        assertThat(row).containsEntry("deleted", true).containsEntry("version", 6L)
                 .containsEntry("no_embedding", true);
         assertThat(row.get("name")).isNull();
         assertThat(jdbc.sql("select count(*) from unknowns where profile_id = ? and embedding is not null")

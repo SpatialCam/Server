@@ -505,20 +505,24 @@ class EventFeedTests {
     }
 
     /**
-     * 검토 S-3: 프로필을 지우면 그 카메라의 직접 고친 설명 중 그 이름이 든 것(조사 붙은 형태 포함, 참여자 기록과 무관)을 자동 문장으로
-     * 되돌리고 장부를 다시 인덱싱 대상으로 만든다. 다른 낱말의 일부·다른 호칭(한계)·남의 카메라는 그대로. 감사 로그에 문장 없음.
+     * 검토 S-3(+ 재검토 should-fix 1·3): 프로필을 지우면 그 주인의 <b>모든 카메라</b>의 직접 고친 설명 중 그 이름이 든 것(부분 문자열 —
+     * 서술형·호칭·앞붙임 포함, 참여자 기록과 무관)을 자동 문장으로 되돌리고 장부를 다시 인덱싱 대상으로 만든다. 다른 호칭(한계)·남의
+     * 카메라는 그대로. 감사 로그에 문장·이름 없음.
      */
     @Test
     void deletingAProfileRevertsDescriptionsThatNameIt(CapturedOutput output) {
+        String cameraA2 = "cam-a2-" + UUID.randomUUID();
+        own(aliceName, cameraA2);
         String mom = register(alice, "엄마", unknownEvent(cameraA, base.minusSeconds(120), "unknown-9", false));
         String named = event(cameraA, FALL, base, null, null);
         String withParticles = event(cameraA, FALL, base.minusSeconds(1), null, null);
         String partOfAWord = event(cameraA, FALL, base.minusSeconds(2), null, null);
         String alias = event(cameraA, FALL, base.minusSeconds(3), null, null);
+        String otherCamera = event(cameraA2, FALL, base.minusSeconds(4), null, null);
         String bobs = event(cameraB, FALL, base, null, null);
         Object template = itemOf(alice, named).get("description");
         for (String[] edit : new String[][] {{named, "엄마가 소파 앞에서 미끄러졌다"}, {withParticles, "아빠가 엄마한테도 갔다"},
-                {partOfAWord, "엄마친구가 넘어졌다"}, {alias, "어머니가 넘어졌다"}}) {
+                {partOfAWord, "엄마친구가 넘어졌다"}, {alias, "어머니가 넘어졌다"}, {otherCamera, "우리엄마였다"}}) {
             assertThat(patchTag(alice, edit[0], edit[1]).getStatusCode().value()).isEqualTo(200);
         }
         assertThat(patchTag(bob, bobs, "엄마가 넘어졌다").getStatusCode().value()).isEqualTo(200);
@@ -526,32 +530,61 @@ class EventFeedTests {
         assertThat(http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
                 .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
 
-        assertThat(itemOf(alice, named)).containsEntry("description", template);
-        assertThat(itemOf(alice, withParticles)).containsEntry("description", template);
-        assertThat(itemOf(alice, partOfAWord)).containsEntry("description", "엄마친구가 넘어졌다");
+        for (String reverted : List.of(named, withParticles, partOfAWord, otherCamera)) {
+            assertThat(itemOf(alice, reverted)).as(reverted).containsEntry("description", template);
+            assertThat(generationOf(reverted)).as(reverted).isEqualTo(2L);   // 워커가 다시 임베딩(이름 든 벡터를 덮어씀)
+        }
         assertThat(itemOf(alice, alias)).containsEntry("description", "어머니가 넘어졌다");     // 한계: 다른 호칭은 못 찾는다
-        assertThat(itemOf(bob, bobs)).containsEntry("description", "엄마가 넘어졌다");
-        // 되돌린 것은 세대가 하나 더 올라 워커가 다시 임베딩한다(이름 든 벡터를 덮어씀), 나머지는 그대로
-        assertThat(generationOf(named)).isEqualTo(2L);
-        assertThat(generationOf(withParticles)).isEqualTo(2L);
-        assertThat(generationOf(partOfAWord)).isEqualTo(1L);
+        assertThat(generationOf(alias)).isEqualTo(1L);
+        assertThat(itemOf(bob, bobs)).containsEntry("description", "엄마가 넘어졌다");          // 남의 계정
         assertThat(output).contains("event tag reverted for event " + named + " (named a deleted profile)")
-                .doesNotContain("미끄러졌다");
+                .contains("event tag reverted for event " + otherCamera + " (named a deleted profile)")
+                .doesNotContain("미끄러졌다").doesNotContain("엄마가").doesNotContain("우리엄마");
     }
 
-    /** 같은 카메라에 같은 이름(대소문자 무시)의 프로필이 남아 있으면 그 이름은 지워진 정보가 아니다 — 수정본을 건드리지 않는다. */
+    /** 재검토 should-fix 1: 삭제 경로 판정 — 2자 이상은 부분 문자열(서술형·호칭·앞붙임·복수), 1자는 검색의 낱말 규칙. */
     @Test
-    void aRemainingProfileWithTheSameNameKeepsDescriptions() {
+    void erasureMatchingIsLooserThanSearchForNamesOfTwoOrMoreCharacters() {
+        for (String text : List.of("엄마다", "엄마였다", "엄마야 괜찮아?", "엄마에 대해", "엄마네 집", "엄마들이 왔다", "우리엄마가 넘어짐",
+                "울엄마", "엄마친구")) {
+            assertThat(EventTagService.namesForErasure(text, "엄마")).as(text).isTrue();
+        }
+        for (String text : List.of("지수씨가 넘어졌다", "지수님이 앉았다", "지수랑지수")) {
+            assertThat(EventTagService.namesForErasure(text, "지수")).as(text).isTrue();
+        }
+        assertThat(EventTagService.namesForErasure("JISU fell", "jisu")).isTrue();
+        assertThat(EventTagService.namesForErasure("어머니가 넘어졌다", "엄마")).isFalse();     // 한계: 다른 호칭
+        assertThat(EventTagService.namesForErasure("엄 마가 넘어졌다", "엄마")).isFalse();      // 한계: 띄어쓰기 변형
+        // 1자 이름은 낱말 규칙(부분 문자열이면 거의 모든 문장이 걸린다)
+        assertThat(EventTagService.namesForErasure("민이 넘어졌다", "민")).isTrue();
+        assertThat(EventTagService.namesForErasure("민트색 컵이 떨어졌다", "민")).isFalse();
+        assertThat(EventTagService.namesForErasure("엄마", " ")).isFalse();
+        assertThat(EventTagService.namesForErasure(null, "엄마")).isFalse();
+    }
+
+    /**
+     * 같은 주인의 살아 있는 프로필이 같은 이름(nameKey — 대소문자 무시, 다른 카메라여도)이면 그 이름은 지워진 정보가 아니다 — 수정본을
+     * 건드리지 않는다. 그 프로필까지 지우면 그때 되돌린다.
+     */
+    @Test
+    void aRemainingProfileWithTheSameNameKeepsDescriptionsUntilItIsDeletedToo() {
+        String cameraA2 = "cam-a2-" + UUID.randomUUID();
+        own(aliceName, cameraA2);
         String first = register(alice, "Jisu", unknownEvent(cameraA, base.minusSeconds(120), "unknown-9", false));
-        register(alice, "jisu", unknownEvent(cameraA, base.minusSeconds(121), "unknown-10", false));
+        String second = register(alice, " jisu", unknownEvent(cameraA2, base.minusSeconds(121), "unknown-10", false));
         String fall = event(cameraA, FALL, base, null, null);
+        Object template = itemOf(alice, fall).get("description");
         assertThat(patchTag(alice, fall, "Jisu fell near the sofa").getStatusCode().value()).isEqualTo(200);
 
         assertThat(http.delete().uri("/api/profiles/" + first).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
                 .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
-
         assertThat(itemOf(alice, fall)).containsEntry("description", "Jisu fell near the sofa");
         assertThat(generationOf(fall)).isEqualTo(1L);
+
+        assertThat(http.delete().uri("/api/profiles/" + second).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+        assertThat(itemOf(alice, fall)).containsEntry("description", template);
+        assertThat(generationOf(fall)).isEqualTo(2L);
     }
 
     /** 태그 수정은 포기한 이벤트도 되살린다(입력이 바뀌었으니 예전 실패는 근거가 아니다). */

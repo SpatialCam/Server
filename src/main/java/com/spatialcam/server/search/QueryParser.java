@@ -245,7 +245,7 @@ public class QueryParser {
     /**
      * 문장에 이 이름이 사람 이름으로 나오는지 — 검색의 이름 규칙 그대로(같은 정규화, 영문 대소문자 무시, 앞 글자 낱말 경계, 붙은 조사
      * 0–2개)이되 시간 표현을 먼저 지우지 않는다. 검색어가 아니라 사람이 쓴 설명 문장을 볼 때 쓴다(프로필 삭제 시 직접 고친 설명
-     * 정리 — {@code EventTagService#revertOverridesNaming}). 한계도 같다: 별명·오타·띄어쓰기 변형은 못 찾고, 보통 낱말과 같은
+     * 정리 중 1자 이름의 판정 — {@code EventTagService#namesForErasure}, 2자 이상은 더 느슨한 부분 문자열). 한계도 같다: 별명·오타·띄어쓰기 변형은 못 찾고, 보통 낱말과 같은
      * 이름은 그 낱말도 이름으로 본다(N-1).
      */
     public static boolean mentions(String text, String name) {

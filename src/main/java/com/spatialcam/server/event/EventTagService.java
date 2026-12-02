@@ -92,60 +92,87 @@ public class EventTagService {
     }
 
     /**
-     * 프로필 삭제 때(검토 S-3): 그 카메라의 직접 고친 설명 중 지운 사람의 이름이 든 것을 지워 자동 문장으로 되돌린다. 자동 문장은
+     * 프로필 삭제 때(검토 S-3): 그 주인의 직접 고친 설명 중 지운 사람의 이름이 든 것을 지워 자동 문장으로 되돌린다. 자동 문장은
      * 프로필 version 이 올라 재렌더링되면서 이미 이름이 빠지므로, 되돌리면 피드·검색 벡터 모두에서 이름이 사라진다.
      *
      * <ul>
      *   <li>호출자(ProfileService.delete)의 트랜잭션 안에서, 이름은 삭제 전에 읽은 것. 되돌린 이벤트마다 {@link #setTag} 와 같은
      *       장부 한 문장 + {@link EventTagEdited}(커밋 뒤 워커·SSE). 삭제가 롤백되면 모두 롤백.</li>
-     *   <li>범위는 참여자 기록과 관계없이 <b>그 카메라의 모든 수정본</b> — 사용자는 그 사람이 찍히지 않은 이벤트에도 이름을 쓸 수
-     *       있다. 수정본은 사람이 쓴 것이라 수가 적다.</li>
-     *   <li>판정은 검색의 이름 규칙({@link QueryParser#mentions}) — 조사가 붙은 형태는 잡고, 별명·오타·띄어쓰기 변형은 못 잡는다
-     *       (한계, 문서화). 이름이 보통 낱말과 같으면 그 낱말이 든 수정본도 되돌린다 — 개인정보 쪽으로 기우는 오탐.</li>
-     *   <li>같은 카메라에 같은 이름(대소문자 무시)의 살아 있는 프로필이 남아 있으면 건너뛴다 — 그 이름은 지워진 정보가 아니고,
-     *       수정본이 남은 사람을 가리킬 수 있다.</li>
+     *   <li>범위는 참여자 기록과 관계없이 <b>그 주인의 모든 카메라의 모든 수정본</b>(재검토 should-fix 3) — 사용자는 그 사람이
+     *       찍히지 않은 이벤트·다른 카메라의 이벤트에도 이름을 쓸 수 있다. 수정본은 사람이 쓴 것이라 수가 적다.</li>
+     *   <li>판정은 {@link #namesForErasure} — 검색보다 <b>느슨하게</b>(재검토 should-fix 1): 2자 이상 이름은 부분 문자열 포함
+     *       ("엄마다"·"엄마였다"·"지수씨가"·"우리엄마가"·"엄마들"), 1자 이름만 검색의 낱말 규칙. 오탐의 비용은 수정본이 자동 문장으로
+     *       돌아가는 것뿐이라 개인정보 쪽으로 기운다. 별명·다른 호칭·오타·띄어쓰기 변형("엄 마")은 여전히 못 찾는다(한계, 문서화).
+     *       이름을 바꾼 뒤 지우면 옛 이름은 모른다(이름 이력 없음 — 한계).</li>
+     *   <li>그 주인의 다른 살아 있는 프로필이 같은 이름(nameKey — 정규화·대소문자 무시)이면 건너뛴다 — 그 이름은 지워진 정보가
+     *       아니고, 수정본이 남은 사람을 가리킬 수 있다. 그 프로필까지 지우면 그때 되돌린다.</li>
+     *   <li>잠금: 호출자가 먼저 프로필 카메라 카운터를 잡고, 여기서 수정본 행(event_id 순) → 장부 행. {@link #setTag} 는 수정본 행 →
+     *       장부 행이라 순서가 같고, 프로필 쪽 잠금은 잡지 않으므로 교착이 없다. 같은 주인의 두 카메라 프로필을 동시에 지우면 수정본
+     *       행을 같은 순서로 기다린다.</li>
      *   <li>감사 로그는 event_id 만(문장·이름 없음).</li>
      * </ul>
      *
      * @return 되돌린 수정본 수
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public int revertOverridesNaming(String cameraId, String deletedName) {
-        if (deletedName == null || TextNormalizer.normalize(deletedName).isBlank()) {
+    public int revertOverridesNaming(long ownerId, String deletedName) {
+        String key = deletedName == null ? "" : TextNormalizer.nameKey(deletedName);
+        if (key.isEmpty()) {
             return 0;
         }
         boolean stillRegistered = jdbc.sql("""
-                        select exists(select 1 from profiles
-                                      where camera_id = :camera and not deleted and lower(name) = lower(:name))
+                        select p.name from profiles p join cameras c on c.camera_id = p.camera_id
+                        where c.owner_id = :owner and not p.deleted and p.name is not null
                         """)
-                .param("camera", cameraId).param("name", deletedName).query(Boolean.class).single();
+                .param("owner", ownerId).query(String.class).list().stream()
+                .anyMatch(n -> TextNormalizer.nameKey(n).equals(key));
         if (stillRegistered) {
             return 0;
         }
         List<TagOverride> overrides = jdbc.sql("""
-                        select o.event_id, o.text from event_tag_overrides o
+                        select o.event_id, o.text, e.camera_id from event_tag_overrides o
                         join events e on e.event_id = o.event_id
-                        where e.camera_id = :camera
+                        join cameras c on c.camera_id = e.camera_id
+                        where c.owner_id = :owner
                         order by o.event_id
                         for update of o
                         """)
-                .param("camera", cameraId)
-                .query((rs, n) -> new TagOverride(rs.getString("event_id"), rs.getString("text"))).list();
+                .param("owner", ownerId)
+                .query((rs, n) -> new TagOverride(rs.getString("event_id"), rs.getString("text"),
+                        rs.getString("camera_id"))).list();
         int reverted = 0;
         for (TagOverride o : overrides) {
-            if (!QueryParser.mentions(o.text(), deletedName)) {
+            if (!namesForErasure(o.text(), deletedName)) {
                 continue;
             }
             jdbc.sql("delete from event_tag_overrides where event_id = :id").param("id", o.eventId()).update();
             ledger.tagEdited(o.eventId());
-            events.publishEvent(new EventTagEdited(o.eventId(), cameraId));
+            events.publishEvent(new EventTagEdited(o.eventId(), o.cameraId()));
             log.info("event tag reverted for event {} (named a deleted profile)", o.eventId());
             reverted++;
         }
         return reverted;
     }
 
-    private record TagOverride(String eventId, String text) {
+    /**
+     * 삭제 경로의 이름 판정(검색의 사람 필터 규칙은 바꾸지 않는다): 2자 이상이면 nameKey(정규화·앞뒤 공백·소문자) 부분 문자열 포함,
+     * 1자면 {@link QueryParser#mentions}(낱말 경계·조사 — 한 글자 부분 문자열은 거의 모든 문장에 걸린다).
+     */
+    static boolean namesForErasure(String text, String name) {
+        if (text == null || name == null) {
+            return false;
+        }
+        String key = TextNormalizer.nameKey(name);
+        if (key.isEmpty()) {
+            return false;
+        }
+        if (key.codePointCount(0, key.length()) < 2) {
+            return QueryParser.mentions(text, name);
+        }
+        return TextNormalizer.nameKey(text).contains(key);
+    }
+
+    private record TagOverride(String eventId, String text, String cameraId) {
     }
 
     private record Owned(int type, String cameraId) {

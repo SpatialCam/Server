@@ -173,7 +173,7 @@ public class ProfileService {
         long version = store.nextVersion(cameraId);
         store.markDeleted(profileId, version);
         eraser.eraseLinkedTo(profileId);
-        int reverted = tags.revertOverridesNaming(cameraId, name);
+        int reverted = tags.revertOverridesNaming(ownerId, name);
         if (reverted > 0) {
             log.info("profile {} deletion reverted {} edited description(s)", profileId, reverted);
         }
