@@ -5,11 +5,11 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.UnknownHostException;
 import java.util.List;
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.tomcat.autoconfigure.TomcatServerProperties;
 import org.springframework.context.ApplicationListener;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -64,20 +64,13 @@ public class DeviceAuthConfig {
     }
 
     /**
-     * x-real-ip 를 믿을 peer 패턴 = HTTP 와 같은 {@value #TRUSTED_PROXIES_PROPERTY}. 비었거나 없으면 loopback 만. 정규식이
-     * 틀리면 기동 실패(Tomcat 도 같은 값으로 실패한다 — 한쪽만 다르게 해석되지 않게).
+     * x-real-ip 를 믿을 peer. 값 = {@code server.tomcat.*} 를 {@link TomcatServerProperties} 로 바인딩한 결과 — Tomcat 이 쓰는 것과
+     * 같은 값(키가 없으면 Boot 기본값 = 사설·loopback CIDR 목록. 이 앱은 application.properties 가 항상 TRUSTED_PROXIES
+     * 자리표시자를 둔다). 해석 규칙은 {@link TrustedProxies}(빈 값 = 아무도 안 믿음, {@code /} = CIDR, 그 밖 = 정규식).
      */
-    static Pattern trustedProxies(Environment environment) {
-        String value = environment.getProperty(TRUSTED_PROXIES_PROPERTY, "").trim();
-        if (value.isEmpty()) {
-            return DeviceAuthInterceptor.LOOPBACK_ONLY;
-        }
-        try {
-            return Pattern.compile(value);
-        } catch (PatternSyntaxException e) {
-            throw new IllegalStateException(TRUSTED_PROXIES_PROPERTY + " (TRUSTED_PROXIES) is not a valid regular expression",
-                    e);
-        }
+    static TrustedProxies trustedProxies(Environment environment) {
+        return TrustedProxies.of(Binder.get(environment).bind("server.tomcat", TomcatServerProperties.class)
+                .orElseGet(TomcatServerProperties::new).getRemoteip().getInternalProxies());
     }
 
     /** 기동 후 확인: 인증이 꺼져 있으면 실제 listen socket 이 전부 loopback 이어야 한다. 켜져 있으면 아무것도 하지 않는다. */

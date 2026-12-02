@@ -41,6 +41,20 @@ class DeviceAuthConfigTests {
             .withUserConfiguration(Beans.class, DeviceAuthConfig.class);
 
     @Test
+    void theInterceptorTrustsTheSameProxiesAsHttp() {
+        // 3-인자 생성자(loopback 만)로 되돌리면 실패해야 한다 — 컨테이너 배포에서 게이트웨이를 믿지 못하게 되는 회귀
+        String gateway = "127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|::1|172\\.30\\.0\\.1";
+        runner.withPropertyValues("server.tomcat.remoteip.internal-proxies=" + gateway).run(ctx -> {
+            assertThat(ctx).hasNotFailed();
+            TrustedProxies trusted = ctx.getBean(DeviceAuthInterceptor.class).trustedProxies();
+            assertThat(trusted.test(java.net.InetAddress.getByName("172.30.0.1"))).isTrue();
+            assertThat(trusted.test(java.net.InetAddress.getByName("172.30.0.5"))).isFalse();
+        });
+        runner.withPropertyValues("server.tomcat.remoteip.internal-proxies=172\\.30\\.(")
+                .run(ctx -> assertThat(ctx).hasFailed());
+    }
+
+    @Test
     void enabledByDefaultOnAnyAddress() {
         runner.withPropertyValues("spring.grpc.server.address=0.0.0.0").run(ctx -> {
             assertThat(ctx).hasNotFailed().hasSingleBean(DeviceAuthInterceptor.class);

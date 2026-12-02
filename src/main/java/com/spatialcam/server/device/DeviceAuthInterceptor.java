@@ -60,8 +60,6 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
     static final String UNAVAILABLE_DETAIL = "device authentication temporarily unavailable";
 
     private static final Pattern IP = Pattern.compile("[0-9A-Fa-f:.]{1,45}");
-    /** Tomcat 기본값과 같은 loopback 패턴(TRUSTED_PROXIES 가 없을 때). */
-    static final Pattern LOOPBACK_ONLY = Pattern.compile("127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|0:0:0:0:0:0:0:1|::1");
     private static final ServerCall.Listener<?> NOOP = new ServerCall.Listener<>() {
     };
 
@@ -69,27 +67,27 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
     private final LastSeenRecorder lastSeen;
     private final boolean enabled;
     private final DeviceAuthLog log;
-    /** x-real-ip 를 믿을 peer 주소(InetAddress#getHostAddress 전체 일치). */
-    private final Pattern trustedProxies;
+    /** x-real-ip 를 믿을 peer(HTTP 와 같은 TRUSTED_PROXIES 해석, {@link TrustedProxies}). */
+    private final TrustedProxies trustedProxies;
 
     /** 믿는 프록시 = loopback 만(시험·단독 실행). 운영 빈은 TRUSTED_PROXIES 패턴을 넘긴다({@link DeviceAuthConfig}). */
     public DeviceAuthInterceptor(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled) {
-        this(authenticator, lastSeen, enabled, LOOPBACK_ONLY);
+        this(authenticator, lastSeen, enabled, TrustedProxies.LOOPBACK_ONLY);
     }
 
     DeviceAuthInterceptor(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled,
-                          Pattern trustedProxies) {
+                          TrustedProxies trustedProxies) {
         this(authenticator, lastSeen, enabled, new DeviceAuthLog(Duration.ofSeconds(60), System::nanoTime),
                 trustedProxies);
     }
 
     DeviceAuthInterceptor(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled,
                           DeviceAuthLog log) {
-        this(authenticator, lastSeen, enabled, log, LOOPBACK_ONLY);
+        this(authenticator, lastSeen, enabled, log, TrustedProxies.LOOPBACK_ONLY);
     }
 
     DeviceAuthInterceptor(DeviceAuthenticator authenticator, LastSeenRecorder lastSeen, boolean enabled,
-                          DeviceAuthLog log, Pattern trustedProxies) {
+                          DeviceAuthLog log, TrustedProxies trustedProxies) {
         this.authenticator = authenticator;
         this.lastSeen = lastSeen;
         this.enabled = enabled;
@@ -98,6 +96,11 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
     }
 
     /** 가장 바깥 — 인증 전에는 어떤 interceptor·서비스 코드도 돌지 않는다. */
+    /** 시험용: 운영 빈이 HTTP 와 같은 패턴을 받았는지. */
+    TrustedProxies trustedProxies() {
+        return trustedProxies;
+    }
+
     @Override
     public int getOrder() {
         return Ordered.HIGHEST_PRECEDENCE;
@@ -155,12 +158,12 @@ public class DeviceAuthInterceptor implements ServerInterceptor, Ordered {
      * 로그용 클라이언트 주소. peer 가 믿는 프록시(nginx: 호스트 실행이면 loopback, 컨테이너 앱이면 app-net 게이트웨이)일 때만
      * x-real-ip 를 쓴다. 그 밖의 peer 가 보낸 x-real-ip 는 위조일 수 있어 무시하고 peer 주소를 남긴다.
      */
-    static String peer(ServerCall<?, ?> call, Metadata headers, Pattern trustedProxies) {
+    static String peer(ServerCall<?, ?> call, Metadata headers, TrustedProxies trustedProxies) {
         SocketAddress remote = call.getAttributes().get(Grpc.TRANSPORT_ATTR_REMOTE_ADDR);
         if (!(remote instanceof InetSocketAddress inet) || inet.getAddress() == null) {
             return "?";
         }
-        if (trustedProxies.matcher(inet.getAddress().getHostAddress()).matches()) {
+        if (trustedProxies.test(inet.getAddress())) {
             String real = headers.get(REAL_IP);
             if (real != null && IP.matcher(real).matches()) {
                 return real;

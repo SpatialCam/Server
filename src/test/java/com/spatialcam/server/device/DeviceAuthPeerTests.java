@@ -7,7 +7,6 @@ import static org.mockito.Mockito.when;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
@@ -42,7 +41,7 @@ class DeviceAuthPeerTests {
         return headers;
     }
 
-    private static Pattern prod() {
+    private static TrustedProxies prod() {
         return DeviceAuthConfig.trustedProxies(
                 new MockEnvironment().withProperty(DeviceAuthConfig.TRUSTED_PROXIES_PROPERTY, PROD_TRUSTED));
     }
@@ -61,6 +60,10 @@ class DeviceAuthPeerTests {
         // 같은 app-net 의 다른 컨테이너·게이트웨이가 아닌 주소가 보낸 x-real-ip 는 위조일 수 있다
         assertThat(DeviceAuthInterceptor.peer(callFrom("172.30.0.5"), realIp("1.2.3.4"), prod())).isEqualTo("172.30.0.5");
         assertThat(DeviceAuthInterceptor.peer(callFrom("198.51.100.9"), realIp("1.2.3.4"), prod())).isEqualTo("198.51.100.9");
+        // IPv4-mapped IPv6 로 와도 같은 주소로 판정(InetAddress 가 Inet4Address 로 바꾼다)
+        assertThat(DeviceAuthInterceptor.peer(callFrom("::ffff:172.30.0.1"), realIp("203.0.113.9"), prod()))
+                .isEqualTo("203.0.113.9");
+        assertThat(DeviceAuthInterceptor.peer(callFrom("::ffff:172.30.0.5"), realIp("1.2.3.4"), prod())).isEqualTo("172.30.0.5");
         // 전체 일치 — 접두사로 끼어들지 않는다
         assertThat(DeviceAuthInterceptor.peer(callFrom("172.30.0.10"), realIp("1.2.3.4"), prod())).isEqualTo("172.30.0.10");
         // 믿는 프록시라도 주소 모양이 아니면 버린다
@@ -69,17 +72,40 @@ class DeviceAuthPeerTests {
     }
 
     @Test
-    void withoutTrustedProxiesOnlyLoopbackIsTrusted() throws Exception {
-        Pattern fallback = DeviceAuthConfig.trustedProxies(new MockEnvironment());
-        assertThat(fallback).isSameAs(DeviceAuthInterceptor.LOOPBACK_ONLY);
-        assertThat(DeviceAuthInterceptor.peer(callFrom("172.30.0.1"), realIp("203.0.113.7"), fallback)).isEqualTo("172.30.0.1");
-        assertThat(DeviceAuthInterceptor.peer(callFrom("::1"), realIp("203.0.113.7"), fallback)).isEqualTo("203.0.113.7");
+    void anEmptyValueTrustsNobodyLikeTomcat() throws Exception {
+        // TRUSTED_PROXIES= (빈 값) → RemoteIpValve.setInternalProxies("") = 아무도 믿지 않음. gRPC 도 같게
+        TrustedProxies none = DeviceAuthConfig.trustedProxies(
+                new MockEnvironment().withProperty(DeviceAuthConfig.TRUSTED_PROXIES_PROPERTY, ""));
+        assertThat(DeviceAuthInterceptor.peer(callFrom("127.0.0.1"), realIp("203.0.113.7"), none)).isEqualTo("127.0.0.1");
+        assertThat(DeviceAuthInterceptor.peer(callFrom("172.30.0.1"), realIp("203.0.113.7"), none)).isEqualTo("172.30.0.1");
     }
 
     @Test
-    void anInvalidPatternFailsStartup() {
+    void aMissingKeyUsesBootsDefaultCidrListLikeTomcat() throws Exception {
+        // 키 자체가 없으면 Boot 기본값(사설·loopback CIDR) — Tomcat 과 같은 값·같은 해석
+        TrustedProxies defaults = DeviceAuthConfig.trustedProxies(new MockEnvironment());
+        assertThat(defaults.toString()).startsWith("cidr ");
+        assertThat(defaults.test(InetAddress.getByName("127.0.0.1"))).isTrue();
+        assertThat(defaults.test(InetAddress.getByName("172.30.0.5"))).isTrue();     // 172.16.0.0/12
+        assertThat(defaults.test(InetAddress.getByName("::1"))).isTrue();
+        assertThat(defaults.test(InetAddress.getByName("203.0.113.7"))).isFalse();
+    }
+
+    @Test
+    void aCidrListIsReadLikeTomcat() throws Exception {
+        TrustedProxies cidr = DeviceAuthConfig.trustedProxies(
+                new MockEnvironment().withProperty(DeviceAuthConfig.TRUSTED_PROXIES_PROPERTY, "127.0.0.0/8, 172.30.0.1/32"));
+        assertThat(DeviceAuthInterceptor.peer(callFrom("172.30.0.1"), realIp("203.0.113.7"), cidr)).isEqualTo("203.0.113.7");
+        assertThat(DeviceAuthInterceptor.peer(callFrom("172.30.0.5"), realIp("203.0.113.7"), cidr)).isEqualTo("172.30.0.5");
+    }
+
+    @Test
+    void anUnreadableValueFailsStartup() {
         assertThatThrownBy(() -> DeviceAuthConfig.trustedProxies(
                 new MockEnvironment().withProperty(DeviceAuthConfig.TRUSTED_PROXIES_PROPERTY, "172\\.30\\.(")))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("TRUSTED_PROXIES");
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("regular expression");
+        assertThatThrownBy(() -> DeviceAuthConfig.trustedProxies(
+                new MockEnvironment().withProperty(DeviceAuthConfig.TRUSTED_PROXIES_PROPERTY, "10.0.0.0/99")))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("CIDR");
     }
 }
