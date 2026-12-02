@@ -39,9 +39,12 @@ public record RagProperties(
         if (query == null) {
             query = Query.DEFAULTS;
         }
-        // 기다린 뒤 임베딩까지 query-timeout 안에 들어야 자리를 잡은 요청이 timeout 으로 버려지지 않는다
-        if (embedding != null && embedding.queryTimeout() != null && query.maxWait().compareTo(embedding.queryTimeout()) >= 0) {
-            throw new IllegalArgumentException("spatialcam.rag.query.max-wait must be shorter than spatialcam.rag.embedding.query-timeout");
+        // CLIP 질의 대기의 deadline 은 요청 시작부터 SearchService.CLIP_QUERY_WAIT_MS 다. 자리 대기(max-wait)와 텍스트 임베딩(최대
+        // query-timeout)이 그 안에 들어야 CLIP 벡터를 기다릴 시간이 남는다 — 넘으면 과부하 때 이미지 신호가 조용히 빠지고 text 만 남는다
+        if (embedding != null && embedding.queryTimeout() != null
+                && query.maxWait().plus(embedding.queryTimeout()).toMillis() > SearchService.CLIP_QUERY_WAIT_MS) {
+            throw new IllegalArgumentException("spatialcam.rag.query.max-wait + spatialcam.rag.embedding.query-timeout must be <= "
+                    + SearchService.CLIP_QUERY_WAIT_MS + " ms (the CLIP query deadline from the request start)");
         }
     }
 
@@ -49,8 +52,9 @@ public record RagProperties(
      * 검색 질의 임베딩 bulkhead(6-4 k6 후속, {@link QueryGate}).
      *
      * @param concurrency 동시에 질의 임베딩을 하는 검색 수. 기본 8 = 노트북 실측 처리량(≈ 17 건/s) × 평시 지연(≈ 0.5 s) — 이만큼이면
-     *                    줄이 query-timeout 안에서 끝난다. EC2 실측으로 다시 정한다
-     * @param maxWait     자리가 없을 때 기다리는 상한(0 = 즉시 거절). query-timeout 보다 짧아야 한다
+     *                    줄이 query-timeout 안에서 끝난다. EC2 실측으로 다시 정한다. CLIP 질의 스레드 수도 이 값이다(SearchService)
+     * @param maxWait     자리가 없을 때 기다리는 상한(0 = 즉시 거절). max-wait + embedding.query-timeout ≤ CLIP 대기 상한
+     *                    ({@code SearchService.CLIP_QUERY_WAIT_MS}, 2 s) — 기본 200 ms + 1.5 s
      */
     public record Query(
             @DefaultValue("8") int concurrency,

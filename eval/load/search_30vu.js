@@ -87,7 +87,8 @@ export default function (data) {
   if (res.status === 429) {
     tooMany.add(1);
   }
-  // Retry-After 가 있으면 화면처럼 그만큼 쉬고 다시(닫힌 루프에서 거절된 VU 가 쉬지 않고 두드리지 않게)
+  // Retry-After 가 있으면 그만큼 쉬고 다시 — 사용자가 잠시 뒤 다시 누르는 간격의 모형(대시보드는 이 헤더를 읽지 않는다).
+  // 닫힌 루프에서 거절된 VU 가 쉬지 않고 두드리지 않게 하는 목적도 있다
   const retryAfter = Number(res.headers['Retry-After']);
   if (res.status === 503 && retryAfter > 0) {
     busy.add(1);

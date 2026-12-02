@@ -72,8 +72,6 @@ public class SearchService {
     /** RRF k (2절 8번). */
     static final int RRF_K = 60;
 
-    /** CLIP 질의 임베딩을 병렬로 돌리는 스레드 수 — 동시 질의가 이보다 많으면 줄을 선다(임베딩 서비스가 어차피 모델별 lock). */
-    static final int CLIP_QUERY_THREADS = 8;
     /** CLIP 질의 대기열 상한 — 넘치면(동시 질의 폭주) 기다리지 않고 바로 텍스트만으로(요청이 CLIP 때문에 늘어지지 않게). */
     static final int CLIP_QUERY_QUEUE = 32;
     /**
@@ -225,7 +223,11 @@ public class SearchService {
     private final ObjectProvider<QdrantClient> qdrant;
     /** 관찰용(로그)만 — 검색을 막는 데 쓰지 않는다. */
     private final ObjectProvider<RagStatus> status;
-    /** CLIP 질의 스레드(고정 {@value #CLIP_QUERY_THREADS}개, 대기열 {@value #CLIP_QUERY_QUEUE}). rag 가 꺼져 있으면 만들지 않는다(null). */
+    /**
+     * CLIP 질의 스레드 — 수는 {@code spatialcam.rag.query.concurrency}(질의 임베딩 자리 수와 같다: 자리를 잡은 검색만 CLIP 을 맡기므로
+     * 스레드가 더 많아도 놀고, 적으면 자리를 잡은 검색이 CLIP 을 줄 서서 기다린다). 대기열 {@value #CLIP_QUERY_QUEUE}(자리를 놓은 뒤에도
+     * 아직 끝나지 않은 CLIP 작업 몫). rag 가 꺼져 있으면 만들지 않는다(null).
+     */
     private final ThreadPoolExecutor clipQueries;
     /** 정답 없음 임계 τ/τ′(6-3 B). 기본은 모두 통과. */
     private SearchThresholds thresholds = SearchThresholds.NONE;
@@ -249,7 +251,7 @@ public class SearchService {
         this.embedding = embedding;
         this.qdrant = qdrant;
         this.status = status;
-        this.clipQueries = properties.enabled() ? clipPool(CLIP_QUERY_THREADS, CLIP_QUERY_QUEUE) : null;
+        this.clipQueries = properties.enabled() ? clipPool(properties.query().concurrency(), CLIP_QUERY_QUEUE) : null;
         this.gate = new QueryGate(properties.query().concurrency(), properties.query().maxWait());
     }
 

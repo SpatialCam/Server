@@ -95,14 +95,20 @@ final class QueryGate {
         return limit;
     }
 
+    /**
+     * 거절을 세고, 간격이 지났으면 CAS 를 이긴 스레드 하나만 요약을 남긴다. 구간 수를 먼저 비우고 누적을 그 뒤에 읽는다 — 각 스레드가
+     * 누적을 먼저 올리므로 구간 수 ≤ 누적이 늘 지켜진다. 거절이 멈추면 마지막 구간은 다음 거절 때까지 보고되지 않는다(그때 "since the last
+     * report" 로 합쳐 나온다) — 보고서 수치는 이 로그가 아니라 k6 의 busy503 을 쓴다.
+     */
     private void refuse() {
-        long total = refused.incrementAndGet();
+        refused.incrementAndGet();
         unreported.incrementAndGet();
         long now = nanoClock.getAsLong();
         long due = nextReport.get();
         if (now - due >= 0 && nextReport.compareAndSet(due, now + REPORT_INTERVAL_NANOS)) {
+            long count = unreported.getAndSet(0);
             log.warn("search busy: refused {} searches since the last report ({} total) — all {} query embedding slots were taken",
-                    unreported.getAndSet(0), total, limit);
+                    count, refused.get(), limit);
         }
     }
 

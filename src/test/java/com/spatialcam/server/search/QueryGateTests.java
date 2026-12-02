@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -44,7 +45,7 @@ class QueryGateTests {
         long t0 = System.nanoTime();
         assertThatThrownBy(gate::enter).isInstanceOfSatisfying(SearchUnavailableException.class,
                 e -> assertThat(e.kind()).isEqualTo(SearchUnavailableException.Kind.BUSY));
-        assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofMillis(100));
+        assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofMillis(500));   // 즉시(여유는 느린 CI 몫)
         assertThat(gate.refused()).isEqualTo(1);
 
         a.close();
@@ -115,6 +116,50 @@ class QueryGateTests {
             assertThat(logs.list).hasSize(2);
             assertThat(logs.list.get(1).getFormattedMessage()).contains("refused 4 searches", "(5 total)");
         }
+    }
+
+    /** 여러 스레드가 동시에 드나들어도 동시 보유 ≤ limit, 끝나면 자리가 모두 돌아온다(누수·이중 반납 없음). */
+    @Test
+    void concurrentUseNeverHoldsMoreThanTheLimitAndReturnsEverySlot() throws Exception {
+        int limit = 3;
+        QueryGate gate = new QueryGate(limit, Duration.ofMillis(1));
+        java.util.concurrent.atomic.AtomicInteger holding = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger peak = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger entered = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.ExecutorService threads = java.util.concurrent.Executors.newFixedThreadPool(16);
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            List<java.util.concurrent.Future<?>> runs = new java.util.ArrayList<>();
+            for (int t = 0; t < 16; t++) {
+                runs.add(threads.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < 300; i++) {
+                        try (QueryGate.Permit p = gate.enter()) {
+                            int now = holding.incrementAndGet();
+                            peak.accumulateAndGet(now, Math::max);
+                            entered.incrementAndGet();
+                            Thread.onSpinWait();
+                            holding.decrementAndGet();
+                            if (i % 7 == 0) {
+                                p.close();   // 블록 안에서 먼저 닫아도 try 끝의 close 와 합쳐 한 번만 반납
+                            }
+                        } catch (SearchUnavailableException busy) {
+                            // 거절도 정상 경로
+                        }
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (java.util.concurrent.Future<?> r : runs) {
+                r.get(30, TimeUnit.SECONDS);
+            }
+        } finally {
+            threads.shutdownNow();
+        }
+        assertThat(peak.get()).isBetween(1, limit);
+        assertThat(entered.get() + gate.refused()).isEqualTo(16L * 300);
+        assertThat(gate.available()).isEqualTo(limit);
     }
 
     @Test

@@ -91,6 +91,41 @@ class SearchServiceGateTests {
         assertThat(n.get()).isEqualTo(3);
     }
 
+    /** 텍스트가 끝나도 CLIP 을 기다리는 동안은 자리를 놓지 않는다 — 임베딩 서비스의 CLIP 줄도 자리 수로 묶인다. */
+    @Test
+    void theSlotIsHeldWhileTheClipQueryIsStillRunning() throws Exception {
+        ScriptedEmbedder embedder = new ScriptedEmbedder(() -> new float[4], () -> {
+            entered.countDown();
+            await(release);
+            return new float[3];
+        });
+        SearchService service = service(embedder, new RagProperties.Query(1, Duration.ZERO));
+
+        CompletableFuture<SearchService.Result> first = CompletableFuture.supplyAsync(() -> service.search(1, QUERY, null));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();   // 텍스트는 끝났고 CLIP 이 도는 중
+        assertThatThrownBy(() -> service.search(1, QUERY, null)).isInstanceOfSatisfying(SearchUnavailableException.class,
+                e -> assertThat(e.kind()).isEqualTo(SearchUnavailableException.Kind.BUSY));
+
+        release.countDown();
+        first.get(5, TimeUnit.SECONDS);
+        service.search(1, QUERY, null);
+        assertThat(embedder.clipCalls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void theClipPoolHasOneThreadPerSlot() {
+        SearchService service = new SearchService(new RuleBasedQueryInterpreter(new QueryParser()), mock(SearchStore.class),
+                mock(EventFeedService.class), properties(new RagProperties.Query(5, Duration.ZERO)), provider(null), provider(null),
+                provider(null));
+        try {
+            ThreadPoolExecutor clip = (ThreadPoolExecutor) org.springframework.test.util.ReflectionTestUtils.getField(service, "clipQueries");
+            assertThat(clip.getCorePoolSize()).isEqualTo(5);
+            assertThat(clip.getMaximumPoolSize()).isEqualTo(5);
+        } finally {
+            service.shutdown();
+        }
+    }
+
     @Test
     void busyAnswersLikeUnavailableWithRetryAfter() {
         SearchController controller = new SearchController(mock(SearchService.class));
@@ -111,7 +146,9 @@ class SearchServiceGateTests {
         assertThatThrownBy(() -> new RagProperties.Query(0, Duration.ZERO)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spatialcam.rag.query.concurrency");
         assertThatThrownBy(() -> new RagProperties.Query(1, Duration.ofMillis(-1))).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> properties(new RagProperties.Query(8, Duration.ofMillis(1500))))   // = query-timeout
+        // max-wait + query-timeout(1.5 s) ≤ CLIP 대기 상한(2 s): 500 ms 까지 된다
+        assertThat(properties(new RagProperties.Query(8, Duration.ofMillis(500))).query().maxWait()).isEqualTo(Duration.ofMillis(500));
+        assertThatThrownBy(() -> properties(new RagProperties.Query(8, Duration.ofMillis(501))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("spatialcam.rag.query.max-wait");
         assertThat(properties(null).query()).isEqualTo(RagProperties.Query.DEFAULTS);
     }
@@ -138,16 +175,22 @@ class SearchServiceGateTests {
 
     // ---------------------------------------------------------------- helpers
 
-    /** 텍스트 질의는 대본대로, CLIP 질의는 바로 3차원 벡터. */
+    /** 텍스트·CLIP 질의를 대본대로(CLIP 기본 = 바로 3차원 벡터). */
     static final class ScriptedEmbedder extends EmbeddingClient {
 
         final Supplier<float[]> text;
+        final Supplier<float[]> clip;
         final AtomicInteger textCalls = new AtomicInteger();
         final AtomicInteger clipCalls = new AtomicInteger();
 
         ScriptedEmbedder(Supplier<float[]> text) {
+            this(text, () -> new float[3]);
+        }
+
+        ScriptedEmbedder(Supplier<float[]> text, Supplier<float[]> clip) {
             super(null, null);
             this.text = text;
+            this.clip = clip;
         }
 
         @Override
@@ -159,7 +202,7 @@ class SearchServiceGateTests {
         @Override
         public float[] embedClipQuery(String query) {
             clipCalls.incrementAndGet();
-            return new float[3];
+            return clip.get();
         }
     }
 
