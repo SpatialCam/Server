@@ -141,6 +141,8 @@ services:
       - /var/www/certbot:/var/www/certbot:ro
       - /etc/letsencrypt:/etc/letsencrypt:ro
     mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
 
 networks:
