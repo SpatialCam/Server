@@ -14,6 +14,15 @@
 - 엣지 `limit_conn edge_conn 10`: HTTP/2 에서는 연결이 아니라 **IP 당 동시 stream(요청) 수**다. 같은 NAT(공유기) 뒤 카메라 여러 대가 하나로 합쳐 세지므로, 한 집에 카메라가 많으면 올린다(카메라당 동시 RPC ≈ 메타 1 + 클립 1).
 - 앱(컨테이너): 컨테이너 안에서 0.0.0.0 bind + 호스트 127.0.0.1 에만 publish + `TRUSTED_PROXIES` 에 app-net 게이트웨이 — 셋이 한 묶음(`compose.prod.yaml` 머리 주석). nginx 의 연결은 게이트웨이 주소로 들어오므로 X-Forwarded-For(HTTP)와 x-real-ip(gRPC 기기 인증 실패 로그)를 그 패턴으로 믿는다. `GRPC_DEVICE_AUTH` 는 건드리지 않는다(기본 켜짐 — 끄면 loopback 이 아닌 bind 에서 기동 거부).
 - 대시보드 블록은 `X-Forwarded-For $remote_addr` 로 **덮어쓴다**(클라이언트가 보낸 값은 버림).
+- 대시보드 블록 빈도 제한(IP 당, 넘으면 problem+json 429 + Retry-After):
+
+  | 존 | 경로 | 값 | 근거 |
+  |---|---|---|---|
+  | `auth_req` | 로그인·가입·비밀번호 찾기·재설정 | 10 r/m, burst 15 | 거친 홍수만. 본 방어선은 앱의 실패 시도 잠금(쌍 5·IP 30 → 15분) |
+  | `search_req` | `POST /api/search` | **[잠정]** 10 r/s, burst 20 | 임베딩·Qdrant 를 쓰는 비싼 경로. 6-4 k6 포화 지점으로 확정(`eval/load/README.md`) |
+  | `api_req` | 나머지 `/api/`(SSE 는 burst 20) | 30 r/s, burst 60 | 화면 로드·폴링 |
+
+  시험(nginx 1.30.8, 가짜 upstream): 검색 60개 동시 → 200 22·429 38, 3 s 뒤 회복, 다른 API·`/api/search/status` 는 영향 없음; 로그인 16번째까지 통과, 17번째부터 429.
 - 보안 그룹: 443(·80) 만 연다. 50051·8080 은 열지 않는다.
 - `client_max_body_size 600m` 는 `spatialcam.clip.max-size`(512MB)보다 커야 한다 — 바꾸면 둘 다.
 - `grpc_read_timeout`/`grpc_send_timeout` 60 s ≥ 엣지 deadline(일반 2 s, 클립 10 s).
