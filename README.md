@@ -52,7 +52,12 @@ RAG_ENABLED=true ./gradlew bootRun     # 서버 쪽 RAG 는 기본 꺼짐(spatia
 | 변수 | 기본값 |
 |---|---|
 | `DB_URL` / `DB_USER` / `DB_PASSWORD` | `jdbc:postgresql://localhost:5432/spatialcam` / `spatialcam` / `spatialcam` |
-| `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` | `http://localhost:9000` / `spatialcam` / `spatialcam-secret` / `spatialcam` |
+| `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` | `http://localhost:9000` / `spatialcam` / `spatialcam-secret` / `spatialcam` (로컬 MinIO) |
+| `S3_REGION` / `S3_PATH_STYLE` / `S3_PUBLIC_ENDPOINT` | `us-east-1` / 비움(endpoint 있으면 true, 없으면 false) / 비움(= endpoint) |
+
+**AWS S3**(배포): `S3_ENDPOINT=`·`S3_ACCESS_KEY=`·`S3_SECRET_KEY=`·`S3_PUBLIC_ENDPOINT=` 를 **빈 값으로** 두고 `S3_REGION`·`S3_BUCKET` 을 준다 →
+리전 기본 엔드포인트 + 가상 호스트 + **인스턴스 역할**(SDK 기본 공급자 체인, IMDSv2). 이 모드에서 정적 키가 있으면 기동 실패한다 — 키 변수를
+빼먹으면 위 개발 기본값이 들어오므로 역시 실패(의도된 안전장치). 서명 링크·CSP 출처는 `https://<버킷>.s3.<리전>.amazonaws.com`.
 | `GRPC_PORT` | `50051` |
 | `SERVER_ADDRESS` | `127.0.0.1` (REST bind. 로컬 클라이언트 — vite proxy·curl — 는 `localhost` 대신 **`127.0.0.1`** 로: `localhost` 가 `::1` 로 먼저 풀리면 닿지 않는다. 같은 와이파이의 폰 데모·컨테이너 안에서는 `0.0.0.0`) |
 | `TRUSTED_PROXIES` | loopback 만 (X-Forwarded-For 를 믿을 peer 의 정규식 — 실패 시도 제한의 클라이언트 IP. 운영 컨테이너는 nginx 가 들어오는 docker 게이트웨이. 앱 포트는 공개 인터페이스에 publish 하지 않는다) |

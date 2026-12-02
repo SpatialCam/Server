@@ -62,7 +62,7 @@ class S3ObjectStorageTests {
     void aMissingBucketIsAnOutageNotAMissingObject() {
         // 버킷이 없음 = 설정·볼륨 문제(모든 읽기가 실패) — empty 로 보면 RAG 워커가 대표 프레임을 전부 "없음" 으로 확정한다
         S3Properties absent = new S3Properties(props.endpoint(), props.region(), props.accessKey(), props.secretKey(),
-                "absent-" + UUID.randomUUID(), props.timeout(), props.publicEndpoint(), props.downloadUrlTtl());
+                "absent-" + UUID.randomUUID(), props.timeout(), props.publicEndpoint(), props.downloadUrlTtl(), props.pathStyle());
         ObjectStorage other = new S3ObjectStorage(s3, absent, presigner);
 
         assertThatThrownBy(() -> other.read("keyframes/x.jpg")).isInstanceOf(ObjectStorageException.class);

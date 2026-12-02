@@ -18,6 +18,7 @@ import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWrite
 import org.springframework.security.web.util.matcher.AndRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 
+import com.spatialcam.server.storage.S3Config;
 import com.spatialcam.server.storage.S3Properties;
 import com.spatialcam.server.web.ContentSecurityPolicy;
 
@@ -69,7 +70,7 @@ public class SecurityConfig {
                 .logout(AbstractHttpConfigurer::disable)
                 .headers(h -> h
                         .contentSecurityPolicy(csp -> csp.policyDirectives(
-                                ContentSecurityPolicy.forDashboard(s3.effectivePublicEndpoint())))
+                                ContentSecurityPolicy.forDashboard(S3Config.browserOrigin(s3))))
                         .referrerPolicy(r -> r.policy(ReferrerPolicy.NO_REFERRER))
                         .permissionsPolicyHeader(p -> p.policy("camera=(), microphone=(), geolocation=()")))
                 // 순서가 핵심: CsrfFilter 가 원래 요청(쿠키)을 검사한 뒤에만 쿠키 → Bearer 헤더 (CookieTokenFilter javadoc)
