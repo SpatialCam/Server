@@ -1,5 +1,6 @@
 package com.spatialcam.server.search;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
@@ -93,8 +94,9 @@ public class SearchService {
      * 검색 응답.
      *
      * @param noMatch 보여 줄 결과가 없다 — 화면이 "관련 영상을 찾을 수 없습니다" 를 띄운다(에러 아님)
+     * @param source  질의를 해석한 구현(서버 로그·평가용 — REST 응답에는 싣지 않는다)
      */
-    public record Result(ParsedQuery parsed, boolean noMatch, List<Item> items) {
+    public record Result(ParsedQuery parsed, boolean noMatch, List<Item> items, Interpretation.Source source) {
     }
 
     /**
@@ -107,7 +109,10 @@ public class SearchService {
     public record Item(EventResult event, Double score, List<String> matchedBy, String episodeKey) {
     }
 
-    private final QueryParser parser;
+    /** 질의 해석 전략(규칙 / 나중의 LLM) — 서비스는 역할에만 의존한다. */
+    private final QueryInterpreter interpreter;
+    /** 기준 시각을 주지 않은 요청의 "지금" — 해석기들이 같은 기준을 쓰도록 여기서 정해 넘긴다. */
+    private final Clock clock;
     private final SearchStore store;
     private final EventFeedService feed;
     private final RagProperties properties;
@@ -126,10 +131,11 @@ public class SearchService {
 
     /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시한다. */
     @Autowired
-    public SearchService(QueryParser parser, SearchStore store, EventFeedService feed, RagProperties properties,
+    public SearchService(QueryInterpreter interpreter, SearchStore store, EventFeedService feed, RagProperties properties,
                          ObjectProvider<EmbeddingClient> embedding, ObjectProvider<QdrantClient> qdrant,
                          ObjectProvider<RagStatus> status) {
-        this.parser = parser;
+        this.interpreter = interpreter;
+        this.clock = Clock.systemUTC();
         this.store = store;
         this.feed = feed;
         this.properties = properties;
@@ -140,10 +146,11 @@ public class SearchService {
     }
 
     /** 테스트용 — CLIP 질의 풀을 바꿔 끼운다(대기열 가득·종료 중 분기). */
-    SearchService(QueryParser parser, SearchStore store, EventFeedService feed, RagProperties properties,
+    SearchService(QueryInterpreter interpreter, SearchStore store, EventFeedService feed, RagProperties properties,
                   ObjectProvider<EmbeddingClient> embedding, ObjectProvider<QdrantClient> qdrant,
                   ObjectProvider<RagStatus> status, ThreadPoolExecutor clipQueries) {
-        this.parser = parser;
+        this.interpreter = interpreter;
+        this.clock = Clock.systemUTC();
         this.store = store;
         this.feed = feed;
         this.properties = properties;
@@ -215,8 +222,9 @@ public class SearchService {
                 byKey.computeIfAbsent(key, k -> new java.util.LinkedHashSet<>()).addAll(ids);
             }
         });
-        ParsedQuery parsed = reference == null ? parser.parse(q, display.values())
-                : parser.parse(q, reference, display.values());
+        Interpretation interpretation = interpreter.interpret(
+                new QueryContext(q, reference == null ? clock.instant() : reference, display.values()));
+        ParsedQuery parsed = interpretation.parsed();
         Set<String> people = new java.util.LinkedHashSet<>();
         parsed.people().forEach(n -> people.addAll(              // 여러 이름 = OR (미결 9)
                 byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of())));
@@ -230,11 +238,11 @@ public class SearchService {
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
-        log.info("search: length={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} took={}ms",
-                q.codePointCount(0, q.length()), parsed.hasDateRange(), parsed.hoursKst() != null,
+        log.info("search: length={} interpreter={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} took={}ms",
+                q.codePointCount(0, q.length()), interpretation.label(), parsed.hasDateRange(), parsed.hoursKst() != null,
                 parsed.people().size(), !parsed.filterOnly(), cameras.size(), items.size(),
                 indexer == null ? "none" : indexer.state(), (System.nanoTime() - started) / 1_000_000);
-        return new Result(parsed, items.isEmpty(), items);
+        return new Result(parsed, items.isEmpty(), items, interpretation.source());
     }
 
     /** 파서와 같은 정규화(Unicode 공백 → 공백) 뒤에 비었는지·길이를 본다 — NBSP 만 있는 질의도 빈 질의다. */

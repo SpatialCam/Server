@@ -134,7 +134,7 @@ class SearchServiceClipTests {
 
     @Test
     void noClipPoolIsCreatedWhenRagIsDisabled() {
-        SearchService off = new SearchService(new QueryParser(), mock(SearchStore.class), mock(EventFeedService.class),
+        SearchService off = new SearchService(new RuleBasedQueryInterpreter(new QueryParser()), mock(SearchStore.class), mock(EventFeedService.class),
                 properties(false), provider(embedder), provider(qdrant), provider(null));
 
         assertThat(ReflectionTestUtils.getField(off, "clipQueries")).isNull();
@@ -167,7 +167,7 @@ class SearchServiceClipTests {
         when(store.ownedCameras(anyLong())).thenReturn(Set.of("cam-1"));
         EventFeedService feed = mock(EventFeedService.class);
         when(feed.byIds(anyLong(), any())).thenReturn(List.of());
-        return new SearchService(new QueryParser(), store, feed, properties(true), provider(embedder), provider(qdrant),
+        return new SearchService(new RuleBasedQueryInterpreter(new QueryParser()), store, feed, properties(true), provider(embedder), provider(qdrant),
                 provider(null), clipPool);
     }
 
