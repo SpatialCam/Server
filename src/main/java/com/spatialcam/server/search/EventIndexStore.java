@@ -128,6 +128,8 @@ public interface EventIndexStore {
      * 사이클은 반드시 다시 쓴다(upsert·update_vectors 는 멱등). 쓰기가 성공하면 {@link #markTextIndexed} 가 다시 채운다.
      * <p>포인트 존재 판단(text_hash ∨ image_indexed_at)에서 text 쪽이 빠지지만 이미지 벡터가 있으면 여전히 "있음" 이라
      * update_vectors 로 간다(이미지 벡터 보존). 이미지가 없으면 upsert — 그 포인트에는 text 벡터뿐이다. profile version·model 은 그대로.
+     * <p>포기할 때 옛 text 벡터를 <b>지우기 전에도</b> 부른다(재검토 S-1) — 삭제 결과가 불확실하거나 {@link #giveUpText} 가 실패해도
+     * 옛 hash 가 "인덱싱됨" 으로 남지 않게.
      *
      * @param expectedGeneration 쓰려는 문장 입력의 세대 — 그 사이 태그가 바뀌었으면(이미 비워져 있다) 건드리지 않는다
      * @return 비웠으면 true, hash 가 이미 없거나·세대가 다르거나·행이 없으면 false

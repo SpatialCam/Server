@@ -644,6 +644,7 @@ class EventFeedTests {
 
         AtomicReference<CompletableFuture<Void>> second = new AtomicReference<>();
         AtomicBoolean secondWaited = new AtomicBoolean();
+        Throwable primary = null;
         try {
             tx.executeWithoutResult(status -> {
                 profileService.delete(aliceId, p1);                              // p2 가 살아 있어 건너뜀, 주인 잠금 보유
@@ -662,10 +663,22 @@ class EventFeedTests {
                     }
                 }
             });
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
             CompletableFuture<Void> f = second.get();
             if (f != null) {
-                f.get(10, TimeUnit.SECONDS);   // 람다가 실패해도 두 번째 삭제를 끝까지 기다려 다음 테스트에 새지 않게
+                // 람다가 실패해도 두 번째 삭제를 끝까지 기다려 다음 테스트에 새지 않게. 이 기다림의 실패가 원래 실패를 가리지 않게
+                // 원래 예외가 있으면 거기에 덧붙인다
+                try {
+                    f.get(10, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    if (primary == null) {
+                        throw e;
+                    }
+                    primary.addSuppressed(e);
+                }
             }
         }
 

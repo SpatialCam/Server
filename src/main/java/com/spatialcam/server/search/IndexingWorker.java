@@ -903,11 +903,14 @@ public class IndexingWorker implements SmartLifecycle {
         }
         // 실패 기록 + text 기록 비우기, 한 문장. 그 사이 태그가 바뀌었으면(세대 불일치) 기록하지 않는다 — 지운 벡터는 새 문장이
         // 다시 만든다(태그 수정이 text_hash 를 비워 포인트 존재 판단도 그에 맞다)
+        dropWarned.remove(task.eventId());
         if (ledger.giveUpText(task.eventId(), error, next, task.textGeneration())) {
             ledgerChanges++;
+            log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
+        } else {
+            // 그 사이 태그가 바뀌었거나 이벤트가 사라짐 — 포기한 게 아니다(새 문장은 새로 시작). 지운 벡터는 새 문장이 다시 만든다
+            log.debug("RAG indexing dropped the old text vector of event {}; the give-up was superseded", task.eventId());
         }
-        dropWarned.remove(task.eventId());
-        log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
     }
 
     /**

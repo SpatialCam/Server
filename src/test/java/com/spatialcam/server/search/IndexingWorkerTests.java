@@ -351,6 +351,70 @@ class IndexingWorkerTests {
         assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isNotEqualTo(original);
     }
 
+    /** 포기 직전까지(4번 실패) — 이름을 바꿔 다시 렌더링한 문장의 임베딩이 계속 거부된다. 원래 text 벡터는 Qdrant 에 남아 있다. */
+    private String almostGivenUp() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        embedder.failWhen.put("어머니", http("embedding", 422));
+        rename(mom, "어머니");
+        for (int i = 0; i < 4; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 4);
+        assertThat(ledgerRow(fall).get("text_hash")).isNotNull();
+        return fall;
+    }
+
+    /**
+     * 재검토 should-fix a: 포기하며 지우기 전의 무효화가 DB 오류로 실패하면 삭제는 한 번도 없다 — 장부(hash 있음)와 Qdrant(벡터 있음)가
+     * 어긋나지 않고, 포기도 기록되지 않는다. 회복 뒤 다음 사이클이 정상으로 포기한다(벡터 삭제·hash 비움·attempts 5).
+     */
+    @Test
+    void aFailedInvalidationWhenGivingUpDeletesNothing() {
+        String fall = almostGivenUp();
+        float[] original = qdrant.retrieve(fall).orElseThrow().vectors().get("text");
+        Object originalHash = ledgerRow(fall).get("text_hash");
+        AtomicInteger deletes = new AtomicInteger();
+        qdrant.beforeWrite = id -> deletes.incrementAndGet();
+        ((TrackedLedger) ledger).failInvalidate = new DataAccessResourceFailureException("connection reset");
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+
+        assertThat(deletes).hasValue(0);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isEqualTo(original);
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", originalHash).containsEntry("attempts", 4);
+        ((TrackedLedger) ledger).failInvalidate = null;
+        qdrant.beforeWrite = null;
+        clock.advance(Duration.ofMinutes(11));
+        worker.cycle();
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("attempts", 5);
+    }
+
+    /**
+     * 재검토 should-fix b: 옛 벡터 삭제는 됐는데 포기 기록(giveUpText)이 DB 오류로 실패해도 장부에 옛 hash 가 남지 않는다 — 지우기 전에
+     * 비웠으므로. 장부는 "인덱싱 안 됨"(hash 없음), Qdrant 는 벡터 없음으로 맞고, 회복 뒤 다음 사이클이 다시 시도해 포기를 기록한다
+     * (없는 포인트 삭제는 성공).
+     */
+    @Test
+    void aFailedGiveUpRecordAfterTheDropLeavesNoStaleHash() {
+        String fall = almostGivenUp();
+        ((TrackedLedger) ledger).failGiveUp = new DataAccessResourceFailureException("connection reset");
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("text_indexed_at", null)
+                .containsEntry("attempts", 4);
+        ((TrackedLedger) ledger).failGiveUp = null;
+        clock.advance(Duration.ofMinutes(11));
+        worker.cycle();
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("attempts", 5);
+    }
+
     private void setOverride(String eventId, String text) {
         db.sql("""
                         insert into event_tag_overrides (event_id, text) values (:id, :text)
@@ -2022,8 +2086,15 @@ class IndexingWorkerTests {
             return t.around(() -> d.tagEdited(eventId));
         }
 
+        /** 포기 기록이 이 예외로 실패하게(DB 장애 흉내 — 재검토 should-fix b). */
+        volatile RuntimeException failGiveUp;
+
         @Override
         public boolean giveUpText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration) {
+            RuntimeException e = failGiveUp;
+            if (e != null) {
+                throw e;
+            }
             return t.around(() -> d.giveUpText(eventId, error, nextAttemptAt, expectedGeneration));
         }
 
