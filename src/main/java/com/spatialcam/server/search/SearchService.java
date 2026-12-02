@@ -135,6 +135,50 @@ public class SearchService {
         }
     }
 
+    /**
+     * 요청 한 건의 구간별 소요 — 검색 INFO 로그의 {@code stages=}(6-4 T4 지연 분해, 성능 예산 14절). 이전 구간 끝부터 {@link #lap} 까지를
+     * 그 이름에 더한다 → 구간 합 ≈ took. 지나간 구간만 순서대로 남는다(필터만 질의는 list, 의미 질의는 people·embed·clip·qdrant·present).
+     * 이름은 고정 문자열이고 질의·이름 같은 원문은 없다(12절).
+     * <ul>
+     *   <li>names — 소유 카메라·등록 이름 읽기(Postgres), 요청 검증 포함</li>
+     *   <li>parse — 질의 해석(규칙 파서)</li>
+     *   <li>people — 사람 조건의 이벤트 id 풀기(Postgres)</li>
+     *   <li>embed — text 질의 임베딩(CLIP 질의를 풀에 맡기는 시간 포함)</li>
+     *   <li>clip — text 임베딩 뒤 CLIP 질의 벡터를 더 기다린 시간(병렬이라 대개 0 에 가깝다)</li>
+     *   <li>qdrant — 신호 batch 질의(이미지 거부 시 text 재질의 포함)</li>
+     *   <li>present — RRF·접기·소유 재확인·피드 항목 만들기(Postgres)</li>
+     *   <li>list — 필터만 질의의 최신순 목록(Postgres)</li>
+     * </ul>
+     */
+    static final class Stages {
+
+        private final Map<String, Long> nanos = new LinkedHashMap<>();
+        private long mark;
+
+        Stages(long started) {
+            this.mark = started;
+        }
+
+        /** 지난 구간 끝부터 지금까지를 name 에 더한다. */
+        void lap(String name) {
+            long now = System.nanoTime();
+            nanos.merge(name, now - mark, Long::sum);
+            mark = now;
+        }
+
+        /** "names:1.2,parse:0.1,embed:120.4" — ms, 소수 첫째 자리. 지난 구간이 없으면 "none". */
+        @Override
+        public String toString() {
+            if (nanos.isEmpty()) {
+                return "none";
+            }
+            StringBuilder b = new StringBuilder();
+            nanos.forEach((name, ns) -> b.append(b.isEmpty() ? "" : ",").append(name).append(':')
+                    .append(String.format(java.util.Locale.ROOT, "%.1f", ns / 1_000_000.0)));
+            return b.toString();
+        }
+    }
+
     static final String DISABLED_DETAIL = "search is disabled";
     static final String UNAVAILABLE_DETAIL = "search is temporarily unavailable";
 
@@ -259,6 +303,7 @@ public class SearchService {
      */
     public Result search(long ownerId, String query, String referenceTime, Ablation ablation) {
         long started = System.nanoTime();
+        Stages stages = new Stages(started);
         String q = validQuery(query);
         Instant reference = reference(referenceTime);
         Ablation options = ablation(ablation);
@@ -280,9 +325,11 @@ public class SearchService {
                 byKey.computeIfAbsent(key, k -> new java.util.LinkedHashSet<>()).addAll(ids);
             }
         });
+        stages.lap("names");
         Interpretation interpretation = interpreter.interpret(
                 new QueryContext(q, reference == null ? clock.instant() : reference, display.values()));
         ParsedQuery parsed = interpretation.parsed();
+        stages.lap("parse");
         // 절제 "필터 끔": 조건 없이 검색어 전체를 의미 문장으로(해석 결과는 응답의 interpreted 로만 나간다)
         ParsedQuery effective = options.filters() ? parsed : new ParsedQuery(null, null, null, q, List.of());
         Set<String> people = new java.util.LinkedHashSet<>();
@@ -293,15 +340,17 @@ public class SearchService {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
         } else if (effective.filterOnly()) {
             items = filterOnly(ownerId, cameras, effective, people);
+            stages.lap("list");
         } else {
-            items = semantic(ownerId, cameras, effective, people, started, options);
+            items = semantic(ownerId, cameras, effective, people, started, options, stages);
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
-        log.info("search: length={} interpreter={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} ablation={} took={}ms",
+        log.info("search: length={} interpreter={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} ablation={} stages={} took={}ms",
                 q.codePointCount(0, q.length()), interpretation.label(), parsed.hasDateRange(), parsed.hoursKst() != null,
                 parsed.people().size(), !effective.filterOnly(), cameras.size(), items.size(),
-                indexer == null ? "none" : indexer.state(), options.label(), (System.nanoTime() - started) / 1_000_000);
+                indexer == null ? "none" : indexer.state(), options.label(), stages,
+                (System.nanoTime() - started) / 1_000_000);
         return new Result(parsed, items.isEmpty(), items, interpretation.source());
     }
 
@@ -353,12 +402,14 @@ public class SearchService {
      * @param people  사람 조건의 프로필 id 들(OR), 없으면 빈 집합
      * @param started 요청 시작(nanoTime) — CLIP 대기 deadline 의 기준
      * @param options 절제 실험(평가 전용) — 운영은 {@link Ablation#NONE}. 이미지 신호를 하나도 안 쓰면 CLIP 질의를 시작하지 않는다
+     * @param stages  구간별 소요(로그용)
      */
     private List<Item> semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
-                                long started, Ablation options) {
+                                long started, Ablation options, Stages stages) {
         Set<String> eventIds = null;
         if (!people.isEmpty()) {
             List<String> ids = store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
+            stages.lap("people");
             if (ids.isEmpty()) {
                 return List.of();
             }
@@ -382,9 +433,13 @@ public class SearchService {
         Integer queryDim = null;
         try {
             float[] vector = embedder.embedQuery(parsed.text());   // 질의 경로 timeout(1.5 s)
+            stages.lap("embed");
             queryDim = vector.length;
             queries.add(new VectorQuery(QdrantClient.TEXT, vector, filter, CANDIDATES));
             ClipVector clipVector = clip == null ? null : awaitClip(clip, deadline);
+            if (clip != null) {
+                stages.lap("clip");
+            }
             if (clipVector != null && clipVector.vector() == null) {
                 clipFailed(clipVector.failure());
             } else if (clipVector != null) {
@@ -395,6 +450,7 @@ public class SearchService {
                 }
             }
             signals = query(queries);
+            stages.lap("qdrant");
         } catch (RagDependencyException e) {
             if (clip != null) {
                 clip.cancel(true);
@@ -406,6 +462,7 @@ public class SearchService {
         // 실제로 물은 신호(text 먼저 — 이미지가 빠지거나 거부되면 text 만). queries 와 같은 순서
         List<String> names = queries.subList(0, signals.size()).stream().map(VectorQuery::using).toList();
         List<Item> items = present(ownerId, fold(fuse(names, signals)));
+        stages.lap("present");
         boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
         SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
         if (!items.isEmpty() && !threshold.passes(cosines(names, signals, items.get(0).event().eventId()))) {

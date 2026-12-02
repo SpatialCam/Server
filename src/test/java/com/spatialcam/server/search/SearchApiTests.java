@@ -834,6 +834,35 @@ class SearchApiTests {
         }
     }
 
+    /** 6-4 S2: 검색 로그의 구간별 소요 — 지나간 구간만 순서대로, 질의 원문 없음. */
+    @Test
+    void theSearchLogBreaksTheLatencyDownByStage(CapturedOutput output) throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        indexed(fall);
+
+        search(alice, Map.of("query", "넘어진 사람"));
+        String semantic = lastSearchLog(output);
+        assertThat(semantic).containsPattern(
+                "stages=names:[0-9.]+,parse:[0-9.]+,embed:[0-9.]+,clip:[0-9.]+,qdrant:[0-9.]+,present:[0-9.]+ took=")
+                .doesNotContain("넘어진");
+
+        search(alice, Map.of("query", "어제", "referenceTime", REF));
+        assertThat(lastSearchLog(output)).containsPattern("stages=names:[0-9.]+,parse:[0-9.]+,list:[0-9.]+ took=");
+
+        search(alice, Map.of("query", "넘어진 사람", "referenceTime", REF, "ablation", Map.of("signals", List.of("text"))));
+        assertThat(lastSearchLog(output)).contains("ablation=text stages=").doesNotContain("clip:");
+    }
+
+    private static String lastSearchLog(CapturedOutput output) {
+        String[] lines = output.getOut().split("\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            if (lines[i].contains("search: length=")) {
+                return lines[i];
+            }
+        }
+        throw new AssertionError("no search log line");
+    }
+
     /** 틀린 절제 값은 400 — 신호 이름·text 누락·빈 목록·모양이 틀린 JSON. 메시지에 검색어 없음. */
     @Test
     void invalidAblationsAre400() {
