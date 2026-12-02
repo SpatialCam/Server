@@ -156,7 +156,6 @@ public interface EventIndexStore {
      */
     boolean recordFailure(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
 
-
     /**
      * <b>image 작업</b>의 실패 기록: image_attempts 1 증가, 다음 시도 시각, 오류 요약. text 상태는 건드리지 않는다.
      * 같은 규칙: 이벤트 고유 실패(디코딩 불가·입력 거부)에만, 오류에는 상태 코드·예외 클래스명만. 대표 프레임이 바뀐 뒤의 첫
@@ -211,7 +210,6 @@ public interface EventIndexStore {
      */
     boolean giveUpText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
 
-
     /**
      * text 작업을 attempts 를 올리지 않고 미룬다(다음 시도 시각·오류만) — 포기하면서 옛 벡터를 지우려다 Qdrant 가 요청을 거부했을 때:
      * 포기를 기록하면 옛 벡터가 영영 남으므로 backoff 뒤 다시 지운다.
@@ -220,7 +218,6 @@ public interface EventIndexStore {
      * @return 기록했으면 true, 이벤트가 없거나 세대가 달라 건너뛰었으면 false
      */
     boolean postponeText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
-
 
     /**
      * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서

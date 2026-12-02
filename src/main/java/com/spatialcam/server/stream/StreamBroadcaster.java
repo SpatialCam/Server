@@ -1,5 +1,7 @@
 package com.spatialcam.server.stream;
 
+import java.util.Arrays;
+
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -109,7 +111,7 @@ public class StreamBroadcaster {
     private void toOwnerOf(String cameraId, Named... signals) {
         registry.execute(() -> {
             try {
-                cameras.ownerOf(cameraId).ifPresent(owner -> registry.sendTo(owner, java.util.Arrays.stream(signals)
+                cameras.ownerOf(cameraId).ifPresent(owner -> registry.sendTo(owner, Arrays.stream(signals)
                         .map(s -> new StreamRegistry.Signal(s.name(), s.signal())).toList()));
             } catch (RuntimeException ex) {
                 // DB 일시 장애 등 — 신호를 잃을 뿐, 클라이언트는 재연결·재조회로 수렴한다

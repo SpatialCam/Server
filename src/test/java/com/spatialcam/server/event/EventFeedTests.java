@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
@@ -459,9 +460,19 @@ class EventFeedTests {
                     .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).contentType(MediaType.APPLICATION_JSON)
                     .body(raw).retrieve().toEntity(Map.class);
             assertThat(res.getStatusCode().value()).as("raw %s", raw).isEqualTo(400);
+            assertThat(res.getHeaders().getContentType()).isNotNull()
+                    .satisfies(t -> assertThat(t.isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON)).as("%s", t).isTrue());
             assertThat(res.getBody()).containsEntry("status", 400).containsKey("detail");
             assertThat(String.valueOf(res.getBody())).doesNotContain("비밀문장");
         }
+        // 전역 처리라 다른 엔드포인트도 같은 모양(재검토 N-c) — 인증 전 경로인 로그인
+        ResponseEntity<Map> login = http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body("{\"username\": \"비밀아이디").retrieve().toEntity(Map.class);
+        assertThat(login.getStatusCode().value()).isEqualTo(400);
+        assertThat(login.getHeaders().getContentType()).isNotNull()
+                .satisfies(t -> assertThat(t.isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON)).as("%s", t).isTrue());
+        assertThat(login.getBody()).containsEntry("status", 400);
+        assertThat(String.valueOf(login.getBody())).doesNotContain("비밀아이디");
         assertThat(itemOf(alice, fall)).containsEntry("description", "지키고 싶은 설명");   // 그대로
 
         assertThat(patchTag(alice, fall, null).getStatusCode().value()).isEqualTo(200);    // 명시적 null 만 되돌린다
@@ -631,20 +642,35 @@ class EventFeedTests {
         assertThat(patchTag(alice, fall, "엄마가 넘어졌다").getStatusCode().value()).isEqualTo(200);
         long aliceId = userId(aliceName);
 
-        AtomicReference<CompletableFuture<Void>> second =
-                new AtomicReference<>();
-        tx.executeWithoutResult(status -> {
-            profileService.delete(aliceId, p1);                                  // p2 가 살아 있어 건너뜀, 주인 잠금 보유
-            second.set(CompletableFuture.runAsync(() -> profileService.delete(aliceId, p2)));
-            long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-            while (System.nanoTime() < until && jdbc.sql("""
-                            select count(*) from pg_locks where locktype = 'advisory' and not granted""")
-                    .query(Integer.class).single() == 0) {
-                LockSupport.parkNanos(20_000_000L);
+        AtomicReference<CompletableFuture<Void>> second = new AtomicReference<>();
+        AtomicBoolean secondWaited = new AtomicBoolean();
+        try {
+            tx.executeWithoutResult(status -> {
+                profileService.delete(aliceId, p1);                              // p2 가 살아 있어 건너뜀, 주인 잠금 보유
+                second.set(CompletableFuture.runAsync(() -> profileService.delete(aliceId, p2)));
+                long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                while (System.nanoTime() < until && !secondWaited.get()) {
+                    // 두 int 키 advisory lock: classid = 첫 키(네임스페이스), objid = 둘째 키(주인), objsubid = 2
+                    secondWaited.set(jdbc.sql("""
+                                    select count(*) from pg_locks
+                                    where locktype = 'advisory' and not granted and objsubid = 2
+                                      and classid::bigint = :ns and objid::bigint = :owner""")
+                            .param("ns", EventTagService.NAME_ERASURE_LOCK).param("owner", aliceId)
+                            .query(Integer.class).single() > 0);
+                    if (!secondWaited.get()) {
+                        LockSupport.parkNanos(20_000_000L);
+                    }
+                }
+            });
+        } finally {
+            CompletableFuture<Void> f = second.get();
+            if (f != null) {
+                f.get(10, TimeUnit.SECONDS);   // 람다가 실패해도 두 번째 삭제를 끝까지 기다려 다음 테스트에 새지 않게
             }
-        });
-        second.get().get(10, TimeUnit.SECONDS);
+        }
 
+        // 겹침을 실제로 관측했어야 이 테스트가 경합을 검증한 것이다(부하로 관측 못 하면 통과가 아니라 실패)
+        assertThat(secondWaited).as("second deletion waited on the owner lock").isTrue();
         assertThat(itemOf(alice, fall)).containsEntry("description", template);
         assertThat(generationOf(fall)).isEqualTo(2L);
     }

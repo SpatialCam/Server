@@ -875,7 +875,12 @@ public class IndexingWorker implements SmartLifecycle {
             return;
         }
         // 포기: 옛 text 벡터를 먼저 지운다 — 장부의 hash 와 무관하게(Qdrant 쓰기는 됐는데 장부 기록이 실패한 경우도 벡터는 있다).
-        // 삭제는 멱등이라 벡터가 없어도 무해하다
+        // 삭제는 멱등이라 벡터가 없어도 무해하다. 지우기 전에 hash 를 비운다(재검토 S-1, "Qdrant 의 text 를 바꾸는 모든 호출 전에"):
+        // 삭제는 됐는데 응답이 유실되거나 giveUpText 가 DB 실패하면 옛 hash 가 남아, 문장이 그 hash 로 돌아왔을 때 다음 사이클이
+        // 건너뛰어 "인덱싱됨" 인데 벡터가 없게 된다(검색 누락)
+        if (task.textHash() != null) {
+            ledger.invalidateTextBeforeWrite(task.eventId(), task.textGeneration());
+        }
         try {
             dropTextVector(task);
         } catch (RagDependencyException e) {

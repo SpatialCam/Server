@@ -295,6 +295,62 @@ class IndexingWorkerTests {
         assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();
     }
 
+    /**
+     * 재검토 S-1(포기 경로): 옛 text 벡터 삭제는 됐는데 응답이 유실되면(워커 쉼, 포기 기록 없음) 장부에 옛 hash 가 남으면 안 된다 —
+     * 이름을 되돌려 문장이 그 hash 로 돌아오면 다음 사이클이 건너뛰어 "인덱싱됨" 인데 벡터가 없게 된다. 지우기 전에 비우므로 다시 쓴다.
+     */
+    @Test
+    void aDropWhoseResultWasLostDoesNotLeaveAStaleHash() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        Object originalHash = ledgerRow(fall).get("text_hash");
+        embedder.failWhen.put("어머니", http("embedding", 422));
+        rename(mom, "어머니");
+        for (int i = 0; i < 4; i++) {
+            worker.cycle();
+            clock.advance(Duration.ofMinutes(11));
+        }
+        qdrant.afterWrite = id -> {
+            qdrant.afterWrite = null;
+            throw io();                                                          // 삭제는 됐는데 응답 유실
+        };
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);              // 5번째 실패 → 포기하며 지우기
+        assertThat(qdrant.retrieve(fall)).isEmpty();
+        assertThat(ledgerRow(fall)).containsEntry("attempts", 4).containsEntry("text_hash", null);
+
+        rename(mom, "엄마");                                                    // 문장이 옛 hash 로 돌아온다
+        clock.advance(Duration.ofMinutes(11));
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors()).containsKey("text");   // 다시 썼다(건너뛰지 않음)
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", originalHash).containsEntry("attempts", 0);
+    }
+
+    /** 재검토 권장: 쓰기 전 무효화가 DB 오류로 실패하면 Qdrant 쓰기는 한 번도 없다(장부와 Qdrant 가 어긋나지 않음), 워커는 쉰다. */
+    @Test
+    void aFailedInvalidationWritesNothingToQdrant() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        float[] original = qdrant.retrieve(fall).orElseThrow().vectors().get("text");
+        Object originalHash = ledgerRow(fall).get("text_hash");
+        rename(mom, "할머니");
+        AtomicInteger writes = new AtomicInteger();
+        qdrant.beforeWrite = id -> writes.incrementAndGet();
+        ((TrackedLedger) ledger).failInvalidate = new DataAccessResourceFailureException("connection reset");
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+
+        assertThat(writes).hasValue(0);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isEqualTo(original);
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", originalHash);
+        ((TrackedLedger) ledger).failInvalidate = null;
+        qdrant.beforeWrite = null;
+        clock.advance(Duration.ofMinutes(11));
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);                       // 회복 뒤 정상 진행
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isNotEqualTo(original);
+    }
+
     private void setOverride(String eventId, String text) {
         db.sql("""
                         insert into event_tag_overrides (event_id, text) values (:id, :text)
@@ -1929,8 +1985,15 @@ class IndexingWorkerTests {
             return t.around(() -> d.markImageIndexed(eventId, imageModel, keyframeAt, at));
         }
 
+        /** 무효화가 이 예외로 실패하게(DB 장애 흉내 — 재검토 권장 테스트). */
+        volatile RuntimeException failInvalidate;
+
         @Override
         public boolean invalidateTextBeforeWrite(String eventId, long expectedGeneration) {
+            RuntimeException e = failInvalidate;
+            if (e != null) {
+                throw e;
+            }
             return t.around(() -> d.invalidateTextBeforeWrite(eventId, expectedGeneration));
         }
 
@@ -2225,6 +2288,7 @@ class IndexingWorkerTests {
             tracker.around(() -> {
                 inject(eventId);
                 delegate.delete(eventId);
+                after(eventId);
             });
         }
 
@@ -2233,6 +2297,7 @@ class IndexingWorkerTests {
             tracker.around(() -> {
                 inject(eventId);
                 delegate.deleteVectors(eventId, names);
+                after(eventId);
             });
         }
 

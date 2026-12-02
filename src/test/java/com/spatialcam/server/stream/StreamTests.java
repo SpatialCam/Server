@@ -3,6 +3,9 @@ package com.spatialcam.server.stream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -206,18 +209,18 @@ class StreamTests {
     void signalsOfOnePublicationArriveInOrder() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice)) {
             assertThat(a.awaitComment("connected", ARRIVES)).isTrue();
-            List<String> ids = new java.util.ArrayList<>();
+            List<String> ids = new ArrayList<>();
             for (int i = 0; i < 40; i++) {
                 String eventId = "test-" + UUID.randomUUID();
                 ids.add(eventId);
                 publisher.publishEvent(new UnknownEvents.SnapshotStored(eventId, cameraA));
             }
-            java.util.Map<String, List<String>> namesById = new java.util.HashMap<>();
+            Map<String, List<String>> namesById = new HashMap<>();
             for (int i = 0; i < ids.size() * 2; i++) {
                 String[] event = a.nextEvent(ARRIVES);
                 assertThat(event).as("event %d", i).isNotNull();
                 String id = ids.stream().filter(x -> event[1].contains("\"eventId\":\"" + x + "\"")).findFirst().orElseThrow();
-                namesById.computeIfAbsent(id, k -> new java.util.ArrayList<>()).add(event[0]);
+                namesById.computeIfAbsent(id, k -> new ArrayList<>()).add(event[0]);
             }
             assertThat(namesById).hasSize(ids.size()).allSatisfy((id, names) -> assertThat(names)
                     .containsExactly(StreamBroadcaster.UNKNOWN_UPDATED, StreamBroadcaster.EVENT_UPDATED));
@@ -267,7 +270,7 @@ class StreamTests {
             assertThat(b.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
 
             // 되돌리기도 description 이 바뀌므로 같은 신호
-            ResponseEntity<Map> reverted = patch(alice, "/api/events/" + eventId + "/tag", java.util.Collections.singletonMap("text", null));
+            ResponseEntity<Map> reverted = patch(alice, "/api/events/" + eventId + "/tag", Collections.singletonMap("text", null));
             assertThat(reverted.getStatusCode().value()).isEqualTo(200);
             assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + eventId + "\"");
         }
