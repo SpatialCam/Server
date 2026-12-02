@@ -60,7 +60,7 @@ RAG_ENABLED=true ./gradlew bootRun     # 서버 쪽 RAG 는 기본 꺼짐(spatia
 빼먹으면 위 개발 기본값이 들어오므로 역시 실패(의도된 안전장치). 서명 링크·CSP 출처는 `https://<버킷>.s3.<리전>.amazonaws.com`.
 | `GRPC_PORT` | `50051` |
 | `SERVER_ADDRESS` | `127.0.0.1` (REST bind. 로컬 클라이언트 — vite proxy·curl — 는 `localhost` 대신 **`127.0.0.1`** 로: `localhost` 가 `::1` 로 먼저 풀리면 닿지 않는다. 같은 와이파이의 폰 데모·컨테이너 안에서는 `0.0.0.0`) |
-| `TRUSTED_PROXIES` | loopback 만 (X-Forwarded-For 를 믿을 peer 의 정규식 — 실패 시도 제한의 클라이언트 IP. 운영 컨테이너는 nginx 가 들어오는 docker 게이트웨이. 앱 포트는 공개 인터페이스에 publish 하지 않는다) |
+| `TRUSTED_PROXIES` | loopback 만 (X-Forwarded-For·gRPC x-real-ip 를 믿을 peer 의 정규식 — 실패 시도 제한의 클라이언트 IP, 기기 인증 실패 로그의 peer. 운영 컨테이너는 nginx 가 들어오는 docker 게이트웨이. 앱 포트는 공개 인터페이스에 publish 하지 않는다) |
 | `RAG_ENABLED` | `false` (자연어 검색·인덱싱. 꺼져 있으면 `/api/search` = 503) |
 | `EMBEDDING_URL` | `http://127.0.0.1:8000` (개발 override 주소. 운영은 `http://embedding:8000`) |
 | `QDRANT_URL` / `QDRANT_API_KEY` | `http://127.0.0.1:6333` / 개발 기본값 (운영은 `http://qdrant:6333` + 환경변수 key) |
