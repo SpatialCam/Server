@@ -242,6 +242,20 @@ public class QueryParser {
         return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), rest(q, taken), people);
     }
 
+    /**
+     * 문장에 이 이름이 사람 이름으로 나오는지 — 검색의 이름 규칙 그대로(같은 정규화, 영문 대소문자 무시, 앞 글자 낱말 경계, 붙은 조사
+     * 0–2개)이되 시간 표현을 먼저 지우지 않는다. 검색어가 아니라 사람이 쓴 설명 문장을 볼 때 쓴다(프로필 삭제 시 직접 고친 설명
+     * 정리 — {@code EventTagService#revertOverridesNaming}). 한계도 같다: 별명·오타·띄어쓰기 변형은 못 찾고, 보통 낱말과 같은
+     * 이름은 그 낱말도 이름으로 본다(N-1).
+     */
+    public static boolean mentions(String text, String name) {
+        if (text == null || name == null) {
+            return false;
+        }
+        String q = normalize(text);
+        return !people(q, new boolean[q.length()], List.of(name)).isEmpty();
+    }
+
     /** 등록 이름 찾기(클래스 설명의 규칙). 찾은 글자(+ 붙은 조사)를 taken 으로 표시하고, 질의에 나온 순서대로 이름을 돌려준다. */
     private static List<String> people(String q, boolean[] taken, java.util.Collection<String> names) {
         if (names == null || names.isEmpty()) {

@@ -495,6 +495,56 @@ class EventFeedTests {
         assertThat(itemOf(alice, fall)).containsEntry("description", "토큰 있음");
     }
 
+    /**
+     * 검토 S-3: 프로필을 지우면 그 카메라의 직접 고친 설명 중 그 이름이 든 것(조사 붙은 형태 포함, 참여자 기록과 무관)을 자동 문장으로
+     * 되돌리고 장부를 다시 인덱싱 대상으로 만든다. 다른 낱말의 일부·다른 호칭(한계)·남의 카메라는 그대로. 감사 로그에 문장 없음.
+     */
+    @Test
+    void deletingAProfileRevertsDescriptionsThatNameIt(CapturedOutput output) {
+        String mom = register(alice, "엄마", unknownEvent(cameraA, base.minusSeconds(120), "unknown-9", false));
+        String named = event(cameraA, FALL, base, null, null);
+        String withParticles = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        String partOfAWord = event(cameraA, FALL, base.minusSeconds(2), null, null);
+        String alias = event(cameraA, FALL, base.minusSeconds(3), null, null);
+        String bobs = event(cameraB, FALL, base, null, null);
+        Object template = itemOf(alice, named).get("description");
+        for (String[] edit : new String[][] {{named, "엄마가 소파 앞에서 미끄러졌다"}, {withParticles, "아빠가 엄마한테도 갔다"},
+                {partOfAWord, "엄마친구가 넘어졌다"}, {alias, "어머니가 넘어졌다"}}) {
+            assertThat(patchTag(alice, edit[0], edit[1]).getStatusCode().value()).isEqualTo(200);
+        }
+        assertThat(patchTag(bob, bobs, "엄마가 넘어졌다").getStatusCode().value()).isEqualTo(200);
+
+        assertThat(http.delete().uri("/api/profiles/" + mom).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+
+        assertThat(itemOf(alice, named)).containsEntry("description", template);
+        assertThat(itemOf(alice, withParticles)).containsEntry("description", template);
+        assertThat(itemOf(alice, partOfAWord)).containsEntry("description", "엄마친구가 넘어졌다");
+        assertThat(itemOf(alice, alias)).containsEntry("description", "어머니가 넘어졌다");     // 한계: 다른 호칭은 못 찾는다
+        assertThat(itemOf(bob, bobs)).containsEntry("description", "엄마가 넘어졌다");
+        // 되돌린 것은 세대가 하나 더 올라 워커가 다시 임베딩한다(이름 든 벡터를 덮어씀), 나머지는 그대로
+        assertThat(generationOf(named)).isEqualTo(2L);
+        assertThat(generationOf(withParticles)).isEqualTo(2L);
+        assertThat(generationOf(partOfAWord)).isEqualTo(1L);
+        assertThat(output).contains("event tag reverted for event " + named + " (named a deleted profile)")
+                .doesNotContain("미끄러졌다");
+    }
+
+    /** 같은 카메라에 같은 이름(대소문자 무시)의 프로필이 남아 있으면 그 이름은 지워진 정보가 아니다 — 수정본을 건드리지 않는다. */
+    @Test
+    void aRemainingProfileWithTheSameNameKeepsDescriptions() {
+        String first = register(alice, "Jisu", unknownEvent(cameraA, base.minusSeconds(120), "unknown-9", false));
+        register(alice, "jisu", unknownEvent(cameraA, base.minusSeconds(121), "unknown-10", false));
+        String fall = event(cameraA, FALL, base, null, null);
+        assertThat(patchTag(alice, fall, "Jisu fell near the sofa").getStatusCode().value()).isEqualTo(200);
+
+        assertThat(http.delete().uri("/api/profiles/" + first).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+
+        assertThat(itemOf(alice, fall)).containsEntry("description", "Jisu fell near the sofa");
+        assertThat(generationOf(fall)).isEqualTo(1L);
+    }
+
     /** 태그 수정은 포기한 이벤트도 되살린다(입력이 바뀌었으니 예전 실패는 근거가 아니다). */
     @Test
     void editingATagRevivesAGivenUpEvent() {
@@ -834,6 +884,10 @@ class EventFeedTests {
                 .orElseThrow(() -> new AssertionError("no Set-Cookie " + name));
         int semi = c.indexOf(';');
         return c.substring(name.length() + 1, semi < 0 ? c.length() : semi);
+    }
+
+    private long generationOf(String eventId) {
+        return jdbc.sql("select text_generation from event_index where event_id = ?").param(eventId).query(Long.class).single();
     }
 
     private long userId(String username) {

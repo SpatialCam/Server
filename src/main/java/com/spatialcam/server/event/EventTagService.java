@@ -1,5 +1,6 @@
 package com.spatialcam.server.event;
 
+import java.util.List;
 import java.util.Set;
 
 import org.slf4j.Logger;
@@ -7,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.spatialcam.edge.event.v1.EventType;
@@ -14,6 +16,7 @@ import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.NotFoundException;
 import com.spatialcam.server.common.TextNormalizer;
 import com.spatialcam.server.search.EventIndexStore;
+import com.spatialcam.server.search.QueryParser;
 
 import lombok.RequiredArgsConstructor;
 
@@ -85,6 +88,63 @@ public class EventTagService {
         ledger.tagEdited(eventId);
         events.publishEvent(new EventTagEdited(eventId, event.cameraId()));
         log.info("event tag {} for event {} by user {}", clean == null ? "reverted" : "set", eventId, ownerId);
+    }
+
+    /**
+     * 프로필 삭제 때(검토 S-3): 그 카메라의 직접 고친 설명 중 지운 사람의 이름이 든 것을 지워 자동 문장으로 되돌린다. 자동 문장은
+     * 프로필 version 이 올라 재렌더링되면서 이미 이름이 빠지므로, 되돌리면 피드·검색 벡터 모두에서 이름이 사라진다.
+     *
+     * <ul>
+     *   <li>호출자(ProfileService.delete)의 트랜잭션 안에서, 이름은 삭제 전에 읽은 것. 되돌린 이벤트마다 {@link #setTag} 와 같은
+     *       장부 한 문장 + {@link EventTagEdited}(커밋 뒤 워커·SSE). 삭제가 롤백되면 모두 롤백.</li>
+     *   <li>범위는 참여자 기록과 관계없이 <b>그 카메라의 모든 수정본</b> — 사용자는 그 사람이 찍히지 않은 이벤트에도 이름을 쓸 수
+     *       있다. 수정본은 사람이 쓴 것이라 수가 적다.</li>
+     *   <li>판정은 검색의 이름 규칙({@link QueryParser#mentions}) — 조사가 붙은 형태는 잡고, 별명·오타·띄어쓰기 변형은 못 잡는다
+     *       (한계, 문서화). 이름이 보통 낱말과 같으면 그 낱말이 든 수정본도 되돌린다 — 개인정보 쪽으로 기우는 오탐.</li>
+     *   <li>같은 카메라에 같은 이름(대소문자 무시)의 살아 있는 프로필이 남아 있으면 건너뛴다 — 그 이름은 지워진 정보가 아니고,
+     *       수정본이 남은 사람을 가리킬 수 있다.</li>
+     *   <li>감사 로그는 event_id 만(문장·이름 없음).</li>
+     * </ul>
+     *
+     * @return 되돌린 수정본 수
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public int revertOverridesNaming(String cameraId, String deletedName) {
+        if (deletedName == null || TextNormalizer.normalize(deletedName).isBlank()) {
+            return 0;
+        }
+        boolean stillRegistered = jdbc.sql("""
+                        select exists(select 1 from profiles
+                                      where camera_id = :camera and not deleted and lower(name) = lower(:name))
+                        """)
+                .param("camera", cameraId).param("name", deletedName).query(Boolean.class).single();
+        if (stillRegistered) {
+            return 0;
+        }
+        List<TagOverride> overrides = jdbc.sql("""
+                        select o.event_id, o.text from event_tag_overrides o
+                        join events e on e.event_id = o.event_id
+                        where e.camera_id = :camera
+                        order by o.event_id
+                        for update of o
+                        """)
+                .param("camera", cameraId)
+                .query((rs, n) -> new TagOverride(rs.getString("event_id"), rs.getString("text"))).list();
+        int reverted = 0;
+        for (TagOverride o : overrides) {
+            if (!QueryParser.mentions(o.text(), deletedName)) {
+                continue;
+            }
+            jdbc.sql("delete from event_tag_overrides where event_id = :id").param("id", o.eventId()).update();
+            ledger.tagEdited(o.eventId());
+            events.publishEvent(new EventTagEdited(o.eventId(), cameraId));
+            log.info("event tag reverted for event {} (named a deleted profile)", o.eventId());
+            reverted++;
+        }
+        return reverted;
+    }
+
+    private record TagOverride(String eventId, String text) {
     }
 
     private record Owned(int type, String cameraId) {

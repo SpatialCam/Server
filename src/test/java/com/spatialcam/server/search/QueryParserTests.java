@@ -510,6 +510,21 @@ class QueryParserTests {
         assertThat(withNames("jisu fell", "Jisu").text()).isEqualTo("fell");
     }
 
+    /** 프로필 삭제 시 수정본 정리(S-3): 검색과 같은 이름 규칙이되 시간 표현을 먼저 지우지 않는다. 한계도 고정한다. */
+    @Test
+    void mentionsUsesTheNameRuleOnFreeText() {
+        assertThat(QueryParser.mentions("거실에서 엄마가 미끄러졌다", "엄마")).isTrue();
+        assertThat(QueryParser.mentions("엄마한테도 알려야 함", "엄마")).isTrue();     // 조사 둘
+        assertThat(QueryParser.mentions("어제 밤 JISU fell", "Jisu")).isTrue();        // 대소문자 무시
+        assertThat(QueryParser.mentions("오늘이 생일인 사람", "오늘이")).isTrue();       // 시간 표현과 겹쳐도(검색과 달리) 찾는다
+        assertThat(QueryParser.mentions("엄마친구가 왔다", "엄마")).isFalse();          // 다른 낱말의 일부
+        assertThat(QueryParser.mentions("민트색 컵", "민")).isFalse();
+        assertThat(QueryParser.mentions("어머니가 넘어졌다", "엄마")).isFalse();         // 한계: 다른 호칭
+        assertThat(QueryParser.mentions("엄 마가 넘어졌다", "엄마")).isFalse();          // 한계: 띄어쓰기 변형
+        assertThat(QueryParser.mentions(null, "엄마")).isFalse();
+        assertThat(QueryParser.mentions("엄마", null)).isFalse();
+    }
+
     @Test
     void withoutNamesNothingChanges() {
         assertThat(new QueryParser().parse("엄마 넘어진 사람", NAME_REF).people()).isEmpty();

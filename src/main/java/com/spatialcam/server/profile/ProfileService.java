@@ -15,6 +15,7 @@ import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.TextNormalizer;
 import com.spatialcam.server.common.NotFoundException;
+import com.spatialcam.server.event.EventTagService;
 import com.spatialcam.server.storage.ObjectStorage;
 
 import lombok.RequiredArgsConstructor;
@@ -57,6 +58,8 @@ public class ProfileService {
     private final ApplicationEventPublisher events;
     /** 삭제 시 묶인 감지의 얼굴 사진·Re-ID 벡터를 같은 트랜잭션에서 지운다(스토리지 객체는 커밋 뒤). */
     private final DetectionEraser eraser;
+    /** 삭제 시 이름이 든 직접 고친 설명을 되돌린다(같은 트랜잭션). */
+    private final EventTagService tags;
 
     // ------------------------------------------------------------------ 조회
 
@@ -159,14 +162,21 @@ public class ProfileService {
      * 삭제가 변경분에 잡히지 않아 엣지 갤러리에 그 사람이 영원히 남는다(개인정보).
      * 그 사람의 생체 정보(묶인 감지의 얼굴 사진·Re-ID 벡터, events.raw 사본 포함)는 같은 트랜잭션에서 지운다 —
      * {@link DetectionEraser}. 묶인 감지 행은 앞의 잠금 순서 설명대로 카운터 뒤에 갱신한다.
+     * 사용자가 직접 고친 이벤트 설명 중 이 이름이 든 것은 자동 문장으로 되돌린다(검토 S-3, 최선 노력 —
+     * {@link EventTagService#revertOverridesNaming}). 이름은 tombstone 이 지우기 전에 읽는다.
      */
     @Transactional
     public void delete(long ownerId, String profileId) {
         String cameraId = store.lockProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        String name = store.findProfile(profileId).map(Profile::name).orElse(null);
         long version = store.nextVersion(cameraId);
         store.markDeleted(profileId, version);
         eraser.eraseLinkedTo(profileId);
+        int reverted = tags.revertOverridesNaming(cameraId, name);
+        if (reverted > 0) {
+            log.info("profile {} deletion reverted {} edited description(s)", profileId, reverted);
+        }
         log.info("profile {} deleted (tombstone) v{}", profileId, version);
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.DELETED));
     }
