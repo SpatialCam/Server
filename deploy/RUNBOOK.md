@@ -1,121 +1,165 @@
 # EC2 배포 런북 (spatialcam.site)
 
-사용자가 SSH 로 실행한다. 명령은 그대로 붙여 넣되 **비밀값은 화면·로그·채팅·명령 인자에 내지 않는다**(파일 편집기로 `.env` 에만).
-구성 설명은 `compose.prod.yaml` 머리 주석, nginx 세부는 `deploy/nginx/README.md`.
+사용자가 실행한다. EC2 에는 SSH 가 없다(키 페어 없음, 보안 그룹 80·443 만, SSM 경유 SSH 도 쓰지 않음) — 관리 접속은 **SSM Session Manager
+셸 세션만**, 파일은 S3 경유(2절), `.env` 는 그 세션 안에서 직접 만든다(3절). 이미지는 노트북이
+**ECR** 에 올리고 EC2 는 받기만 한다(EC2 에 소스·빌드 도구 없음). 명령은 그대로 붙여 넣되 **비밀값은 화면·로그·채팅·명령 인자에 내지 않는다**
+(파일 편집기로 `.env` 에만). 구성 설명은 `compose.prod.yaml` 머리 주석, nginx 세부는 `deploy/nginx/README.md`.
+계정 ID·버킷 이름·인스턴스 ID 는 이 문서에 쓰지 않는다 — `<계정>`·`<버킷>`·`<인스턴스>` 자리에 사용자가 넣는다(값은 인프라 인계 문서, 레포 밖).
 
 | 항목 | 값 |
 |---|---|
-| 인스턴스 | Ubuntu 24.04 x86_64, m7i.large, gp3 40 GB 암호화, IMDSv2 필수 + **hop limit 2**, 역할 `spatialcam-server-role`(버킷 하나 Get/Put/Delete/List) |
-| 보안 그룹 | 443·80 = 전체, 22 = 내 IP/32. 8080·50051·5432·6333·8000 은 열지 않는다 |
+| 인스턴스 | Ubuntu 24.04 x86_64, **m7i-flex.large**(2 vCPU·8 GiB), gp3 40 GiB 암호화, 종료 방지, IMDSv2 필수 + **hop limit 2** |
+| 역할 | `spatialcam-ec2-role` — 버킷 하나 Get/Put/Delete/List(**AbortMultipartUpload 없음**), `AmazonSSMManagedInstanceCore`, `AmazonEC2ContainerRegistryReadOnly` |
+| 보안 그룹 | 443·80 = 전체. **22 없음**. 8080·50051·5432·6333·8000 은 열지 않는다 |
 | 이름 | `app.spatialcam.site`(대시보드), `edge.spatialcam.site`(엣지 gRPC) → EIP, Cloudflare **DNS only(회색 구름)** |
 | 인증서 | Let's Encrypt 1장, SAN 2개, `--cert-name spatialcam.site` → `/etc/letsencrypt/live/spatialcam.site/` |
-| 배치 | `/home/ubuntu/spatialcam/spatialcam-server`(이 레포) + `/home/ubuntu/spatialcam/spatialcam-dashboard/dist`, 배포 기록 `/home/ubuntu/spatialcam/DEPLOYED` |
+| 이미지 | ECR `spatialcam/server`(태그 = 서버 커밋 SHA, 대시보드 포함), `spatialcam/embedding`(태그 = `embedding/` 트리 해시). 수명 주기: untagged 1일, 최근 5개 |
+| 배치 | `/home/ubuntu/spatialcam/app` = 설정 묶음(compose.prod.yaml·deploy/·.env.example·release.env) + `.env`(이 폴더에서만 만든다). 배포 기록 `/home/ubuntu/spatialcam/DEPLOYED` |
+| 백업 | DLM 스냅샷 매일 03:00 KST 3장(볼륨 전체) + `deploy/backup.sh` 매일 03:15 KST(pg_dump → S3 `backups/`) — 10절 |
 | 컨테이너 이름 | `spatialcam-prod-<서비스>-1` (compose 프로젝트 `spatialcam-prod`) |
 
 **하지 않는 것**
 - `docker compose ... down -v` — 볼륨(pgdata·qdrantdata = 계정·이벤트·벡터 전부)이 지워진다. 내릴 때는 `down` 만.
 - `.env`·compose 에 `AWS_ACCESS_KEY_ID` 등 `AWS_*` 를 두지 않는다 — SDK 기본 체인이 인스턴스 역할보다 환경 변수를 먼저 집는다.
 - `.env` 값에 `$` 를 쓰지 않는다(compose 가 변수로 해석). nginx `error_log` 를 debug 로, 앱 `io.grpc.netty` 를 DEBUG 로 올리지 않는다(기기 비밀번호 헤더가 찍힌다).
-- 묶음을 기존 폴더 위에 그냥 `tar -x` 하지 않는다 — 지운·이름 바뀐 파일이 남아 옛 클래스·Flyway·nginx conf 가 섞인다(2절의 rsync 로만).
+- 묶음을 기존 폴더 위에 그냥 `tar -x` 하지 않는다 — 지운·이름 바뀐 nginx conf 가 남아 섞인다(2절의 rsync 로만).
+- Session Manager 의 **세션 로그(S3·CloudWatch)를 켜지 않는다** — 켜져 있으면 `.env` 를 편집하는 화면(비밀값)이 로그에 남는다.
+- EC2 에서 `docker build`·`git clone` 을 하지 않는다 — 이미지는 ECR 의 태그로만(무엇이 돌고 있는지 = release.env 의 SHA).
 - `ufw` 를 켜지 않는다 — Docker 가 iptables 로 ufw 를 우회해 "막힌 줄 알았던 포트" 가 생긴다. 기준은 보안 그룹 + 127.0.0.1 publish.
 
 ---
 
-## 1. 호스트 준비 (처음 한 번)
+## 0. 사용자 확인 (콘솔, 배포 전)
 
+- [ ] **Budgets**: 크레딧 제외 필터, 알림 ACTUAL 50/80/100 + FORECASTED 100(지출 한도가 없는 계정이라 유일한 비용 안전장치).
+- [ ] **Credits** 잔액(Billing → Credits).
+- [ ] DLM 첫 스냅샷이 생겼는지(배포 다음 날): `aws ec2 describe-snapshots --owner-ids self --filters Name=tag:aws:dlm:lifecycle-policy-id,Values=<정책>`.
+- [ ] 버킷 `backups/` 접두사 7일 만료 수명 주기 규칙(10절).
+- [ ] 시험이 끝나면(늦어도 시연 전) 12절 임시 운영 세션을 **제거**하고 확인 명령까지.
+
+## 1. 준비 (처음 한 번)
+
+### 1-1. 노트북
+
+- AWS CLI v2 + `session-manager-plugin`, `aws configure sso`(IAM Identity Center — 장기 액세스 키 없음, 리전 `ap-northeast-2`).
+  권한 세트가 ECR push(`spatialcam/*`), 버킷 `deploy/` 쓰기, `ssm:StartSession` 을 허용해야 한다.
+- 셸 환경(계정 값은 여기에만):
+  ```bash
+  export AWS_PROFILE=<SSO 프로필> ECR_REGISTRY=<계정>.dkr.ecr.ap-northeast-2.amazonaws.com S3_BUCKET=<버킷>
+  aws sso login
+  aws ssm start-session --target <인스턴스>          # 콘솔 Session Manager 로 열어도 같다
+  ```
+
+### 1-2. EC2 호스트 (SSM 세션 안에서)
+
+SSM 세션은 `ssm-user` 로 열린다 — 먼저 `sudo -iu ubuntu` 로 바꾸고(아래 모든 경로·crontab 은 ubuntu 기준), 셸이 바뀐 뒤에 다음 블록을 붙여 넣는다.
+셸을 바꾸는 명령은 블록 안에 섞지 않는다(붙여 넣은 줄이 엉뚱한 셸로 간다).
 ```bash
-# Docker Engine + compose plugin (docker.com 공식 저장소), certbot, AWS CLI(백업 업로드 — 인스턴스 역할로, 키 없이)
+# Docker Engine + compose plugin (docker.com 공식 apt 저장소), certbot, rsync. AWS CLI 는 snap 으로 이미 설치됨(인계 문서)
 sudo apt-get update && sudo apt-get install -y ca-certificates curl rsync
 sudo install -m 0755 -d /etc/apt/keyrings
 sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
   | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
 sudo apt-get update && sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin certbot
-sudo snap install aws-cli --classic
-sudo usermod -aG docker ubuntu        # 다시 로그인해야 적용
-
+command -v aws || sudo snap install aws-cli --classic
+sudo usermod -aG docker ubuntu
+```
+그룹 적용: `exit` 로 나간 뒤 `sudo -iu ubuntu` 로 다시 들어와 `docker ps` 가 권한 오류 없이 되는지 본다. 그 다음:
+```bash
 # swap 2 GB (메모리 한도 합이 8 GB 에 가깝다 — OOM 완충)
 sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 sudo mkdir -p /var/www/certbot
-mkdir -p ~/spatialcam/spatialcam-server ~/spatialcam/spatialcam-dashboard/dist ~/spatialcam/incoming ~/backups
+mkdir -p ~/spatialcam/app ~/backups
 ```
 
-## 2. 소스 묶음 (노트북 → EC2)
-
-EC2 에 GitHub 자격 증명을 두지 않는다. 서버 커밋 + **그 커밋이 가리키는** proto + 깨끗한 트리에서 빌드한 대시보드 dist 를 묶는다.
-
+**컨테이너 안에서 역할이 보이는지(hop limit 2 실증)** — 서버 컨테이너가 S3 를 쓰는 길과 같다:
 ```bash
-# 노트북 (grad-project/ 에서)
-S=spatialcam-server; DSH=spatialcam-dashboard
-test -z "$(git -C $S status --porcelain)" || echo "서버 작업 트리가 깨끗하지 않다 — 커밋된 것만 묶인다"
-SHA=$(git -C $S rev-parse --short HEAD)
-PROTO=$(git -C $S rev-parse HEAD:proto)                  # 서버 커밋이 가리키는 proto 커밋(작업 트리의 submodule 이 아니라)
-DSHA=$(git -C $DSH rev-parse --short HEAD)
-# 한 단계라도 실패하면(대시보드 트리가 더러움, npm 빌드 실패, archive 실패) 그 뒤를 하지 않는다 — 반쯤 만든 묶음을 보내지 않게
-( set -e
-  test -z "$(git -C $DSH status --porcelain)" || { echo "대시보드 트리가 깨끗하지 않다 — 멈춤" >&2; exit 1; }
-  (cd $DSH && npm ci && npm run build)                   # 깨끗한 트리에서 새로 빌드한 dist 만 보낸다
-  git -C $S archive --format=tar --prefix=spatialcam-server/ HEAD > /tmp/sc-$SHA.tar
-  git -C $S/proto archive --format=tar --prefix=spatialcam-server/proto/ "$PROTO" > /tmp/sc-proto-$SHA.tar
-  tar -cf /tmp/sc-dash-$DSHA.tar $DSH/dist
-  scp -i ~/.ssh/<키>.pem /tmp/sc-$SHA.tar /tmp/sc-proto-$SHA.tar /tmp/sc-dash-$DSHA.tar ubuntu@<EIP>:~/spatialcam/incoming/
-  echo "sent server=$SHA proto=$PROTO dashboard=$DSHA"
-)
+docker run --rm amazon/aws-cli sts get-caller-identity --query Arn --output text
+#   arn:aws:sts::<계정>:assumed-role/spatialcam-ec2-role/i-…   ← 이것이 나와야 한다
+#   "Unable to locate credentials" 면 hop limit 1 이다 — 인스턴스 메타데이터 옵션에서 2 로(7절 4번과 같은 원인)
+docker image rm amazon/aws-cli
 ```
 
+## 2. 배포 묶음 (노트북 → ECR·S3 → EC2)
+
+EC2 에 GitHub 자격 증명도, 소스도 두지 않는다. 노트북의 `deploy/release.sh` 가
+① 서버 이미지(깨끗한 트리 + 그 커밋의 proto + 깨끗한 대시보드 트리에서 새로 빌드한 dist)와 임베딩 이미지(코드가 바뀐 때만)를 ECR 에,
+② EC2 용 설정 묶음(compose.prod.yaml·deploy/·.env.example + 이미지 태그를 적은 release.env)을 버킷 `deploy/` 에 올린다.
+설정 묶음을 S3 로 옮기는 이유: SSH·scp 가 없고, EC2 에 레포 읽기 자격 증명을 두지 않기 위해서. 버킷은 역할이 쓸 수도 있으므로
+EC2 는 노트북이 출력한 **sha256 이 맞을 때만** 푼다.
+
 ```bash
-# EC2 — 빈 스테이징에 풀고, 묶음이 온전한지 확인된 경우에만 rsync --delete 로 맞춘다(.env 는 묶음에 없으므로 제외해 보존).
-# 전부 한 subshell(set -e) — scp 가 잘려 tar 가 실패하거나 핵심 파일이 없으면 rsync 까지 가지 않는다(--delete 가 운영 파일을 지우지 않게)
-SHA=<서버 해시>; PROTO=<proto 해시>; DSHA=<대시보드 해시>
+# 노트북 (spatialcam-server 의 깨끗한 트리, 1-1 의 환경 변수)
+sh deploy/release.sh
+#   … release server=<SHA> embedding=<트리> dashboard=<SHA> proto=<SHA>
+#   REL=<SHA>
+#   SUM=<sha256>          ← 두 줄을 EC2 세션에 그대로 붙여 넣는다
+```
+임베딩 첫 push 는 약 3.9 GB(압축 전) — 집 상향 회선에 따라 **수십 분 [추정]**, 배포 전날 미리 한 번 해 둔다. 이후 서버만 바뀐 배포는
+서버 이미지(≈ 0.5 GB, 대부분 기반 layer 재사용)만 올라간다.
+
+```bash
+# EC2 (ubuntu) — 빈 스테이징에 받고, sha256 과 핵심 파일이 맞을 때만 rsync --delete 로 맞춘다(.env 는 묶음에 없으므로 제외해 보존).
+# 전부 한 subshell(set -e) — 받기·검증이 실패하면 rsync 까지 가지 않는다
+REL=<SHA>; SUM=<sha256>; BUCKET=<버킷>
 ( set -e
-  cd ~/spatialcam/incoming && rm -rf stage && mkdir stage
-  tar -xf sc-$SHA.tar -C stage
-  tar -xf sc-proto-$SHA.tar -C stage
-  tar -xf sc-dash-$DSHA.tar -C stage
-  for f in spatialcam-server/compose.prod.yaml spatialcam-server/Dockerfile spatialcam-server/build.gradle \
-           spatialcam-server/settings.gradle spatialcam-server/proto/edge_event.proto \
-           spatialcam-server/deploy/nginx/prod/spatialcam.conf spatialcam-server/deploy/nginx/bootstrap/acme-http.conf \
-           spatialcam-dashboard/dist/index.html; do
+  cd ~/spatialcam && rm -rf stage stage.tgz && mkdir stage
+  aws s3api get-object --bucket "$BUCKET" --key "deploy/spatialcam-$REL.tar.gz" stage.tgz > /dev/null
+  echo "$SUM  stage.tgz" | sha256sum -c -
+  tar -xzf stage.tgz -C stage
+  for f in compose.prod.yaml release.env .env.example deploy/backup.sh \
+           deploy/nginx/prod/spatialcam.conf deploy/nginx/bootstrap/acme-http.conf; do
     test -s "stage/$f" || { echo "묶음에 $f 없음 — 멈춤" >&2; exit 1; }
   done
-  rsync -a --delete --exclude=/.env stage/spatialcam-server/ ~/spatialcam/spatialcam-server/
-  rsync -a --delete stage/spatialcam-dashboard/dist/ ~/spatialcam/spatialcam-dashboard/dist/
-  echo "$(date -u +%FT%TZ) server=$SHA proto=$PROTO dashboard=$DSHA" >> ~/spatialcam/DEPLOYED
-  rm -rf stage
+  grep -qx "SERVER_TAG=$REL" stage/release.env || { echo "release.env 의 태그가 $REL 이 아니다 — 멈춤" >&2; exit 1; }
+  rsync -a --delete --exclude=/.env stage/ ~/spatialcam/app/
+  echo "$(date -u +%FT%TZ) $(tr '\n' ' ' < stage/release.env)" >> ~/spatialcam/DEPLOYED
+  rm -rf stage stage.tgz
   echo synced
 )
 ```
 `deploy/nginx/prod` 디렉터리는 nginx 컨테이너의 bind mount 원본이다 — rsync 는 디렉터리를 두고 파일만 바꾸므로 마운트가 유지된다.
 nginx 설정이 바뀌었으면 8절 마지막 줄(nginx -t → reload).
 
+이 아래 모든 compose 명령은 `~/spatialcam/app` 에서 이 함수로(두 env 파일 — `.env` 의 비밀값·레지스트리 + `release.env` 의 태그):
+```bash
+cd ~/spatialcam/app
+dc() { docker compose -f compose.prod.yaml --env-file .env --env-file release.env "$@"; }
+```
+(세션마다 다시 정의한다. 원하면 `~/.bashrc` 에 넣는다.)
+
 ## 3. `.env` (처음 한 번)
 
 ```bash
-cd ~/spatialcam/spatialcam-server
+cd ~/spatialcam/app
 cp .env.example .env && chmod 600 .env
 nano .env    # DB_PASSWORD·JWT_SECRET·ADMIN_PASSWORD·QDRANT_API_KEY 는 `openssl rand -base64 48` 출력을 편집기에 붙여 넣는다
-             # S3_BUCKET = U5 버킷 이름, S3_REGION=ap-northeast-2, 빈 S3_* 넷은 지우지 않는다, RAG_EVAL_MODE=false
+             # ECR_REGISTRY=<계정>.dkr.ecr.ap-northeast-2.amazonaws.com, S3_BUCKET=<버킷>, S3_REGION=ap-northeast-2,
+             # 빈 S3_* 넷은 지우지 않는다, RAG_EVAL_MODE=false
 ```
 
 사본은 비밀번호 관리자에만. `JWT_SECRET`·`DB_PASSWORD` 는 한 번 정하면 바꾸지 않는다(토큰 무효·DB 볼륨 비밀번호 불일치).
 
-## 4. 빌드·기동 (nginx 빼고)
+## 4. 이미지 받기·기동 (nginx 빼고)
 
 ```bash
-cd ~/spatialcam/spatialcam-server
-docker compose -f compose.prod.yaml build            # 첫 빌드: 임베딩 가중치 다운로드 포함 [추정 15–25분]
-docker compose -f compose.prod.yaml up -d postgres qdrant embedding server
-docker compose -f compose.prod.yaml ps               # server healthy 까지 ≈ 20 s(노트북 실측 18 s) + 임베딩 모델 적재
-docker builder prune -f                              # 디스크 정리 — Gradle 의존성 캐시(빌드 캐시 마운트)도 지워져 다음 빌드가 다시 받는다
+cd ~/spatialcam/app   # dc 함수는 2절
+# ECR 로그인 — 역할의 ReadOnly 권한, 토큰 12시간(배포 세션마다 한 번). 자격 증명은 ~/.docker/config.json(0600)에 남는다
+aws ecr get-login-password --region ap-northeast-2 | docker login --username AWS --password-stdin "$(grep ^ECR_REGISTRY= .env | cut -d= -f2)"
+dc pull                                  # 첫 pull: 임베딩 ≈ 3.9 GB — 같은 리전 ECR 이라 수 분 [추정]
+dc up -d postgres qdrant embedding server
+dc ps                                    # server healthy 까지 ≈ 20 s(노트북 실측 18 s) + 임베딩 모델 적재
+docker image prune -f                    # 옛 태그의 dangling 이미지 정리(디스크 40 GiB)
 ```
 
 확인:
 ```bash
 sudo ss -ltnp | grep -E ':(8080|50051|5432|6333|8000) '        # 8080·50051 만, 둘 다 127.0.0.1
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/api/auth/me     # 401 = 살아 있음
-docker compose -f compose.prod.yaml logs server | grep -E 'object storage|Started|eval|ERROR'
+dc logs server | grep -E 'object storage|Started|eval|ERROR'
 #   object storage: AWS S3 regional endpoint region=ap-northeast-2 bucket='…' credentials=default provider chain path-style=false
 #   ERROR·"bucket missing"·"cannot sign" 없음, eval-mode WARN 없음
 docker stats --no-stream      # 메모리: server < 3g, embedding < 2g(한도는 [계산] — 넘으면 오케스트레이터에 보고), postgres·qdrant < 1g
@@ -134,9 +178,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'X-Forwarded-For: 198.51.100.8' -H '
 ## 5. TLS 첫 발급 → 운영 nginx
 
 ```bash
-cd ~/spatialcam/spatialcam-server
-# 5-1. 80 전용 설정으로 nginx (앱으로 가는 경로 없음)
-NGINX_CONF_DIR=./deploy/nginx/bootstrap docker compose -f compose.prod.yaml up -d nginx
+cd ~/spatialcam/app
+# 5-1. 80 전용 설정으로 nginx (앱으로 가는 경로 없음). 셸 변수가 env 파일보다 우선한다
+NGINX_CONF_DIR=./deploy/nginx/bootstrap dc up -d nginx
 curl -s -o /dev/null -w '%{http_code}\n' http://app.spatialcam.site/.well-known/acme-challenge/x   # 404 = nginx 응답
 
 # 5-2. 먼저 staging 으로 시험(Let's Encrypt 실패 한도 보호) → 통과하면 실제 발급
@@ -147,7 +191,7 @@ sudo certbot certonly --webroot -w /var/www/certbot --cert-name spatialcam.site 
 sudo ls /etc/letsencrypt/live/spatialcam.site/        # fullchain.pem privkey.pem
 
 # 5-3. 운영 설정으로 교체(.env 의 NGINX_CONF_DIR 기본값 = ./deploy/nginx/prod)
-docker compose -f compose.prod.yaml up -d --force-recreate nginx
+dc up -d --force-recreate nginx
 docker exec spatialcam-prod-nginx-1 nginx -t
 ```
 
@@ -198,45 +242,98 @@ curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
 
 시스템 테스트 전체는 `.local/plans/ec2_deploy_plan.md` §8(포트, 누출 grep, 백업 복원 등).
 
-## 8. 재배포 (서버 코드만)
+## 8. 재배포
 
 ```bash
-free -m                      # available 이 1.5 GB 미만이면 빌드(Gradle) 동안 임베딩을 잠시 내린다:
-# docker compose -f compose.prod.yaml stop embedding      (검색만 잠시 안 됨 — 빌드 뒤 start embedding)
-# 2절 묶음을 새 SHA 로 rsync 한 뒤
-cd ~/spatialcam/spatialcam-server
-docker compose -f compose.prod.yaml build server
-docker compose -f compose.prod.yaml up -d server     # ≈ 1분 중단 — 엣지는 nginx error_page 덕에 14 로 받아 보관 후 재전송
-docker compose -f compose.prod.yaml start embedding  # 내렸다면
+# 노트북: sh deploy/release.sh → REL·SUM 두 줄
+# EC2: 2절의 받기 subshell(새 REL·SUM) → 아래
+cd ~/spatialcam/app
+aws ecr get-login-password --region ap-northeast-2 | docker login --username AWS --password-stdin "$(grep ^ECR_REGISTRY= .env | cut -d= -f2)"
+dc pull server embedding                 # 임베딩 태그가 그대로면 받을 것이 없다
+dc up -d server embedding                # 서버 ≈ 1분 중단 — 엣지는 nginx error_page 덕에 14 로 받아 보관 후 재전송
+docker image prune -f
 ```
 그 뒤 7절. nginx 설정이 바뀌었으면 `docker exec spatialcam-prod-nginx-1 nginx -t && docker exec spatialcam-prod-nginx-1 nginx -s reload`.
+**되돌리기**: 이전 REL·SUM 으로 2절 받기(묶음은 버킷 `deploy/` 에 남아 있다) → `dc up -d server`. ECR 은 최근 5개 이미지만 남는다 —
+그보다 오래된 SHA 는 노트북에서 다시 release. Flyway 는 되돌리지 않으므로 마이그레이션이 든 배포는 앞으로만 고친다.
 
 ## 9. 평가 모드 (RAG_EVAL_MODE)
 
 평가 서버 = 시연 서버라 `prod` 프로필을 주지 않는다(EvalModeGuard 가 prod 에서 평가 모드를 거부). 평가 기간에만:
-`.env` 에 `RAG_EVAL_MODE=true` → `up -d server` → 로그에 eval-mode WARN 1줄. **끝나면 바로** `false` → `up -d server` → WARN 없음,
+`.env` 에 `RAG_EVAL_MODE=true` → `dc up -d server` → 로그에 eval-mode WARN 1줄. **끝나면 바로** `false` → `dc up -d server` → WARN 없음,
 `referenceTime` 을 보낸 검색이 400, 검색 응답에 `debug` 없음. 평가가 모두 끝나면 `.env` 에 `SPRING_PROFILES_ACTIVE=prod` 를 넣어 다시 켜지지 않게 한다.
 
 ## 10. 백업
 
-`deploy/backup.sh` — `pg_dump -Fc` 를 `~/backups`(0700)에 받고, 비어 있지 않을 때만 `s3://<버킷>/backups/` 로 올린 뒤 로컬 사본을 지운다.
-실패하면 0 이 아닌 종료 코드와 `backup FAILED at <단계>` 한 줄. 업로드 실패로 남은 로컬 사본은 7일 뒤 지운다. 버킷에는 `backups/` 접두사에만 7일 만료 lifecycle 규칙(U5 에서 클립 접두사와 분리).
+두 가지를 같이 둔다 — 하는 일이 다르다:
+
+| | DLM 스냅샷 (콘솔에서 설정됨) | `deploy/backup.sh` (pg_dump) |
+|---|---|---|
+| 무엇 | 루트 볼륨 전체(Postgres·Qdrant 볼륨, 설정, 인증서) | Postgres 논리 덤프(`-Fc`) |
+| 언제·보관 | 매일 03:00 KST, 3장 | 매일 03:15 KST, 버킷 `backups/` 7일(수명 주기 규칙 — 사용자 콘솔) |
+| 복구 | 인스턴스 통째(새 볼륨 → 새 인스턴스) — crash-consistent, WAL 로 복구 | 테이블·행 단위, 다른 DB 로 복원해 비교 가능 |
+| 약점 | 일부만 되살리기 어렵다. 같은 계정 | 같은 버킷·같은 역할(서버가 털리면 지울 수 있다). 벡터(Qdrant)는 없음 — 재인덱싱으로 다시 만든다 |
+
+`backup.sh` 는 덤프를 `~/backups`(0700)에 받고, 비어 있지 않을 때만 **단일 PUT**(`s3api put-object`)으로 올린 뒤 로컬 사본을 지운다
+(`aws s3 cp` 는 8 MB 를 넘으면 multipart 로 바꾸고, 실패 때 부르는 AbortMultipartUpload 는 역할에 없다). 실패하면 0 이 아닌 종료 코드와
+`backup FAILED at <단계>` 한 줄. 업로드 실패로 남은 로컬 사본은 7일 뒤 지운다.
 
 ```bash
-sh ~/spatialcam/spatialcam-server/deploy/backup.sh <버킷>          # 처음 한 번 손으로 → aws s3 ls s3://<버킷>/backups/
-crontab -e    # 아래 한 줄(% 가 없는 줄 — crontab 에서 % 는 줄바꿈이다)
-# 15 18 * * * sh /home/ubuntu/spatialcam/spatialcam-server/deploy/backup.sh <버킷> >> /home/ubuntu/backups/backup.log 2>&1
+sh ~/spatialcam/app/deploy/backup.sh <버킷>          # 처음 한 번 손으로 → aws s3 ls s3://<버킷>/backups/
+crontab -e    # (ubuntu) 아래 한 줄 — % 가 없는 줄(crontab 에서 % 는 줄바꿈이다)
+# 15 18 * * * sh /home/ubuntu/spatialcam/app/deploy/backup.sh <버킷> >> /home/ubuntu/backups/backup.log 2>&1
 ```
-(18:15 UTC = 03:15 KST.) **복원 연습 1회**(배포 직후):
+(18:15 UTC = 03:15 KST — 스냅샷 15분 뒤.) **복원 연습 1회**(배포 직후):
 ```bash
 docker exec spatialcam-prod-postgres-1 createdb -U spatialcam restore_test
 aws s3 cp s3://<버킷>/backups/<파일>.dump - | docker exec -i spatialcam-prod-postgres-1 pg_restore -U spatialcam -d restore_test --no-owner
 docker exec spatialcam-prod-postgres-1 psql -U spatialcam -d restore_test -c 'select count(*) from events'   # 운영 DB 와 비교
 docker exec spatialcam-prod-postgres-1 dropdb -U spatialcam restore_test
 ```
-트레이드오프: 백업이 클립과 **같은 버킷·같은 역할**이다 — 서버가 털리면 백업도 지울 수 있다. 시연 규모에서는 운영을 단순하게 두고,
-따로 떨어진 사본은 **EBS 스냅샷**(배포 직후·평가 전 수동 1회 + DLM 일 1회 7개)으로 둔다.
+얼굴 데이터 파기와의 관계: 프로필을 지워도 스냅샷에는 최대 3일, 덤프에는 최대 7일 남는다(버킷 버전 관리는 꺼 두었다) — 고지 문구에 보관 기간을 적는다.
 
 ## 11. 시연 후
 
-`docker compose -f compose.prod.yaml down`(볼륨 유지) → 인스턴스 **중지**(EBS·EIP 요금은 계속 — 계획 §11). 지울 때는 스냅샷을 먼저.
+`dc down`(볼륨 유지) → 인스턴스 **중지**(EBS·EIP 요금은 계속 — 계획 §11).
+완전히 정리할 때(사용자): 종료 방지 해제 → 인스턴스 종료 → **EIP 릴리스** → DLM 정책 비활성화 → 스냅샷·ECR 이미지·버킷 정리 → 도메인 자동 갱신 판단.
+
+## 12. 임시 운영 세션 — Claude Code (배포 확인·k6 기간에만)
+
+운영 서버에 에이전트를 상시 두지 않는다. 배포 확인과 EC2 k6 측정 기간에만 설치하고, 끝나면(늦어도 시연 전) 지운다.
+
+**어느 사용자로**: 별도 리눅스 사용자 `claude-ops` 를 만들고 `docker` 그룹에만 넣는다(sudo 없음). 이유:
+- 지울 때 `userdel -r` 한 번으로 설치본·로그인 토큰·설정이 홈째 사라진다(`ubuntu` 홈에 흔적이 섞이지 않는다).
+- `~/spatialcam/app/.env`(0600, ubuntu 소유)와 `ubuntu` 의 ECR 로그인(`~/.docker/config.json`)을 그냥은 읽지 못한다 — 실수로 비밀값을 출력할 길이 하나 준다.
+  그래서 `.env` 가 필요한 compose 명령(`dc pull`·`dc up`)은 사용자가 `ubuntu` 세션에서 한다. 에이전트는 상태 확인·로그·k6 만.
+- **한계를 명시한다**: `docker` 그룹은 사실상 root 와 같다(`docker run -v /:/host …` 로 호스트 전체를 읽고 쓸 수 있다). 컨테이너 환경 변수도
+  `docker inspect` 로 보인다(JWT_SECRET·DB_PASSWORD 포함). 또 호스트의 모든 프로세스는 IMDS 로 **인스턴스 역할**(버킷 쓰기·삭제, ECR 읽기, SSM)을
+  받을 수 있다. 사용자 분리는 실수 방지이지 격리가 아니다 — 그래서 아래 규칙과 **기간 제한**이 방어선이다.
+
+**설치·로그인 (사용자, SSM 세션에서)**:
+```bash
+sudo useradd -m -s /bin/bash -G docker claude-ops
+```
+`sudo -iu claude-ops` 로 바꾼 뒤:
+```bash
+curl -fsSL https://claude.ai/install.sh | bash     # 네이티브 설치(Node 불필요, ~/.local 아래). Node LTS + npm 방식을 쓰려면 아래 주석
+#   (대안) NodeSource 등으로 Node LTS 설치 → sudo npm i -g @anthropic-ai/claude-code   — 이 경우 제거 때 npm uninstall·Node 제거도
+claude                                            # 로그인(화면의 URL 을 노트북 브라우저에서 열어 코드 붙여 넣기) → Remote Control 켜기
+```
+시작 전 메모리: `free -m` 의 available 이 **1 GB 이상**일 때만(compose mem_limit 합 ≈ 7.3 GB / 8 GiB, swap 2 GB). 모자라면 시작하지 않는다.
+
+**규칙 (Jetson 과 같음 — 세션 첫 메시지로 그대로 준다)**:
+- 할 수 있는 것: `docker ps`·`docker logs`·`docker stats`, `curl` 로 상태 확인, `docker pull`(공개 이미지·k6), k6 실행(`eval/load/README.md` 의 EC2 절).
+- 하지 않는 것: 코드·설정 파일 수정, git commit·push, `dc up`/`down`/`pull`(사용자가 ubuntu 에서), `docker inspect`·`docker exec … env`·`compose config`
+  (비밀값이 보인다), `.env`·비밀값·토큰 출력, `aws s3 rm`·`aws` 쓰기 명령, `sudo`, 이 문서의 "하지 않는 것" 전부.
+- k6 측정 중에는 세션이 아무것도 하지 않고 기다린다(측정값에 섞이지 않게). 결과는 요약 6줄 + docker stats 만 보고.
+
+**제거 (사용자, 시험 끝 — 늦어도 시연 전)**:
+```bash
+sudo -iu claude-ops claude /logout 2>/dev/null || true    # 로그인 토큰 무효화(되면)
+sudo pkill -u claude-ops || true
+sudo userdel -r claude-ops                                 # 홈(~/.claude*·~/.local 의 설치본·토큰) 통째로
+# npm 방식으로 설치했다면 추가로: sudo npm uninstall -g @anthropic-ai/claude-code, Node 를 지울지 결정(서버는 Node 를 쓰지 않는다)
+id claude-ops; ls -d /home/claude-ops; getent group docker      # "no such user", 없음, docker 그룹에 claude-ops 없음
+command -v claude || echo "claude not on PATH"
+```
+그리고 claude.ai 계정 설정에서 이 기기의 로그인·Remote Control 세션을 지운다.

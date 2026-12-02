@@ -4,7 +4,7 @@
 # 빌드 컨텍스트 = 이 레포(proto submodule 포함 — git archive 는 submodule 을 빼므로 proto/ 를 따로 넣는다, 런북) +
 # 대시보드 빌드 산출물(named context "dashboard" — jar 의 static/ 에 들어가 같은 출처로 서빙된다):
 #   docker build --build-context dashboard=../spatialcam-dashboard/dist -t spatialcam-server:local .
-# compose.prod.yaml 은 additional_contexts 로 같은 값을 준다(DASHBOARD_DIST).
+# 운영 이미지는 deploy/release.sh 가 같은 방식으로 빌드해 ECR 에 올린다(EC2 는 빌드하지 않음).
 
 FROM eclipse-temurin:17-jdk-noble AS build
 WORKDIR /src

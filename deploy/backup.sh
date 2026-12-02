@@ -28,7 +28,9 @@ if [ ! -s "$FILE.part" ]; then
 fi
 mv "$FILE.part" "$FILE"
 STEP=upload
-aws s3 cp --only-show-errors "$FILE" "s3://$BUCKET/backups/spatialcam-$STAMP.dump"
+# 단일 PUT(s3api put-object, 5 GB 까지) — aws s3 cp 는 8 MB 를 넘으면 multipart 로 바꾸고, 실패 때 부르는 AbortMultipartUpload 는
+# 역할에 없다(미완료 조각은 버킷 수명 주기가 1일 뒤 정리). 덤프는 이 규모에서 수 MB~수백 MB
+aws s3api put-object --bucket "$BUCKET" --key "backups/spatialcam-$STAMP.dump" --body "$FILE" >/dev/null
 rm -f "$FILE"
 # 업로드에 실패해 남은 로컬 사본은 7일 뒤 지운다(디스크가 조용히 차지 않게)
 STEP=prune

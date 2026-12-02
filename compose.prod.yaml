@@ -1,8 +1,10 @@
 # 운영(EC2) 구성 — 개발용 compose.yaml·compose.override.yaml 과 섞지 않는 독립 파일.
 #
-#   docker compose -f compose.prod.yaml --env-file .env up -d --build
-#   docker compose -f compose.prod.yaml logs -f server
+#   docker compose -f compose.prod.yaml --env-file .env --env-file release.env pull
+#   docker compose -f compose.prod.yaml --env-file .env --env-file release.env up -d
 #
+# EC2 는 빌드하지 않는다 — 서버·임베딩 이미지는 노트북이 ECR 에 올리고(deploy/release.sh) 여기서는 태그로 받기만 한다.
+# release.env(SERVER_TAG·EMBEDDING_TAG)는 그 묶음에 들어 있고, ECR_REGISTRY(계정 ID 포함)는 .env 에만 둔다.
 # 절차 전체는 deploy/RUNBOOK.md. .env 는 .env.example 을 복사해 채운다(0600, 레포·이미지에 넣지 않음).
 # `down -v` 금지 — 볼륨(pgdata·qdrantdata = 이벤트·계정·벡터 전부)이 지워진다. 내릴 때는 `down` 만.
 #
@@ -49,11 +51,8 @@ services:
     logging: *logging
 
   server:
-    build:
-      context: .
-      additional_contexts:
-        dashboard: ${DASHBOARD_DIST:-../spatialcam-dashboard/dist}
-    image: spatialcam-server:local
+    # 대시보드 dist 가 jar 에 들어 있는 이미지(라벨 spatialcam.dashboard.revision). 빌드는 deploy/release.sh
+    image: ${ECR_REGISTRY:?set ECR_REGISTRY in .env}/spatialcam/server:${SERVER_TAG:?set SERVER_TAG - use --env-file release.env}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -93,12 +92,8 @@ services:
     logging: *logging
 
   embedding:
-    build:
-      context: ./embedding
-      args:
-        TEXT_MODEL: ${EMBED_TEXT_MODEL:-intfloat/multilingual-e5-small}
-        CLIP_MODEL: ${EMBED_CLIP_MODEL:-Bingsu/clip-vit-base-patch32-ko}
-    image: spatialcam-embedding:local
+    # 가중치가 들어 있는 이미지(약 3.9 GB) — 태그는 embedding/ 트리 해시라 코드가 그대로면 다시 받지 않는다
+    image: ${ECR_REGISTRY:?set ECR_REGISTRY in .env}/spatialcam/embedding:${EMBEDDING_TAG:?set EMBEDDING_TAG - use --env-file release.env}
     restart: unless-stopped
     expose:
       - "8000"
