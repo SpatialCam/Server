@@ -198,6 +198,32 @@ class StreamTests {
         }
     }
 
+    /**
+     * 한 발행의 신호 묶음은 연결마다 한 task 에서 차례로 간다 — 순서가 뒤바뀌지 않는다(예전에는 신호마다 따로 넣어 전송 스레드 둘이
+     * 순서를 바꿀 수 있었다 — snapshotStoredSignalReachesTheOwner 간헐 실패). 연달아 여러 번 발행해도 쌍마다 순서가 지켜지는지 본다.
+     */
+    @Test
+    void signalsOfOnePublicationArriveInOrder() throws Exception {
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            assertThat(a.awaitComment("connected", ARRIVES)).isTrue();
+            List<String> ids = new java.util.ArrayList<>();
+            for (int i = 0; i < 40; i++) {
+                String eventId = "test-" + UUID.randomUUID();
+                ids.add(eventId);
+                publisher.publishEvent(new UnknownEvents.SnapshotStored(eventId, cameraA));
+            }
+            java.util.Map<String, List<String>> namesById = new java.util.HashMap<>();
+            for (int i = 0; i < ids.size() * 2; i++) {
+                String[] event = a.nextEvent(ARRIVES);
+                assertThat(event).as("event %d", i).isNotNull();
+                String id = ids.stream().filter(x -> event[1].contains("\"eventId\":\"" + x + "\"")).findFirst().orElseThrow();
+                namesById.computeIfAbsent(id, k -> new java.util.ArrayList<>()).add(event[0]);
+            }
+            assertThat(namesById).hasSize(ids.size()).allSatisfy((id, names) -> assertThat(names)
+                    .containsExactly(StreamBroadcaster.UNKNOWN_UPDATED, StreamBroadcaster.EVENT_UPDATED));
+        }
+    }
+
     @Test
     void newEventReachesOnlyTheOwner() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {

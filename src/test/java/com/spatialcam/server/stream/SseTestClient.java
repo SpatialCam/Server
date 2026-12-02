@@ -68,6 +68,27 @@ final class SseTestClient implements AutoCloseable {
         }
     }
 
+    /** 다음 이벤트의 {이름, data} — 주석·빈 줄은 건너뛴다(사이 이벤트를 버리지 않는다). within 안에 안 오면 null. */
+    String[] nextEvent(Duration within) throws InterruptedException {
+        long deadline = System.nanoTime() + within.toNanos();
+        String name = null;
+        while (true) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                return null;
+            }
+            String line = lines.poll(left, TimeUnit.NANOSECONDS);
+            if (line == null) {
+                return null;
+            }
+            if (line.startsWith("event:")) {
+                name = line.substring("event:".length()).trim();
+            } else if (name != null && line.startsWith("data:")) {
+                return new String[] {name, line.substring("data:".length()).trim()};
+            }
+        }
+    }
+
     /** ":text" 주석 줄이 within 안에 오는가. */
     boolean awaitComment(String text, Duration within) throws InterruptedException {
         long deadline = System.nanoTime() + within.toNanos();

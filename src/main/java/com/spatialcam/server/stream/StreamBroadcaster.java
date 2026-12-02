@@ -102,15 +102,15 @@ public class StreamBroadcaster {
         toOwnerOf(cameraId, new Named(name, signal));
     }
 
-    /** 신호 여러 개를 같은 주인에게 순서대로 (주인 조회 1번). */
+    /**
+     * 신호 여러 개를 같은 주인에게 순서대로(주인 조회 1번) — 연결마다 한 task 에서 차례로 보내므로 이 묶음 안의 순서는 보장된다.
+     * 서로 다른 발행 사이의 순서는 보장하지 않는다({@link StreamRegistry} 클래스 설명).
+     */
     private void toOwnerOf(String cameraId, Named... signals) {
         registry.execute(() -> {
             try {
-                cameras.ownerOf(cameraId).ifPresent(owner -> {
-                    for (Named s : signals) {
-                        registry.sendTo(owner, s.name(), s.signal());
-                    }
-                });
+                cameras.ownerOf(cameraId).ifPresent(owner -> registry.sendTo(owner, java.util.Arrays.stream(signals)
+                        .map(s -> new StreamRegistry.Signal(s.name(), s.signal())).toList()));
             } catch (RuntimeException ex) {
                 // DB 일시 장애 등 — 신호를 잃을 뿐, 클라이언트는 재연결·재조회로 수렴한다
                 log.warn("sse signal {} for camera={} dropped: {}", signals[0].name(), cameraId, ex.toString());

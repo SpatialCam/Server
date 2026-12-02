@@ -30,6 +30,10 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  *       트랜잭션 커밋 스레드, 스냅샷 업로더)은 대기열에 넣고 바로 돌아온다 — 느린 클라이언트의 소켓 쓰기가 엣지 수신이나
  *       커밋을 막지 않는다. 대기열이 넘치면 신호를 버린다: SSE 는 "바뀌었다" 신호일 뿐이고, 놓친 신호는 재연결 시
  *       목록 전체 재조회로 수렴하므로(Last-Event-ID 리플레이 없음) 버려도 정확성은 깨지지 않는다.</li>
+ *   <li><b>순서</b>: 한 번에 넘긴 신호 묶음({@link #sendTo(long, List)})은 연결마다 <b>task 하나</b>로 차례로 보낸다 — 그 연결에서는
+ *       넘긴 순서 그대로 도착한다. 따로 넘긴 묶음끼리는 스레드 둘이 나눠 처리하므로 순서를 보장하지 않는다(신호는 다시 조회하라는
+ *       트리거라 어느 순서로 와도 클라이언트는 같은 상태로 수렴한다). 예전에는 신호마다 따로 넣어 한 묶음 안의 순서도 뒤바뀔 수
+ *       있었다(StreamTests 간헐 실패의 원인).</li>
  * </ul>
  * 한계(정직하게): 전송 스레드가 둘이라 아주 느린 클라이언트 하나가 쓰기에서 막히면 그동안 다른 전송이 늦어질 수 있다.
  * 대시보드 규모(사용자당 연결 몇 개)에서는 문제되지 않고, 막힌 연결은 하트비트 실패로 결국 정리된다.
@@ -80,10 +84,28 @@ public class StreamRegistry {
         return emitter;
     }
 
+    /** 이름 붙은 신호 하나. */
+    record Signal(String name, Object data) {
+    }
+
     /** 그 사용자의 모든 연결에 이벤트 하나. 호출자 스레드는 막히지 않는다. */
     void sendTo(long userId, String name, Object data) {
+        sendTo(userId, List.of(new Signal(name, data)));
+    }
+
+    /**
+     * 그 사용자의 모든 연결에 신호 묶음을 <b>넘긴 순서대로</b> — 연결마다 task 하나에서 차례로 보낸다(클래스 설명의 순서 규칙).
+     * 중간에 연결이 끊기면 그 연결의 나머지는 보내지 않는다.
+     */
+    void sendTo(long userId, List<Signal> signals) {
         for (SseEmitter emitter : byUser.getOrDefault(userId, Set.of())) {
-            submit(() -> send(userId, emitter, SseEmitter.event().name(name).data(data, MediaType.APPLICATION_JSON)));
+            submit(() -> {
+                for (Signal s : signals) {
+                    if (!send(userId, emitter, SseEmitter.event().name(s.name()).data(s.data(), MediaType.APPLICATION_JSON))) {
+                        return;
+                    }
+                }
+            });
         }
     }
 
@@ -110,9 +132,11 @@ public class StreamRegistry {
         sender.shutdownNow();
     }
 
-    private void send(long userId, SseEmitter emitter, SseEmitter.SseEventBuilder event) {
+    /** @return 보냈으면 true, 연결이 끊겨 제거했으면 false */
+    private boolean send(long userId, SseEmitter emitter, SseEmitter.SseEventBuilder event) {
         try {
             emitter.send(event);
+            return true;
         } catch (IOException | IllegalStateException e) {
             // 브라우저가 떠났거나 이미 닫힌 연결 — 제거. completeWithError 는 onError 콜백도 부른다
             remove(userId, emitter);
@@ -121,6 +145,7 @@ public class StreamRegistry {
             } catch (RuntimeException ignored) {
                 // 이미 완료된 emitter
             }
+            return false;
         }
     }
 
