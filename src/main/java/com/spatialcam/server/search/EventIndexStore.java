@@ -48,9 +48,6 @@ import java.util.List;
  */
 public interface EventIndexStore {
 
-    /** 실패 기록 오버로드에서 "세대 guard 없음" — 테스트·호환용. 워커는 항상 실제 세대를 넘긴다. */
-    long ANY_GENERATION = -1;
-
     /**
      * 할 일이 있는 이벤트 하나.
      *
@@ -124,6 +121,20 @@ public interface EventIndexStore {
                             long expectedGeneration, Instant at);
 
     /**
+     * 텍스트를 다시 임베딩해 Qdrant 에 쓰기 <b>직전</b>에 부른다(write-ahead invalidation, 6-3 D 재검토 SF-1): text_indexed_at 과
+     * text_hash 를 비운다(CHECK 를 지키도록 함께). 쓰기 결과가 불확실하면(응답 유실 timeout → 워커 쉼, markTextIndexed 의 DB 실패,
+     * 크래시) 장부에 옛 hash 가 남아 있으면 안 된다 — 프로필 이름을 되돌리거나 지운 뒤 다시 렌더링한 문장이 옛 hash 와 같으면 다음
+     * 사이클이 재임베딩을 건너뛰어, 피드는 옛 문장인데 Qdrant 에는 실제로 써진 새 문장(지운 이름 포함)이 굳는다. 비워 두면 다음
+     * 사이클은 반드시 다시 쓴다(upsert·update_vectors 는 멱등). 쓰기가 성공하면 {@link #markTextIndexed} 가 다시 채운다.
+     * <p>포인트 존재 판단(text_hash ∨ image_indexed_at)에서 text 쪽이 빠지지만 이미지 벡터가 있으면 여전히 "있음" 이라
+     * update_vectors 로 간다(이미지 벡터 보존). 이미지가 없으면 upsert — 그 포인트에는 text 벡터뿐이다. profile version·model 은 그대로.
+     *
+     * @param expectedGeneration 쓰려는 문장 입력의 세대 — 그 사이 태그가 바뀌었으면(이미 비워져 있다) 건드리지 않는다
+     * @return 비웠으면 true, hash 가 이미 없거나·세대가 다르거나·행이 없으면 false
+     */
+    boolean invalidateTextBeforeWrite(String eventId, long expectedGeneration);
+
+    /**
      * 이미지 벡터를 Qdrant 에 쓴 뒤 호출. 실패 상태를 지운다. 이벤트가 사라졌으면 false.
      *
      * @param keyframeAt 이 벡터를 만든 대표 프레임의 판({@link Task#keyframeAt()}). null 이면 지금 clips 의 값
@@ -141,15 +152,10 @@ public interface EventIndexStore {
      * @param error         상태 코드·예외 클래스명만 (응답 본문 금지 — 위 계약). 제어 문자는 지우고 길이는 자른다
      * @param nextAttemptAt      이 시각 전에는 {@link #due} 에 나오지 않는다 (null 불가)
      * @param expectedGeneration 실패한 문장 입력의 {@link Task#textGeneration()} — 그 사이 태그가 바뀌었으면 기록하지 않는다
-     *                           ({@link #ANY_GENERATION} = guard 없음)
      * @return 기록했으면 true, 이벤트가 없거나 세대가 달라 건너뛰었으면 false
      */
     boolean recordFailure(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
 
-    /** 세대 guard 없이 — 테스트·호환용. */
-    default boolean recordFailure(String eventId, String error, Instant nextAttemptAt) {
-        return recordFailure(eventId, error, nextAttemptAt, ANY_GENERATION);
-    }
 
     /**
      * <b>image 작업</b>의 실패 기록: image_attempts 1 증가, 다음 시도 시각, 오류 요약. text 상태는 건드리지 않는다.
@@ -205,10 +211,6 @@ public interface EventIndexStore {
      */
     boolean giveUpText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
 
-    /** 세대 guard 없이 — 테스트·호환용. */
-    default boolean giveUpText(String eventId, String error, Instant nextAttemptAt) {
-        return giveUpText(eventId, error, nextAttemptAt, ANY_GENERATION);
-    }
 
     /**
      * text 작업을 attempts 를 올리지 않고 미룬다(다음 시도 시각·오류만) — 포기하면서 옛 벡터를 지우려다 Qdrant 가 요청을 거부했을 때:
@@ -219,10 +221,6 @@ public interface EventIndexStore {
      */
     boolean postponeText(String eventId, String error, Instant nextAttemptAt, long expectedGeneration);
 
-    /** 세대 guard 없이 — 테스트·호환용. */
-    default boolean postponeText(String eventId, String error, Instant nextAttemptAt) {
-        return postponeText(eventId, error, nextAttemptAt, ANY_GENERATION);
-    }
 
     /**
      * Qdrant 에 포인트가 없다고 확인됐을 때: text·image 의 인덱싱 기록과 실패 상태(image skip 포함)를 함께 비운다 → 다음 {@link #due} 에서

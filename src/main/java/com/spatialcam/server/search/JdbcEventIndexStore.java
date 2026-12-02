@@ -162,10 +162,15 @@ public class JdbcEventIndexStore implements EventIndexStore {
      * text 실패 기록 3종(FAILURE·GIVE_UP_TEXT·POSTPONE_TEXT)의 세대 guard(6-3 D 검토 S-2): 그 실패를 낸 문장의 세대일 때만 기록한다 —
      * 실패를 처리하는 사이 태그가 바뀌었으면 옛 문장의 실패가 새 문장의 attempts·backoff 를 덮지 않게(0행 → false). 행이 없으면
      * 세대 0 이므로 기대 세대가 0 일 때만 insert 가 의미가 있다(그 사이 태그 수정이 행을 만들었으면 conflict → guard 에서 걸린다).
-     * {@link #ANY_GENERATION} 이면 guard 없음(테스트·호환용 오버로드).
+     * guard 를 끄는 값은 없다(재검토 N-1) — 워커는 항상 실패한 문장의 세대를 넘긴다.
      */
-    private static final String TEXT_GENERATION_GUARD =
-            " where cast(:generation as bigint) < 0 or event_index.text_generation = cast(:generation as bigint)";
+    private static final String TEXT_GENERATION_GUARD = " where event_index.text_generation = :generation";
+
+    /** {@link EventIndexStore#invalidateTextBeforeWrite} — hash 가 있을 때만(없으면 할 일 없음), 같은 세대일 때만. */
+    private static final String INVALIDATE_TEXT = """
+            update event_index set text_indexed_at = null, text_hash = null
+            where event_id = :eventId and text_generation = :generation and text_hash is not null
+            """;
 
     private static final String FAILURE = """
             insert into event_index (event_id, attempts, next_attempt_at, last_error)
@@ -325,6 +330,12 @@ public class JdbcEventIndexStore implements EventIndexStore {
                 .param("source", keyframeAt == null ? null : timestamp(keyframeAt), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("reason", sanitize(Objects.requireNonNull(reason, "reason")), Types.VARCHAR)
                 .update() == 1;
+    }
+
+    @Override
+    public boolean invalidateTextBeforeWrite(String eventId, long expectedGeneration) {
+        return jdbc.sql(INVALIDATE_TEXT).param("eventId", Objects.requireNonNull(eventId, "eventId"))
+                .param("generation", expectedGeneration).update() == 1;
     }
 
     @Override

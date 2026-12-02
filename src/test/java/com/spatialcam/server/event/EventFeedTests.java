@@ -440,6 +440,15 @@ class EventFeedTests {
                 Map.of("text", Map.of("nested", "x")), Map.of("text", List.of("a")))) {
             assertThat(patchBody(alice, fall, body).getStatusCode().value()).as("body %s", body).isEqualTo(400);
         }
+        // 깨진 JSON·배열 본문도 같은 ProblemDetail 400(재검토 N-3) — 상세에 입력 조각이 없다
+        for (String raw : new String[] {"{\"text\": \"비밀문장", "[\"비밀문장\"]"}) {
+            ResponseEntity<Map> res = http.patch().uri("/api/events/" + fall + "/tag")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).contentType(MediaType.APPLICATION_JSON)
+                    .body(raw).retrieve().toEntity(Map.class);
+            assertThat(res.getStatusCode().value()).as("raw %s", raw).isEqualTo(400);
+            assertThat(res.getBody()).containsEntry("status", 400).containsKey("detail");
+            assertThat(String.valueOf(res.getBody())).doesNotContain("비밀문장");
+        }
         assertThat(itemOf(alice, fall)).containsEntry("description", "지키고 싶은 설명");   // 그대로
 
         assertThat(patchTag(alice, fall, null).getStatusCode().value()).isEqualTo(200);    // 명시적 null 만 되돌린다

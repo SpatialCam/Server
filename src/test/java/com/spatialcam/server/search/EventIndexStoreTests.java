@@ -205,6 +205,37 @@ class EventIndexStoreTests {
         assertThat(row("e-1")).containsEntry("attempts", 2).containsEntry("text_model", null);
     }
 
+    /**
+     * 재검토 SF-1: 쓰기 전 무효화 — 같은 세대·hash 있음일 때만 indexed_at·hash 를 비운다(CHECK 유지, profile version·model 그대로).
+     * 이미지가 있으면 포인트는 계속 "있음"(update_vectors), 없으면 upsert. 그 사이 태그 수정이 있었으면 건드리지 않는다.
+     */
+    @Test
+    void invalidatingBeforeAWriteClearsTheHashOfThatGenerationOnly() {
+        event("e-1", 2, T0.minusSeconds(10));
+        store.markTextIndexed("e-1", "hash-1", 4, "e5-small", 0, T0);
+        assertThat(store.invalidateTextBeforeWrite("e-1", 1)).isFalse();      // 다른 세대
+        assertThat(row("e-1")).containsEntry("text_hash", "hash-1");
+
+        assertThat(store.invalidateTextBeforeWrite("e-1", 0)).isTrue();
+        assertThat(row("e-1")).containsEntry("text_hash", null).containsEntry("text_indexed_at", null)
+                .containsEntry("text_profile_version", 4L).containsEntry("text_model", "e5-small")
+                .containsEntry("text_generation", 0L);
+        Task task = due(T0, 10).get(0);
+        assertThat(task.needsText()).isTrue();
+        assertThat(task.pointExists()).isFalse();                               // text 뿐인 포인트 → upsert
+        assertThat(store.invalidateTextBeforeWrite("e-1", 0)).isFalse();      // 이미 비어 있음
+        assertThat(store.invalidateTextBeforeWrite("no-row", 0)).isFalse();
+
+        event("e-2", 2, T0.minusSeconds(20));
+        clip("e-2", "keyframes/e-2.jpg");
+        store.markTextIndexed("e-2", "hash-2", 0, "e5-small", 0, T0);
+        store.markImageIndexed("e-2", "clip", T0);
+        assertThat(store.invalidateTextBeforeWrite("e-2", 0)).isTrue();
+        Task withImage = due(T0, 10).stream().filter(t -> t.eventId().equals("e-2")).findFirst().orElseThrow();
+        assertThat(withImage.pointExists()).isTrue();                           // 이미지 벡터 → update_vectors(frame 보존)
+        assertThat(withImage.needsImage()).isFalse();
+    }
+
     /** 리뷰 #2: 렌더링 중 태그가 고쳐지면 워커의 옛 결과가 "인덱싱됨" 으로 덮지 못한다. */
     @Test
     void staleRenderCannotOverwriteATagEditMadeMeanwhile() {
@@ -243,7 +274,7 @@ class EventIndexStoreTests {
         event("e-1", 2, T0.minusSeconds(10));
         Instant retry = T0.plus(Duration.ofSeconds(30));
 
-        assertThat(store.recordFailure("e-1", "EmbeddingUnavailable 503", retry)).isTrue();   // 행이 없어도 만든다
+        assertThat(recordFailure("e-1", "EmbeddingUnavailable 503", retry)).isTrue();   // 행이 없어도 만든다
 
         assertThat(due(T0, 10)).isEmpty();                                   // backoff 중
         assertThat(due(retry.minusMillis(1), 10)).isEmpty();
@@ -251,7 +282,7 @@ class EventIndexStoreTests {
         assertThat(again.attempts()).isEqualTo(1);
         assertThat(again.needsText()).isTrue();
 
-        store.recordFailure("e-1", "ResourceAccessException", retry.plusSeconds(60));
+        recordFailure("e-1", "ResourceAccessException", retry.plusSeconds(60));
         assertThat(row("e-1")).containsEntry("attempts", 2).containsEntry("last_error", "ResourceAccessException");
 
         store.markTextIndexed("e-1", "hash-1", 0, "e5-small", 0, retry.plusSeconds(60));
@@ -300,7 +331,7 @@ class EventIndexStoreTests {
         // 반대: 텍스트 backoff 중에도 이미지는 할 일
         event("e-2", 2, T0.minusSeconds(20));
         clip("e-2", "keyframes/e-2.jpg");
-        store.recordFailure("e-2", "embedding 422", T0.plusSeconds(600));
+        recordFailure("e-2", "embedding 422", T0.plusSeconds(600));
         Task e2 = due(T0, 10).stream().filter(x -> x.eventId().equals("e-2")).findFirst().orElseThrow();
         assertThat(e2.needsText()).isFalse();
         assertThat(e2.needsImage()).isTrue();
@@ -310,7 +341,7 @@ class EventIndexStoreTests {
     void eachSuccessClearsOnlyItsOwnFailureState() {
         event("e-1", 2, T0.minusSeconds(10));
         clip("e-1", "keyframes/e-1.jpg");
-        store.recordFailure("e-1", "text 422", T0.plusSeconds(60));
+        recordFailure("e-1", "text 422", T0.plusSeconds(60));
         store.recordImageFailure("e-1", "image 422", T0.plusSeconds(60));
 
         store.markImageIndexed("e-1", "clip-ko", T0);
@@ -438,26 +469,26 @@ class EventIndexStoreTests {
         store.markTextIndexed("e-1", "h", 3, "m", 0, T0);
         store.markImageIndexed("e-1", "clip", T0);
         for (int i = 0; i < 4; i++) {
-            store.recordFailure("e-1", "x", T0);
+            recordFailure("e-1", "x", T0);
         }
 
-        assertThat(store.giveUpText("e-1", "embedding 422", T0.plusSeconds(60))).isTrue();
+        assertThat(giveUpText("e-1", "embedding 422", T0.plusSeconds(60))).isTrue();
 
         assertThat(row("e-1")).containsEntry("text_hash", null).containsEntry("text_indexed_at", null)
                 .containsEntry("text_render_version", null).containsEntry("text_model", null)
                 .containsEntry("attempts", 5).containsEntry("last_error", "embedding 422");
         assertThat(row("e-1").get("image_indexed_at")).isNotNull();
         assertThat(due(T0.plusSeconds(3600), 10)).isEmpty();                         // 포기 유지, 이미지는 끝남
-        assertThat(store.giveUpText("no-row", "x", T0)).isFalse();
+        assertThat(giveUpText("no-row", "x", T0)).isFalse();
     }
 
     /** 미루기는 attempts 를 올리지 않고 다음 시도 시각만. */
     @Test
     void postponingTextKeepsTheAttemptCount() {
         event("e-1", 2, T0.minusSeconds(10));
-        store.recordFailure("e-1", "x", T0);
+        recordFailure("e-1", "x", T0);
 
-        assertThat(store.postponeText("e-1", "drop failed", T0.plusSeconds(60))).isTrue();
+        assertThat(postponeText("e-1", "drop failed", T0.plusSeconds(60))).isTrue();
 
         assertThat(row("e-1")).containsEntry("attempts", 1).containsEntry("last_error", "drop failed");
         assertThat(due(T0.plusSeconds(59), 10)).isEmpty();
@@ -501,7 +532,7 @@ class EventIndexStoreTests {
         store.markTextIndexed("e-1", "hash-1", 3, "e5-small", 0, T0);
         store.markImageIndexed("e-1", "clip-ko", T0);
         tagEdited("e-1");
-        store.recordFailure("e-1", "QdrantNotFound 404", T0.plusSeconds(600));
+        recordFailure("e-1", "QdrantNotFound 404", T0.plusSeconds(600));
         store.recordImageFailure("e-1", "QdrantNotFound 404", T0.plusSeconds(600));
 
         assertThat(store.resetPoint("e-1")).isTrue();
@@ -535,7 +566,7 @@ class EventIndexStoreTests {
     void writesForAVanishedEventAreNoOps() {
         assertThat(store.markTextIndexed("gone", "h", 0, "m", 0, T0)).isFalse();
         assertThat(store.markImageIndexed("gone", "m", T0)).isFalse();
-        assertThat(store.recordFailure("gone", "x", T0)).isFalse();
+        assertThat(recordFailure("gone", "x", T0)).isFalse();
         assertThat(count()).isZero();
     }
 
@@ -544,10 +575,10 @@ class EventIndexStoreTests {
     void errorsAreStrippedOfControlCharactersAndTruncated() {
         event("e-1", 2, T0.minusSeconds(10));
 
-        assertThat(store.recordFailure("e-1", "Bad\u0000Request\n422\tx", T0)).isTrue();
+        assertThat(recordFailure("e-1", "Bad\u0000Request\n422\tx", T0)).isTrue();
         assertThat(row("e-1")).containsEntry("last_error", "Bad Request 422 x");
 
-        store.recordFailure("e-1", "x".repeat(5000), T0);
+        recordFailure("e-1", "x".repeat(5000), T0);
         assertThat((String) row("e-1").get("last_error")).hasSize(JdbcEventIndexStore.MAX_ERROR_LENGTH);
 
         // 자르는 자리가 surrogate pair 한가운데면 반쪽을 남기지 않는다
@@ -559,7 +590,7 @@ class EventIndexStoreTests {
     void failureNeedsANextAttemptTime() {
         event("e-1", 2, T0.minusSeconds(10));
 
-        assertThatThrownBy(() -> store.recordFailure("e-1", "x", null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> recordFailure("e-1", "x", null)).isInstanceOf(NullPointerException.class);
         assertThat(count()).isZero();
     }
 
@@ -568,11 +599,11 @@ class EventIndexStoreTests {
     void eventsThatReachedTheAttemptCapAreGivenUpUntilReset() {
         event("e-1", 2, T0.minusSeconds(10));
         for (int i = 0; i < 4; i++) {
-            store.recordFailure("e-1", "embedding embed-text failed: HTTP 422", T0);
+            recordFailure("e-1", "embedding embed-text failed: HTTP 422", T0);
         }
         assertThat(store.due(T0, 10, 5, true)).extracting(Task::attempts).containsExactly(4);   // 아직 4번
 
-        store.recordFailure("e-1", "embedding embed-text failed: HTTP 422", T0);
+        recordFailure("e-1", "embedding embed-text failed: HTTP 422", T0);
         assertThat(store.due(T0, 10, 5, true)).isEmpty();                                       // 5번 → 포기
         assertThat(store.due(T0, 10, 6, true)).hasSize(1);                                      // 상한은 설정값
 
@@ -580,7 +611,7 @@ class EventIndexStoreTests {
         assertThat(store.due(T0, 10, 5, true)).extracting(Task::attempts).containsExactly(0);
 
         for (int i = 0; i < 5; i++) {
-            store.recordFailure("e-1", "x", T0);
+            recordFailure("e-1", "x", T0);
         }
         tagEdited("e-1");                                                                       // 복구 경로 2 (6-3 계약)
         assertThat(store.due(T0, 10, 5, true)).extracting(Task::attempts).containsExactly(0);
@@ -609,7 +640,7 @@ class EventIndexStoreTests {
         store.markImageIndexed("e-1", "c", T0);
         tagEdited("e-1");
         for (int i = 0; i < 5; i++) {
-            store.recordFailure("e-2", "x", T0.plusSeconds(600));
+            recordFailure("e-2", "x", T0.plusSeconds(600));
         }
         store.markImageSkipped("e-1", "decode-failed");
 
@@ -666,6 +697,25 @@ class EventIndexStoreTests {
     /** 6-3 태그 수정(포트 계약): 실제 구현 — text 무효화(hash 포함) + 세대 +1 + 실패 초기화, 행이 없으면 세대 1 로 만든다. */
     private void tagEdited(String eventId) {
         store.tagEdited(eventId);
+    }
+
+    // 세대 guard 를 따로 보지 않는 테스트용: 지금 세대(행이 없으면 0)를 넘긴다. 운영 인터페이스에는 guard 없는 오버로드가 없다(재검토 N-1)
+
+    private boolean recordFailure(String eventId, String error, Instant next) {
+        return store.recordFailure(eventId, error, next, generation(eventId));
+    }
+
+    private boolean giveUpText(String eventId, String error, Instant next) {
+        return store.giveUpText(eventId, error, next, generation(eventId));
+    }
+
+    private boolean postponeText(String eventId, String error, Instant next) {
+        return store.postponeText(eventId, error, next, generation(eventId));
+    }
+
+    private long generation(String eventId) {
+        return db.sql("select coalesce(max(text_generation), 0) from event_index where event_id = :id")
+                .param("id", eventId).query(Long.class).single();
     }
 
     private void event(String id, int type, Instant wallTime) {

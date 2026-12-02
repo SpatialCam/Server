@@ -232,6 +232,69 @@ class IndexingWorkerTests {
         assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
     }
 
+    /**
+     * 재검토 SF-1(6-3 C 부터 있던 ABA 의 프로필 경로): 이름 변경으로 다시 쓴 문장이 Qdrant 에 적용됐는데 응답이 유실되고(워커 쉼),
+     * 그 뒤 이름을 되돌리면 다시 렌더링한 문장이 옛 hash 와 같다. 쓰기 전에 hash 를 비워 두었으므로 건너뛰지 않고 옛 문장으로 다시 써서
+     * 수렴한다(피드와 벡터가 같은 문장).
+     */
+    @Test
+    void aWriteWhoseResultWasLostIsRedoneEvenIfTheSentenceGoesBack() {
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        worker.cycle();
+        float[] original = qdrant.retrieve(fall).orElseThrow().vectors().get("text");
+        Object originalHash = ledgerRow(fall).get("text_hash");
+
+        rename(mom, "할머니");
+        qdrant.afterWrite = id -> {
+            qdrant.afterWrite = null;
+            throw io();                                                          // 적용됐는데 응답 유실
+        };
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isNotEqualTo(original);   // "할머니" 문장
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("text_indexed_at", null);
+
+        rename(mom, "엄마");                                                    // 되돌림 → 렌더링은 옛 hash 와 같다
+        clock.advance(Duration.ofMinutes(11));
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+        assertThat(qdrant.retrieve(fall).orElseThrow().vectors().get("text")).isEqualTo(original);
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", originalHash);
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);
+    }
+
+    /**
+     * SF-1 확인 요청: 무효화 직후(Qdrant 쓰기 전) 멈춰도 이미지 벡터가 있는 포인트는 image_indexed_at 으로 계속 "있음" 이라 다음
+     * 사이클이 update_vectors 로 간다 — upsert 로 frame 벡터를 지우지 않는다.
+     */
+    @Test
+    void anInvalidatedTextOnAPointWithImagesIsRewrittenWithoutLosingThem() throws IOException {
+        worker = imageWorker(true, 8);
+        String mom = profile("엄마");
+        String fall = save(fall(mom));
+        keyframe(fall, jpeg(640, 360));
+        worker.cycle();
+        float[] frame = qdrant.retrieve(fall).orElseThrow().vectors().get("frame");
+        assertThat(frame).isNotNull();
+
+        rename(mom, "할머니");
+        qdrant.beforeWrite = id -> {
+            throw new RagDependencyException("qdrant", "points", 503);         // 무효화 뒤, 쓰기 전에 멈춤
+        };
+        assertThat(worker.cycle()).isEqualTo(Cycle.DEPENDENCY_DOWN);
+        qdrant.beforeWrite = null;
+        assertThat(ledgerRow(fall)).containsEntry("text_hash", null).containsEntry("text_indexed_at", null);
+        assertThat(ledgerRow(fall).get("image_indexed_at")).isNotNull();
+        assertThat(ledger.due(clock.instant(), 10, 10, 5, true)).singleElement()
+                .satisfies(task -> assertThat(task.pointExists()).isTrue());
+
+        clock.advance(Duration.ofMinutes(11));
+        worker.cycle();
+        Map<String, float[]> vectors = qdrant.retrieve(fall).orElseThrow().vectors();
+        assertThat(vectors).containsKeys("text", "frame");
+        assertThat(vectors.get("frame")).isEqualTo(frame);
+        assertThat(ledgerRow(fall).get("text_indexed_at")).isNotNull();
+    }
+
     private void setOverride(String eventId, String text) {
         db.sql("""
                         insert into event_tag_overrides (event_id, text) values (:id, :text)
@@ -1761,7 +1824,6 @@ class IndexingWorkerTests {
         return out.toByteArray();
     }
 
-    /** 6-3 태그 수정 계약(포트 javadoc). */
     /** 6-3 태그 수정의 장부 쓰기(요청 트랜잭션에서 하는 것) — 실제 구현을 추적 없이 부른다(워커 호출 수·스레드 계측에 안 섞이게). */
     private void tagEdited(String eventId) {
         new JdbcEventIndexStore(db).tagEdited(eventId);
@@ -1865,6 +1927,11 @@ class IndexingWorkerTests {
         @Override
         public boolean markImageIndexed(String eventId, String imageModel, Instant keyframeAt, Instant at) {
             return t.around(() -> d.markImageIndexed(eventId, imageModel, keyframeAt, at));
+        }
+
+        @Override
+        public boolean invalidateTextBeforeWrite(String eventId, long expectedGeneration) {
+            return t.around(() -> d.invalidateTextBeforeWrite(eventId, expectedGeneration));
         }
 
         @Override
@@ -2069,6 +2136,8 @@ class IndexingWorkerTests {
         volatile RagDependencyException failAll;
         final Map<String, RagDependencyException> failFor = new ConcurrentHashMap<>();
         volatile Consumer<String> beforeWrite;
+        /** 쓰기가 Qdrant 에 적용된 <b>뒤</b>에 부른다 — 예외를 던지면 "적용됐는데 응답 유실(timeout)" 흉내(재검토 SF-1). */
+        volatile Consumer<String> afterWrite;
         /** frame 벡터가 든 쓰기만 이 예외로 거부(이미지 벡터 거부 흉내 — S8). */
         volatile RagDependencyException failWithImage;
 
@@ -2082,6 +2151,13 @@ class IndexingWorkerTests {
             RagDependencyException e = failWithImage;
             if (e != null && vectors.containsKey(FRAME)) {
                 throw e;
+            }
+        }
+
+        private void after(String eventId) {
+            Consumer<String> hook = afterWrite;
+            if (hook != null) {
+                hook.accept(eventId);
             }
         }
 
@@ -2105,6 +2181,7 @@ class IndexingWorkerTests {
                 inject(point.eventId());
                 rejectImage(vectors);
                 delegate.upsert(point, vectors);
+                after(point.eventId());
             });
         }
 
@@ -2114,6 +2191,7 @@ class IndexingWorkerTests {
                 inject(eventId);
                 rejectImage(vectors);
                 delegate.updateVectors(eventId, vectors);
+                after(eventId);
             });
         }
 

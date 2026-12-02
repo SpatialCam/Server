@@ -745,6 +745,11 @@ public class IndexingWorker implements SmartLifecycle {
             if (image != null) {
                 named.putAll(image);
             }
+            if (t != null && task.textHash() != null) {
+                // 쓰기 전에 옛 hash 를 비운다(SF-1): 쓰기 결과가 불확실해져도 다음 사이클이 "같은 문장" 으로 건너뛰지 못하게.
+                // DB 오류면 쓰기 전에 사이클 전체가 쉰다(장부와 Qdrant 가 어긋나지 않음)
+                ledger.invalidateTextBeforeWrite(task.eventId(), task.textGeneration());
+            }
             try {
                 put(task, named);
                 outcomes.succeeded();
