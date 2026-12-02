@@ -38,6 +38,7 @@ out/
 
 ### RAG evaluation output (event descriptions may contain registered names) ###
 eval/rag/results/
+eval/load/results/
 # 평가 자격 증명 파일·로컬 결과(eval/rag/README) — 레포에 들어가지 않게
 .local/
 __pycache__/
