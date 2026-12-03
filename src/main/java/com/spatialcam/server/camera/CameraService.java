@@ -44,6 +44,12 @@ public class CameraService {
     /** 18바이트 = base64url 24자 (≈144 bit). 사람이 스티커를 보고 입력하는 값이라 길이와 강도의 타협. */
     static final int SECRET_BYTES = 18;
     static final String CLAIM_FAILED = "invalid camera id or device secret";
+    /**
+     * 겹침 거부 문구 — 겹친 상대 id 를 싣지 않는다. 출고는 운영자 전용이라 존재를 숨길 상대가 없지만(중복 409 와 같은 판단),
+     * 응답·로그가 다른 집 카메라 id 를 되풀이하지 않게 둔다.
+     */
+    static final String OVERLAP_DETAIL = "cameraId must not extend, or be extended by, an existing camera id at a '-' "
+            + "boundary (edge event ids are \"<camera_id>-...\"); choose another id";
 
     private final CameraStore store;
     private final UserStore users;
@@ -72,7 +78,8 @@ public class CameraService {
      * 출고: camera 행 생성 + 기기 비밀번호 발급. 운영자 전용(SecurityConfig).
      *
      * @throws InvalidRequestException camera_id 형식 (→ 400)
-     * @throws ConflictException       이미 출고된 camera_id (→ 409 — 운영자에게는 존재를 숨길 이유가 없다)
+     * @throws ConflictException       이미 출고된 camera_id, 또는 기존 id 와 '-' 경계 접두어 관계(cam-1 ↔ cam-1-2, 양방향 — 엣지
+     *                                 event_id 접두어 검사가 두 기기를 가를 수 없다) (→ 409 — 운영자에게는 존재를 숨길 이유가 없다)
      */
     public Provisioned provision(String cameraId) {
         if (cameraId == null || !CAMERA_ID.matcher(cameraId).matches()) {
@@ -81,8 +88,13 @@ public class CameraService {
         byte[] bytes = new byte[SECRET_BYTES];
         random.nextBytes(bytes);
         String secret = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        if (!store.insertIfAbsent(cameraId, passwordEncoder.encode(secret))) {
-            throw new ConflictException("camera already provisioned: " + cameraId);
+        switch (store.provision(cameraId, passwordEncoder.encode(secret))) {
+            case DUPLICATE -> throw new ConflictException("camera already provisioned: " + cameraId);
+            case OVERLAPS -> {
+                log.info("camera provision refused (overlaps an existing id at '-') camera='{}'", cameraId);
+                throw new ConflictException(OVERLAP_DETAIL);
+            }
+            case CREATED -> { }
         }
         log.info("camera provisioned camera='{}'", cameraId);   // 기기 비밀번호는 로그에 남기지 않는다
         return new Provisioned(cameraId, secret);

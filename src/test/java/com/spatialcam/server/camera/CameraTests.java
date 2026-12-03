@@ -9,6 +9,9 @@ import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -31,6 +34,7 @@ import com.spatialcam.server.TestcontainersConfiguration;
         "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY="
 })
 @Import(TestcontainersConfiguration.class)
+@ExtendWith(OutputCaptureExtension.class)
 class CameraTests {
 
     static final String ADMIN_PASSWORD = "camera-test-admin-pw";
@@ -42,6 +46,9 @@ class CameraTests {
 
     @Autowired
     JdbcClient jdbc;
+
+    @Autowired
+    CameraIdOverlapCheck overlapCheck;
 
     private RestClient http;
     private String admin;
@@ -168,6 +175,113 @@ class CameraTests {
         assertThat(claim(admin, camera, secret).getStatusCode().value()).isEqualTo(403);
         assertThat(http.get().uri("/api/cameras").header(HttpHeaders.AUTHORIZATION, "Bearer " + admin)
                 .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(403);
+    }
+
+    // ---------------------------------------------------------------- '-' 경계로 겹치는 id (검토 S1, event_id 접두어 검사)
+
+    /** 양방향: 새 id 가 기존 id 아래("기존-…")든 위(기존이 "새-…")든 409, 상대 id 를 응답에 싣지 않고 행도 만들지 않는다. */
+    @Test
+    void anIdOverlappingAnExistingOneAtADashIsRefusedBothWays() {
+        String parent = nestBase();
+        secretOf(provision(admin, parent));
+        assertOverlapRefused(parent + "-2", parent);
+        assertOverlapRefused(parent + "-2-x", parent);
+
+        String child = nestBase() + "-1-2";
+        secretOf(provision(admin, child));
+        String shorter = child.substring(0, child.length() - 2);               // "<base>-1" 은 "<base>-1-2" 의 위
+        assertOverlapRefused(shorter, child);
+        assertOverlapRefused(child.substring(0, child.indexOf('-')), child);    // "<base>" 도 위
+    }
+
+    /** 주인이 누구든(주인 없음 / 다른 사용자 / 같은 사용자 계정으로 claim 된 카메라) 같은 409 — 주인 여부가 응답을 바꾸지 않는다. */
+    @Test
+    void overlapIsRefusedWhoeverOwnsTheExistingCamera() {
+        String a = newUser();
+        String b = newUser();
+        String owned = nestBase();
+        claimOk(a, owned, secretOf(provision(admin, owned)));
+        String other = nestBase();
+        claimOk(b, other, secretOf(provision(admin, other)));
+        String unclaimed = nestBase();
+        secretOf(provision(admin, unclaimed));
+
+        for (String existing : List.of(owned, other, unclaimed)) {
+            assertOverlapRefused(existing + "-9", existing);
+        }
+        assertThat(cameraIds(a)).containsExactly(owned);                        // 기존 카메라는 그대로
+        assertThat(cameraIds(b)).containsExactly(other);
+    }
+
+    /** 겹치지 않는 비슷한 id 는 허용: 구분자 '-' 가 경계에 없으면 접두어 검사가 가를 수 있다. 대소문자는 구분(접두어 검사와 같다). */
+    @Test
+    void similarIdsWithoutADashBoundaryAreAllowed() {
+        String base = nestBase();
+        secretOf(provision(admin, base));
+        for (String id : List.of(base + "0", base + "_2", base + ".2", base + ":2", base.toUpperCase() + "-2")) {
+            assertThat(provision(admin, id).getStatusCode().value()).as(id).isEqualTo(201);
+        }
+        String cam1 = nestBase() + "-1";
+        secretOf(provision(admin, cam1));
+        assertThat(provision(admin, cam1 + "0").getStatusCode().value()).isEqualTo(201);   // cam-1 과 cam-10
+    }
+
+    /**
+     * 동시 출고: 겹치는 두 id 를 여러 번 동시에 보내도 둘 다 만들어지는 일이 없다(advisory lock 직렬화). 한계(정직하게): 요청이
+     * 실제로 겹친다는 보장은 없다 — 보장은 잠금이 하고 이 테스트는 회귀 방지.
+     */
+    @Test
+    void concurrentOverlappingProvisionsNeverBothSucceed() throws Exception {
+        for (int round = 0; round < 10; round++) {
+            String base = nestBase();
+            List<String> ids = List.of(base, base + "-1", base + "-1-2", base + "-3");
+            List<CompletableFuture<Integer>> calls = ids.stream()
+                    .map(id -> CompletableFuture.supplyAsync(() -> provision(admin, id).getStatusCode().value()))
+                    .toList();
+            List<Integer> codes = new java.util.ArrayList<>();
+            for (CompletableFuture<Integer> c : calls) {
+                codes.add(c.get(30, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            assertThat(codes).as("round " + round).allMatch(c -> c == 201 || c == 409).contains(201);
+            List<String> created = jdbc.sql("select camera_id from cameras where camera_id = :b or camera_id like :p")
+                    .param("b", base).param("p", base + "-%").query(String.class).list();
+            assertThat(created).as("round " + round).hasSize((int) codes.stream().filter(c -> c == 201).count());
+            for (String x : created) {
+                for (String y : created) {
+                    assertThat(y.startsWith(x + "-")).as(x + " / " + y).isFalse();
+                }
+            }
+        }
+    }
+
+    /** 이 검사 이전에 저장된 겹치는 쌍은 기동 시 경고(마이그레이션으로 거부하지 않는다). */
+    @Test
+    void existingOverlappingPairsAreWarnedAboutAtStartup(CapturedOutput output) {
+        String parent = nestBase();
+        jdbc.sql("insert into cameras (camera_id, secret_hash) values (:a, 'x'), (:b, 'x')")
+                .param("a", parent).param("b", parent + "-2").update();          // 검사 이전 출고를 흉내
+
+        overlapCheck.warnAboutOverlappingIds();
+
+        assertThat(output.getOut()).contains("'" + parent + "' is a prefix of '" + parent + "-2'");
+    }
+
+    private void assertOverlapRefused(String id, String existing) {
+        ResponseEntity<Map> res = provision(admin, id);
+        assertThat(res.getStatusCode().value()).as(id).isEqualTo(409);
+        assertThat((String) res.getBody().get("detail")).as(id).isEqualTo(CameraService.OVERLAP_DETAIL)
+                .doesNotContain(existing);
+        assertThat(jdbc.sql("select count(*) from cameras where camera_id = :c").param("c", id)
+                .query(Integer.class).single()).as(id).isZero();
+    }
+
+    private void claimOk(String token, String cameraId, String secret) {
+        assertThat(claim(token, cameraId, secret).getStatusCode().value()).isEqualTo(201);
+    }
+
+    /** 다른 테스트의 "cam-…" 과 겹치지 않는 고유 바탕 id(구분자 없음). */
+    private static String nestBase() {
+        return "nest" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     }
 
     // ---------------------------------------------------------------- helpers

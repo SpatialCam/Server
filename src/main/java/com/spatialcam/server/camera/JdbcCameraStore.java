@@ -13,6 +13,7 @@ import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.spatialcam.server.auth.CameraCredentials;
 import com.spatialcam.server.device.DeviceCredentialStore;
@@ -28,15 +29,53 @@ public class JdbcCameraStore implements CameraStore, CameraCredentials, DeviceCr
 
     private final JdbcClient jdbc;
 
+    /** 출고 직렬화 advisory lock 네임스페이스("SC" + 2 — EventTagService.NAME_ERASURE_LOCK 이 + 1). */
+    static final int PROVISION_LOCK = 0x5343_0002;
+
+    /**
+     * '-' 경계 접두어 관계(양방향). starts_with = 대소문자·바이트 그대로 비교 — LIKE 는 id 에 허용된 '_' 가 와일드카드라 쓰지 않는다.
+     */
+    private static final String OVERLAPS = """
+            select exists(select 1 from cameras
+                          where starts_with(:cameraId, camera_id || '-') or starts_with(camera_id, :cameraId || '-'))
+            """;
+
+    /**
+     * 겹침은 두 행 사이의 조건이라 유니크 제약으로 막을 수 없고, 검사 → insert 사이에 다른 출고가 끼면(READ COMMITTED 의 각자
+     * 스냅샷) "cam-1" 과 "cam-1-2" 가 동시에 들어간다. 그래서 출고 전체를 트랜잭션 advisory lock 하나로 직렬화한다: 잠금을 얻은
+     * 뒤의 검사 문장은 새 스냅샷이라 먼저 끝난 출고(커밋됨)를 본다. 출고는 운영자가 가끔 하는 일이라 전역 잠금 비용이 없다.
+     * cameras 에 행을 만드는 다른 경로는 없다(claim·인증은 기존 행만 읽고 고친다). bcrypt 는 호출자가 잠금 밖에서 한다.
+     */
     @Override
-    public boolean insertIfAbsent(String cameraId, String secretHash) {
-        return jdbc.sql("""
-                        insert into cameras (camera_id, secret_hash) values (:cameraId, :secretHash)
-                        on conflict (camera_id) do nothing
-                        """)
+    @Transactional
+    public Provision provision(String cameraId, String secretHash) {
+        jdbc.sql("select pg_advisory_xact_lock(:ns, 0)").param("ns", PROVISION_LOCK).query().singleRow();
+        if (jdbc.sql("select exists(select 1 from cameras where camera_id = :cameraId)")
+                .param("cameraId", cameraId).query(Boolean.class).single()) {
+            return Provision.DUPLICATE;
+        }
+        if (jdbc.sql(OVERLAPS).param("cameraId", cameraId).query(Boolean.class).single()) {
+            return Provision.OVERLAPS;
+        }
+        jdbc.sql("insert into cameras (camera_id, secret_hash) values (:cameraId, :secretHash)")
                 .param("cameraId", cameraId)
                 .param("secretHash", secretHash)
-                .update() == 1;
+                .update();
+        return Provision.CREATED;
+    }
+
+    /** 자기 조인 — 카메라 수(가정 단위 수십~수천)에서만 쓰는 기동 1회 점검이라 인덱스를 두지 않는다. */
+    @Override
+    public List<String[]> overlappingPairs(int limit) {
+        return jdbc.sql("""
+                        select a.camera_id as parent, b.camera_id as child
+                        from cameras a join cameras b on starts_with(b.camera_id, a.camera_id || '-')
+                        order by a.camera_id, b.camera_id
+                        limit :limit
+                        """)
+                .param("limit", limit)
+                .query((rs, n) -> new String[] {rs.getString("parent"), rs.getString("child")})
+                .list();
     }
 
     @Override
