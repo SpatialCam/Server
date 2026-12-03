@@ -18,9 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.ApplicationContext;
-import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
@@ -74,26 +72,6 @@ class DeviceAuthGrpcTests {
     @DynamicPropertySource
     static void grpcPort(DynamicPropertyRegistry registry) {
         registry.add("spring.grpc.server.port", () -> GRPC_PORT);
-    }
-
-    /**
-     * ProfileSyncService 는 아직 서버에 없다(후속). 테스트에서만 하나 등록해, 새 서비스가 따로 설정하지 않아도 같은 기기
-     * 인증을 타는지(deny by default) 고정한다.
-     */
-    @TestConfiguration(proxyBeanMethods = false)
-    static class FutureService {
-
-        @Bean
-        BindableService testProfileSync() {
-            return new ProfileSyncServiceGrpc.ProfileSyncServiceImplBase() {
-                @Override
-                public void getProfileChanges(ProfileChangesRequest request,
-                                              StreamObserver<ProfileChangesResponse> response) {
-                    response.onNext(ProfileChangesResponse.newBuilder().setVersion(request.getSinceVersion()).build());
-                    response.onCompleted();
-                }
-            };
-        }
     }
 
     @Value("${local.server.port}")
@@ -193,15 +171,22 @@ class DeviceAuthGrpcTests {
                 .query(Integer.class).single()).isZero();
     }
 
-    /** 새 서비스도 설정 없이 같은 인증을 탄다(ProfileSyncService 대비, 결정: 면제 목록 없음). */
+    /**
+     * 나중에 붙은 서비스(ProfileSyncService, S3)도 설정 없이 같은 인증을 탄다(결정: 면제 목록 없음). 자격 증명이 있으면 실제 서비스가
+     * 답한다 — 프로필이 없는 카메라에 since=7 은 서버 version(0)보다 커서 reset, version 0.
+     */
     @Test
     void servicesAddedLaterAreProtectedWithoutExtraConfiguration() {
         ProfileChangesRequest req = ProfileChangesRequest.newBuilder().setCameraId(camera).setSinceVersion(7).build();
 
         assertUnauthenticated(() -> ProfileSyncServiceGrpc.newBlockingStub(channel)
                 .withDeadlineAfter(10, TimeUnit.SECONDS).getProfileChanges(req));
-        assertThat(ProfileSyncServiceGrpc.newBlockingStub(channel).withInterceptors(attach(camera, secret))
-                .withDeadlineAfter(10, TimeUnit.SECONDS).getProfileChanges(req).getVersion()).isEqualTo(7);
+        ProfileChangesResponse res = ProfileSyncServiceGrpc.newBlockingStub(channel)
+                .withInterceptors(attach(camera, secret))
+                .withDeadlineAfter(10, TimeUnit.SECONDS).getProfileChanges(req);
+        assertThat(res.getReset()).isTrue();
+        assertThat(res.getVersion()).isZero();
+        assertThat(res.getChangesList()).isEmpty();
     }
 
     /** 면제 목록 없음 — Spring 이 자동으로 거는 health 서비스도 기기 자격 증명이 있어야 한다. */

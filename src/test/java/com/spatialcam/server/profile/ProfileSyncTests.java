@@ -1,0 +1,449 @@
+package com.spatialcam.server.profile;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.jdbc.core.SqlParameterValue;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.core.support.AbstractSqlTypeValue;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+
+import com.spatialcam.edge.event.v1.ProfileChange;
+import com.spatialcam.edge.event.v1.ProfileChangesRequest;
+import com.spatialcam.edge.event.v1.ProfileChangesResponse;
+import com.spatialcam.edge.event.v1.ProfileSyncServiceGrpc;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.device.DeviceTestCredentials;
+
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+
+/**
+ * ProfileSyncService.GetProfileChanges 계약(proto "프로필 동기화" 절 + 엣지 profile_sync_apply 의 기대). 실제 gRPC(기기 인증) +
+ * Postgres. 프로필·감지 행은 SQL 로 직접 만든다 — version·삭제·임베딩 모양을 정확히 고르려고. 임베딩은 합성 벡터.
+ */
+@SpringBootTest
+@Import({TestcontainersConfiguration.class, ProfileSyncTests.FlakyStore.class})
+class ProfileSyncTests {
+
+    private static final int GRPC_PORT = freePort();
+    private static final String SECRET = "cHJvZmlsZS1zeW5jLXNlY3Jl";
+    /** 이 접두어의 카메라는 저장소가 일시 장애를 낸다(UNAVAILABLE 확인용). */
+    static final String FLAKY = "cam-flaky-";
+
+    @DynamicPropertySource
+    static void props(DynamicPropertyRegistry registry) {
+        registry.add("spring.grpc.server.port", () -> GRPC_PORT);
+    }
+
+    /** 실제 저장소를 감싸 FLAKY 카메라만 일시 장애 — 나머지는 그대로. */
+    @TestConfiguration(proxyBeanMethods = false)
+    static class FlakyStore {
+        @Bean
+        @Primary
+        ProfileSyncStore flakyProfileSyncStore(JdbcProfileSyncStore real) {
+            return (camera, since, max) -> {
+                if (camera.startsWith(FLAKY)) {
+                    throw new TransientDataAccessResourceException("synthetic outage");
+                }
+                return real.changes(camera, since, max);
+            };
+        }
+    }
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    PasswordEncoder passwordEncoder;
+
+    private String camera;
+    private ManagedChannel channel;
+    private final Instant t0 = Instant.parse("2026-12-01T10:00:00Z");
+
+    @BeforeEach
+    void setUp() {
+        camera = "cam-sync-" + UUID.randomUUID().toString().substring(0, 8);
+        channel = channel(camera);
+    }
+
+    @AfterEach
+    void tearDown() throws InterruptedException {
+        channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    // ---------------------------------------------------------------- 전체·변경분·reset
+
+    /** since=0 = 삭제를 뺀 현재 상태 전부, version 오름차순. 응답 version = 서버 version(더 큰 tombstone 을 다시 주지 않게). */
+    @Test
+    void sinceZeroIsTheWholeCurrentStateWithoutTombstones() {
+        String a = profile("엄마", 1, false, unit(1));
+        profile(null, 3, true, null);                       // 삭제됨(tombstone)
+        String c = profile("아빠", 2, false, unit(2));
+        version(3);
+
+        ProfileChangesResponse r = ask(0, 0);
+
+        assertThat(r.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(1L, 2L);
+        assertThat(r.getChangesList()).extracting(ch -> ch.getUpsert().getProfileId()).containsExactly(a, c);
+        assertThat(r.getChanges(0).getUpsert().getDisplayName()).isEqualTo("엄마");
+        assertThat(r.getVersion()).isEqualTo(3);
+        assertThat(r.getHasMore()).isFalse();
+        assertThat(r.getReset()).isFalse();
+    }
+
+    /** since>0 = 그 뒤 변경분(삭제는 Remove), 오름차순. 변경이 없으면 version = since. */
+    @Test
+    void laterRequestsGetChangesIncludingRemovesAndNothingWhenUpToDate() {
+        profile("엄마", 1, false, unit(1));
+        String gone = profile(null, 2, true, null);
+        String renamed = profile("할머니", 3, false, unit(3));
+        version(3);
+
+        ProfileChangesResponse r = ask(1, 0);
+        assertThat(r.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(2L, 3L);
+        assertThat(r.getChanges(0).hasRemove()).isTrue();
+        assertThat(r.getChanges(0).getRemove().getProfileId()).isEqualTo(gone);
+        assertThat(r.getChanges(1).getUpsert().getProfileId()).isEqualTo(renamed);
+        assertThat(r.getVersion()).isEqualTo(3);
+
+        ProfileChangesResponse none = ask(3, 0);
+        assertThat(none.getChangesList()).isEmpty();
+        assertThat(none.getVersion()).isEqualTo(3);
+        assertThat(none.getHasMore()).isFalse();
+        assertThat(none.getReset()).isFalse();
+    }
+
+    /** 엣지 version 이 서버보다 크면(서버 DB 초기화) reset=true + 전체 현재 상태, 첫 페이지에만. */
+    @Test
+    void anEdgeAheadOfTheServerGetsAResetWithTheWholeState() {
+        String a = profile("엄마", 1, false, unit(1));
+        profile(null, 2, true, null);
+        String c = profile("아빠", 3, false, unit(3));
+        version(3);
+
+        ProfileChangesResponse r = ask(99, 0);
+        assertThat(r.getReset()).isTrue();
+        assertThat(r.getChangesList()).extracting(ch -> ch.getUpsert().getProfileId()).containsExactly(a, c);
+        assertThat(r.getVersion()).isEqualTo(3);
+
+        List<ProfileChangesResponse> pages = drain(99, 1);
+        assertThat(pages.get(0).getReset()).isTrue();
+        assertThat(pages.subList(1, pages.size())).allSatisfy(p -> assertThat(p.getReset()).isFalse());
+        assertThat(upserted(pages)).containsExactlyInAnyOrder(a, c);
+    }
+
+    /** 프로필이 없는 카메라(카운터 행도 없음): since=0 → 빈 응답, version 0. */
+    @Test
+    void aCameraWithoutProfilesAnswersEmpty() {
+        ProfileChangesResponse r = ask(0, 0);
+        assertThat(r.getChangesList()).isEmpty();
+        assertThat(r.getVersion()).isZero();
+        assertThat(r.getHasMore()).isFalse();
+    }
+
+    // ---------------------------------------------------------------- 페이지
+
+    /**
+     * 누락 = 삭제(엣지 sweep): 페이지를 나눠도 현재 프로필이 하나도 빠지지 않는다. has_more 페이지마다 version 이 전진하고,
+     * 페이지 사이에 생긴 변경(이름 변경·삭제·새 등록)도 뒤 페이지에서 받는다.
+     */
+    @Test
+    void pagingNeverDropsAProfileAndAlwaysAdvances() {
+        List<String> live = new ArrayList<>();
+        for (int v = 1; v <= 5; v++) {
+            live.add(profile("p" + v, v, false, unit(v)));
+        }
+        version(5);
+
+        ProfileChangesResponse first = ask(0, 2);
+        assertThat(first.getChangesCount()).isEqualTo(2);
+        assertThat(first.getHasMore()).isTrue();
+        assertThat(first.getVersion()).isEqualTo(2);
+        // 페이지 사이: p1 이름 변경(v6), p4 삭제(v7), 새 등록(v8)
+        update(live.get(0), "p1-new", 6, false);
+        update(live.get(3), null, 7, true);
+        String added = profile("new", 8, false, unit(8));
+        version(8);
+
+        List<ProfileChangesResponse> rest = drain(first.getVersion(), 2);
+        long prev = first.getVersion();
+        for (ProfileChangesResponse p : rest) {
+            if (p.getHasMore()) {
+                assertThat(p.getVersion()).isGreaterThan(prev);
+            }
+            for (ProfileChange ch : p.getChangesList()) {
+                assertThat(ch.getVersion()).isGreaterThan(prev);
+            }
+            prev = Math.max(prev, p.getVersion());
+        }
+        List<ProfileChangesResponse> all = new ArrayList<>(List.of(first));
+        all.addAll(rest);
+        Set<String> state = applied(all);
+        assertThat(state).containsExactlyInAnyOrder(live.get(0), live.get(1), live.get(2), live.get(4), added);
+        assertThat(rest.get(rest.size() - 1).getVersion()).isEqualTo(8);
+    }
+
+    /** 같은 version 의 행이 여럿이어도 페이지 경계에서 갈리지 않는다(갈리면 "version 초과" 로 이어 묻는 다음 페이지가 놓친다). */
+    @Test
+    void rowsSharingAVersionAreNeverSplitAcrossPages() {
+        String a = profile("a", 1, false, unit(1));
+        String b = profile("b", 1, false, unit(2));
+        String c = profile("c", 2, false, unit(3));
+        version(2);
+
+        ProfileChangesResponse first = ask(0, 1);
+        assertThat(first.getChangesList()).extracting(ch -> ch.getUpsert().getProfileId()).containsExactlyInAnyOrder(a, b);
+        assertThat(first.getHasMore()).isTrue();
+        assertThat(first.getVersion()).isEqualTo(1);
+        assertThat(upserted(drain(0, 1))).containsExactlyInAnyOrder(a, b, c);
+    }
+
+    // ---------------------------------------------------------------- 내용
+
+    /**
+     * merged_from(as-of): 그 로컬 id 의 최신 감지가 이 프로필인 것만. unknown-2 는 크래시 뒤 다른 사람에게 다시 붙었다(나중 감지가
+     * 미할당) → 내지 않는다. unknown-3 의 최신 감지는 다른 프로필 → 그쪽에만.
+     */
+    @Test
+    void mergedFromListsOnlyLocalIdsWhoseLatestDetectionIsThisProfile() {
+        String mom = profile("엄마", 1, false, unit(1));
+        String dad = profile("아빠", 2, false, unit(2));
+        version(2);
+        detection("unknown-1", t0, mom);
+        detection("unknown-2", t0, mom);
+        detection("unknown-2", t0.plusSeconds(600), null);      // 번호 재사용 — 아직 미할당
+        detection("unknown-3", t0, mom);
+        detection("unknown-3", t0.plusSeconds(900), dad);       // 재사용된 번호가 아빠로 등록됨
+
+        ProfileChangesResponse r = ask(0, 0);
+        assertThat(upsert(r, mom).getMergedFromList()).containsExactly("unknown-1");
+        assertThat(upsert(r, dad).getMergedFromList()).containsExactly("unknown-3");
+    }
+
+    /** 임베딩은 엣지가 쓰는 조건(512-d, 유한, norm² 0.81–1.21)일 때만 싣는다. */
+    @Test
+    void onlyUsableEmbeddingsAreSent() {
+        String ok = profile("ok", 1, false, unit(1));
+        String shortDim = profile("short", 2, false, new float[128]);
+        float[] big = unit(3);
+        for (int i = 0; i < big.length; i++) {
+            big[i] *= 2;                                           // norm² = 4
+        }
+        String notUnit = profile("big", 3, false, big);
+        String none = profile("none", 4, false, null);
+        version(4);
+
+        ProfileChangesResponse r = ask(0, 0);
+        assertThat(upsert(r, ok).getEmbeddingCount()).isEqualTo(512);
+        assertThat(upsert(r, shortDim).getEmbeddingCount()).isZero();
+        assertThat(upsert(r, notUnit).getEmbeddingCount()).isZero();
+        assertThat(upsert(r, none).getEmbeddingCount()).isZero();
+        assertThat(ProfileSyncGrpcService.usableEmbedding(unit(5))).isTrue();
+    }
+
+    /** 다른 카메라의 프로필은 섞이지 않는다. */
+    @Test
+    void anotherCamerasProfilesAreNotListed() {
+        String mine = profile("mine", 1, false, unit(1));
+        jdbc.sql("insert into profiles (profile_id, camera_id, name, version) values (:id, 'cam-other-x', 'x', 1)")
+                .param("id", "p-" + UUID.randomUUID()).update();
+        version(1);
+
+        assertThat(ask(0, 0).getChangesList()).extracting(ch -> ch.getUpsert().getProfileId()).containsExactly(mine);
+    }
+
+    // ---------------------------------------------------------------- 상태 코드
+
+    @Test
+    void invalidRequestsAreRejected() {
+        assertCode(() -> stub().getProfileChanges(ProfileChangesRequest.newBuilder().setCameraId(" ").build()),
+                Status.Code.INVALID_ARGUMENT);
+        assertCode(() -> stub().getProfileChanges(ProfileChangesRequest.newBuilder().setCameraId(camera)
+                .setSinceVersion(-1).build()), Status.Code.INVALID_ARGUMENT);
+        assertCode(() -> stub().getProfileChanges(ProfileChangesRequest.newBuilder().setCameraId("cam-someone-else")
+                .build()), Status.Code.PERMISSION_DENIED);
+    }
+
+    @Test
+    void aTransientStorageFailureIsUnavailable() throws InterruptedException {
+        String flaky = FLAKY + UUID.randomUUID().toString().substring(0, 8);
+        ManagedChannel ch = channel(flaky);
+        try {
+            assertCode(() -> ProfileSyncServiceGrpc.newBlockingStub(ch).withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .getProfileChanges(ProfileChangesRequest.newBuilder().setCameraId(flaky).build()),
+                    Status.Code.UNAVAILABLE);
+        } finally {
+            ch.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void pageSizeDefaultsAndIsCapped() {
+        assertThat(ProfileSyncGrpcService.pageSize(0)).isEqualTo(ProfileSyncGrpcService.DEFAULT_MAX_CHANGES);
+        assertThat(ProfileSyncGrpcService.pageSize(7)).isEqualTo(7);
+        assertThat(ProfileSyncGrpcService.pageSize(100_000)).isEqualTo(ProfileSyncGrpcService.MAX_CHANGES_LIMIT);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private ManagedChannel channel(String cameraId) {
+        DeviceTestCredentials.provision(jdbc, passwordEncoder, cameraId, SECRET);
+        return ManagedChannelBuilder.forAddress("127.0.0.1", GRPC_PORT).usePlaintext()
+                .intercept(DeviceTestCredentials.attach(cameraId, SECRET)).build();
+    }
+
+    private ProfileSyncServiceGrpc.ProfileSyncServiceBlockingStub stub() {
+        return ProfileSyncServiceGrpc.newBlockingStub(channel).withDeadlineAfter(10, TimeUnit.SECONDS);
+    }
+
+    private ProfileChangesResponse ask(long since, int max) {
+        return stub().getProfileChanges(ProfileChangesRequest.newBuilder().setCameraId(camera)
+                .setSinceVersion(since).setMaxChanges(max).build());
+    }
+
+    /** 엣지처럼 has_more 동안 반환 version 으로 이어 묻는다. 무한 반복 방지 상한. */
+    private List<ProfileChangesResponse> drain(long since, int max) {
+        List<ProfileChangesResponse> pages = new ArrayList<>();
+        long next = since;
+        for (int i = 0; i < 50; i++) {
+            ProfileChangesResponse p = ask(next, max);
+            pages.add(p);
+            if (!p.getHasMore()) {
+                return pages;
+            }
+            next = p.getVersion();
+        }
+        throw new AssertionError("has_more never ended");
+    }
+
+    private static Set<String> upserted(List<ProfileChangesResponse> pages) {
+        Set<String> ids = new LinkedHashSet<>();
+        pages.forEach(p -> p.getChangesList().stream().filter(ProfileChange::hasUpsert)
+                .forEach(ch -> ids.add(ch.getUpsert().getProfileId())));
+        return ids;
+    }
+
+    /** 엣지 적용을 흉내: upsert 는 넣고 remove 는 뺀다(순서대로). */
+    private static Set<String> applied(List<ProfileChangesResponse> pages) {
+        Set<String> ids = new LinkedHashSet<>();
+        pages.forEach(p -> p.getChangesList().forEach(ch -> {
+            if (ch.hasUpsert()) {
+                ids.add(ch.getUpsert().getProfileId());
+            } else {
+                ids.remove(ch.getRemove().getProfileId());
+            }
+        }));
+        return ids;
+    }
+
+    private static com.spatialcam.edge.event.v1.ProfileUpsert upsert(ProfileChangesResponse r, String profileId) {
+        return r.getChangesList().stream().filter(ch -> ch.getUpsert().getProfileId().equals(profileId)).findFirst()
+                .orElseThrow().getUpsert();
+    }
+
+    private String profile(String name, long version, boolean deleted, float[] embedding) {
+        String id = "p-" + UUID.randomUUID();
+        jdbc.sql("""
+                        insert into profiles (profile_id, camera_id, name, embedding, version, deleted)
+                        values (:id, :camera, :name, :embedding, :version, :deleted)
+                        """)
+                .param("id", id).param("camera", camera).param("name", name, Types.VARCHAR)
+                .param("embedding", realArray(embedding)).param("version", version).param("deleted", deleted)
+                .update();
+        return id;
+    }
+
+    private void update(String profileId, String name, long version, boolean deleted) {
+        jdbc.sql("update profiles set name = :name, version = :version, deleted = :deleted where profile_id = :id")
+                .param("name", name, Types.VARCHAR).param("version", version).param("deleted", deleted)
+                .param("id", profileId).update();
+    }
+
+    private void version(long v) {
+        jdbc.sql("""
+                        insert into camera_profile_versions (camera_id, version) values (:camera, :v)
+                        on conflict (camera_id) do update set version = excluded.version
+                        """)
+                .param("camera", camera).param("v", v).update();
+    }
+
+    private void detection(String localId, Instant at, String profileId) {
+        jdbc.sql("""
+                        insert into unknowns (event_id, camera_id, local_id, detected_at, profile_id, snapshot_status)
+                        values (:id, :camera, :local, :at, :profile, 'absent')
+                        """)
+                .param("id", "d-" + UUID.randomUUID()).param("camera", camera).param("local", localId)
+                .param("at", OffsetDateTime.ofInstant(at, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("profile", profileId, Types.VARCHAR).update();
+    }
+
+    /** 합성 단위 벡터(512-d) — 시드마다 다른 축. */
+    private static float[] unit(int seed) {
+        float[] v = new float[512];
+        v[seed % 512] = 1f;
+        return v;
+    }
+
+    private static SqlParameterValue realArray(float[] values) {
+        if (values == null) {
+            return new SqlParameterValue(Types.ARRAY, null);
+        }
+        Float[] boxed = new Float[values.length];
+        for (int i = 0; i < values.length; i++) {
+            boxed[i] = values[i];
+        }
+        return new SqlParameterValue(Types.ARRAY, new AbstractSqlTypeValue() {
+            @Override
+            protected Object createTypeValue(Connection con, int sqlType, String typeName) throws SQLException {
+                return con.createArrayOf("float4", boxed);
+            }
+        });
+    }
+
+    private interface Call {
+        Object run();
+    }
+
+    private static void assertCode(Call call, Status.Code code) {
+        assertThatThrownBy(call::run).isInstanceOf(StatusRuntimeException.class)
+                .satisfies(e -> assertThat(Status.fromThrowable(e).getCode()).isEqualTo(code));
+    }
+
+    private static int freePort() {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
