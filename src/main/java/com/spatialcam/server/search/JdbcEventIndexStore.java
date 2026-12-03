@@ -14,6 +14,8 @@ import org.springframework.stereotype.Repository;
 
 import lombok.RequiredArgsConstructor;
 
+import com.spatialcam.server.clip.ClipLinks;
+
 /**
  * Postgres 구현. 쓰기는 모두 한 문장(auto-commit) — {@code insert … select … where exists(events) on conflict do update}.
  * 이벤트가 사라졌으면(삭제 → 장부 행도 cascade) 아무 행도 넣지 않아 FK 오류 없이 false 를 돌려준다.
@@ -36,6 +38,8 @@ public class JdbcEventIndexStore implements EventIndexStore {
     /**
      * events 에서 출발한다: 장부 행이 없는 이벤트(x.event_id is null)도 대상이어야 하기 때문이다(V10 주석 — backfill 없음).
      * 클립(대표 프레임)은 메타보다 먼저 와도 되므로 clips 와는 left join — 이미지 작업은 keyframe_key 가 있을 때만.
+     *   클립은 {@link ClipLinks} 로 고른다(자기 클립, 없으면 연결된 클립 — V17). 연결된 이벤트는 keyframe_key 가 null 이라
+     *   아래 "대표 프레임 없는 클립" 경로로 keyframe-absent 기록이 되고, 클립 재전송(updated_at 변경) 때 다시 나온다.
      * 숫자 1·2·3 = proto EventType LOITERING / FALL / TRANSIT (UNKNOWN_DETECTED·모르는 값은 렌더링할 의미가 없다, 4절).
      * point_exists: text 와 image 중 먼저 성공한 쪽이 upsert 로 포인트를 만든다 → 어느 쪽이든 기록이 있으면 포인트가 있다.
      *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
@@ -83,7 +87,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
                        e.payload ->> 'phase' as phase, e.payload ->> 'end' as transit_end
                 from events e
                 left join event_index x on x.event_id = e.event_id
-                left join clips c on c.event_id = e.event_id
+                %s
                 left join camera_profile_versions v on v.camera_id = e.camera_id
                 where e.type in (1, 2, 3)
             )
@@ -91,7 +95,7 @@ public class JdbcEventIndexStore implements EventIndexStore {
             union
             (select * from d where d.needs_image order by d.wall_time desc, d.event_id desc limit :imageLimit)
             order by wall_time desc, event_id desc
-            """.formatted(EPISODE_KEY);
+            """.formatted(EPISODE_KEY, ClipLinks.leftJoin("c", "e.event_id", "e.camera_id", "e.wall_time"));
 
     /**
      * 세대가 같을 때만 갱신(on conflict … where) — 렌더링 중 태그가 바뀌었으면 0행 → false. text_profile_version 은 그대로 덮어쓴다
@@ -114,8 +118,15 @@ public class JdbcEventIndexStore implements EventIndexStore {
             where event_index.text_generation = excluded.text_generation
             """;
 
-    /** 이미지 상태가 가리키는 대표 프레임의 판 — 워커가 due 에서 읽은 값(없으면 지금 clips 의 값). */
-    private static final String SOURCE = "coalesce(:source, (select c.updated_at from clips c where c.event_id = :eventId))";
+    /**
+     * 이미지 상태가 가리키는 대표 프레임의 판 — 워커가 due 에서 읽은 값(없으면 지금 그 이벤트의 클립 값, due 와 같은 {@link ClipLinks}
+     * 규칙 — 연결된 클립이면 그 클립 행의 updated_at).
+     */
+    private static final String SOURCE = """
+            coalesce(:source, (select c.updated_at from events e
+                               %s
+                               where e.event_id = :eventId))""".formatted(
+                    ClipLinks.leftJoin("c", "e.event_id", "e.camera_id", "e.wall_time"));
 
     private static final String MARK_IMAGE = """
             insert into event_index (event_id, image_model, image_indexed_at, image_source_at)

@@ -136,6 +136,41 @@ class ClipUploadTests {
         assertThat(objectBytes("clips/" + id + ".mp4")).isEqualTo(video);
     }
 
+    // ---------------------------------------------------------------- 클립 병합 (extra_event_ids → V17 연결)
+
+    /** 합쳐진 이벤트가 연결로 저장된다 — 공백·대표 event_id·중복은 거부하지 않고 걸러 낸다. 재전송은 같은 결과(멱등). */
+    @Test
+    void extraEventIdsAreStoredAsLinksAndRetransmissionIsIdempotent() throws Exception {
+        String id = uniqueId();
+        String a = uniqueId();
+        String b = uniqueId();
+        byte[] video = randomBytes(70_000);
+        ClipHeader h = header(id, video.length).addAllExtraEventIds(java.util.List.of(a, "", id, b, a)).build();
+
+        assertThat(upload(h, video, video.length).getAccepted()).isTrue();
+        assertThat(upload(h, video, video.length).getAccepted()).isTrue();
+
+        assertThat(jdbc.sql("select event_id, camera_id from clip_event_links where clip_event_id = ? order by event_id")
+                .param(id).query((rs, n) -> rs.getString(1) + "@" + rs.getString(2)).list())
+                .containsExactlyInAnyOrder(a + "@cam-test", b + "@cam-test");
+        assertThat(clipRows(id)).isEqualTo(1);
+    }
+
+    /** 엣지 제한(7)보다 훨씬 많은 연결은 엣지 결함 → INVALID_ARGUMENT, 아무것도 남기지 않는다. */
+    @Test
+    void tooManyExtraEventIdsAreRejected() throws IOException {
+        String id = uniqueId();
+        byte[] video = randomBytes(10_000);
+        ClipHeader.Builder h = header(id, video.length);
+        for (int i = 0; i <= ClipUploadObserver.MAX_EXTRA_EVENT_IDS; i++) {
+            h.addExtraEventIds(uniqueId());
+        }
+
+        assertStatus(() -> upload(h.build(), video, video.length), Status.Code.INVALID_ARGUMENT);
+        assertThat(clipRows(id)).isZero();
+        assertStagingEmpty();
+    }
+
     // ---------------------------------------------------------------- 불완전 스트림 → 아무것도 남기지 않음
 
     @Test

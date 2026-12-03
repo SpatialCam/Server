@@ -39,6 +39,9 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
 
     static final String STAGING_PREFIX = "clip-";
 
+    /** 헤더의 extra_event_ids 상한 — 엣지 제한(7, proto 계약)보다 넉넉히. 넘으면 INVALID_ARGUMENT. */
+    static final int MAX_EXTRA_EVENT_IDS = 16;
+
     private static final Ack ACCEPTED = Ack.newBuilder().setAccepted(true).build();
 
     private final ClipIngest ingest;
@@ -94,6 +97,11 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
             log.warn("rejected clip (event_id={}): {} (authenticated camera='{}')", h.getEventId(),
                     denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));
             fail(denied.get());
+            return;
+        }
+        if (h.getExtraEventIdsCount() > MAX_EXTRA_EVENT_IDS) {
+            // 엣지 제한은 7개(proto 계약). 이보다 훨씬 많으면 엣지 결함 — 재전송해도 같다
+            reject("extra_event_ids has " + h.getExtraEventIdsCount() + " entries, limit " + MAX_EXTRA_EVENT_IDS);
             return;
         }
         if (h.getTotalBytes() <= 0) {

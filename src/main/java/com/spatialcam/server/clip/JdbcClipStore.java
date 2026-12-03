@@ -7,11 +7,12 @@ import java.time.ZoneOffset;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import lombok.RequiredArgsConstructor;
 
 /**
- * Postgres 구현. INSERT … ON CONFLICT DO UPDATE 한 문장 (auto-commit → 반환 = 커밋 완료).
+ * Postgres 구현. 클립 행 INSERT … ON CONFLICT DO UPDATE + 연결(V17) 교체를 한 트랜잭션으로 (반환 = 커밋 완료).
  */
 @Repository
 @RequiredArgsConstructor
@@ -43,10 +44,45 @@ public class JdbcClipStore implements ClipStore {
             returning (xmax = 0) as inserted
             """;
 
+    /**
+     * 이번 헤더 목록에 없는 옛 연결을 지운다(재전송이 다른 목록을 실었을 때 — 마지막 헤더가 그 클립의 연결이다).
+     * 목록이 비었으면 그 클립의 연결 전부("in ()" 는 SQL 오류라 문장을 나눈다).
+     */
+    private static final String DROP_ALL_LINKS = "delete from clip_event_links where clip_event_id = :clipEventId";
+    private static final String DROP_STALE_LINKS = DROP_ALL_LINKS + " and event_id not in (:eventIds)";
+
+    /** 재전송은 같은 행 — camera_id 는 대표 클립과 같게 맞춘다(인증된 기기, 헤더 검사 통과). */
+    private static final String UPSERT_LINK = """
+            insert into clip_event_links (event_id, clip_event_id, camera_id)
+            values (:eventId, :clipEventId, :cameraId)
+            on conflict (event_id, clip_event_id) do update set camera_id = excluded.camera_id
+            """;
+
     private final JdbcClient jdbc;
 
     @Override
+    @Transactional
     public boolean upsert(ClipRecord c) {
+        boolean inserted = upsertClip(c);
+        if (c.extraEventIds().isEmpty()) {
+            jdbc.sql(DROP_ALL_LINKS).param("clipEventId", c.eventId()).update();
+        } else {
+            jdbc.sql(DROP_STALE_LINKS)
+                    .param("clipEventId", c.eventId())
+                    .param("eventIds", c.extraEventIds())
+                    .update();
+        }
+        for (String linked : c.extraEventIds()) {
+            jdbc.sql(UPSERT_LINK)
+                    .param("eventId", linked)
+                    .param("clipEventId", c.eventId())
+                    .param("cameraId", c.cameraId())
+                    .update();
+        }
+        return inserted;
+    }
+
+    private boolean upsertClip(ClipRecord c) {
         return jdbc.sql(UPSERT)
                 .param("eventId", c.eventId())
                 .param("cameraId", c.cameraId())

@@ -107,6 +107,51 @@ class EventIndexStoreTests {
         assertThat(due.get(1).keyframeKey()).isNull();
     }
 
+    /**
+     * V17 클립 연결: 합쳐진 이벤트는 대표 클립을 자기 클립으로 보되 대표 프레임은 없다 → keyframe-absent 경로로 한 번 나오고,
+     * skip 기록 뒤 사라졌다가 클립이 재전송되면(updated_at 변경) 다시 나온다. 이벤트가 연결보다 늦게 와도 같다(순서 무관).
+     * 다른 카메라가 적은 연결은 무시한다.
+     */
+    @Test
+    void linkedEventsSeeTheMergedClipWithoutAKeyframe() {
+        clip("e-rep", "keyframes/e-rep.jpg");
+        link("e-extra", "e-rep", "cam-1");
+        link("e-foreign", "e-rep", "cam-2");                                 // 다른 카메라 기기가 적은 연결
+        event("e-rep", 1, T0.minusSeconds(10));
+        event("e-extra", 3, T0.minusSeconds(10));                            // 메타가 연결보다 늦게 도착
+        event("e-foreign", 2, T0.minusSeconds(30));
+
+        List<Task> due = due(T0, 10);
+        assertThat(due).extracting(Task::eventId).containsExactly("e-rep", "e-extra", "e-foreign");   // 같은 시각 → event_id 내림차순
+        Task extra = due.stream().filter(t -> t.eventId().equals("e-extra")).findFirst().orElseThrow();
+        Task rep = due.stream().filter(t -> t.eventId().equals("e-rep")).findFirst().orElseThrow();
+        Task foreign = due.stream().filter(t -> t.eventId().equals("e-foreign")).findFirst().orElseThrow();
+        assertThat(rep.keyframeKey()).isEqualTo("keyframes/e-rep.jpg");
+        assertThat(extra.needsImage()).isTrue();
+        assertThat(extra.keyframeKey()).isNull();
+        assertThat(extra.keyframeAt()).isEqualTo(rep.keyframeAt());          // 판 = 클립 행의 updated_at
+        assertThat(foreign.needsImage()).isFalse();                          // 연결이 없는 것과 같다
+
+        assertThat(store.markImageSkipped("e-extra", "keyframe-absent", null)).isTrue();   // null → SOURCE 가 연결로 찾는다
+        assertThat(row("e-extra").get("image_source_at")).isNotNull();
+        store.markTextIndexed("e-extra", "h", 0, "m", 0, T0);
+        assertThat(due(T0, 10)).extracting(Task::eventId).doesNotContain("e-extra");
+
+        db.sql("update clips set updated_at = updated_at + interval '1 second' where event_id = 'e-rep'").update();
+        assertThat(due(T0, 10)).extracting(Task::eventId).contains("e-extra");
+    }
+
+    /** 이벤트 자신의 클립이 있으면 연결보다 우선한다(병합을 껐다 켠 엣지·자기 클립을 따로 올린 경우). */
+    @Test
+    void anEventsOwnClipWinsOverALink() {
+        clip("e-rep", "keyframes/e-rep.jpg");
+        clip("e-self", "keyframes/e-self.jpg");
+        link("e-self", "e-rep", "cam-1");
+        event("e-self", 2, T0.minusSeconds(10));
+
+        assertThat(due(T0, 10)).singleElement().extracting(Task::keyframeKey).isEqualTo("keyframes/e-self.jpg");
+    }
+
     /** 12-03: 대표 프레임 없는 클립(늦은 이벤트)은 skip 기록 뒤 다시 나오지 않고, 대표 프레임과 함께 재전송되면 다시 할 일. */
     @Test
     void aClipWithoutKeyframeIsDueOnceUntilAKeyframeArrives() {
@@ -764,6 +809,11 @@ class EventIndexStoreTests {
                 .param("key", "clips/" + eventId + ".mp4")
                 .param("keyframe", keyframeKey, Types.VARCHAR)
                 .update();
+    }
+
+    private void link(String eventId, String clipEventId, String cameraId) {
+        db.sql("insert into clip_event_links (event_id, clip_event_id, camera_id) values (:e, :c, :cam)")
+                .param("e", eventId).param("c", clipEventId).param("cam", cameraId).update();
     }
 
     private Map<String, Object> row(String eventId) {

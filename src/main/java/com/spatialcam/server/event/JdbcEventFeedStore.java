@@ -17,6 +17,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import com.spatialcam.server.clip.ClipLinks;
 import com.spatialcam.server.profile.LocalIdResolution;
 
 @Repository
@@ -45,6 +46,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 사진(snapshot_key): UNKNOWN_DETECTED(type 4)이고 같은 카메라의 감지 행이 사진을 저장했을 때만 — 카메라 조건은 심층 방어
      * (event_id 는 엣지가 정하는 문자열이라 다른 카메라 행과 겹쳐도 남의 사진이 붙지 않게).
      * 삭제된 사람의 UNKNOWN_DETECTED 는 피드에 없다({@link #NOT_AN_ERASED_PERSON}).
+     * 클립: 이벤트 자신의 클립, 없으면 그 이벤트를 연결한(합친) 클립({@link ClipLinks}) — 연결된 이벤트는 event_time 이 자기
+     * 발생 시각(재생 위치 = 그 이벤트 − 클립 시작)이고 대표 프레임(keyframe)이 없다.
      */
     private static final String FEED = """
             select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
@@ -56,17 +59,18 @@ public class JdbcEventFeedStore implements EventFeedStore {
             from events e
             join users me on me.id = :owner
             %2$s
-            left join clips c on c.event_id = e.event_id
+            %3$s
             left join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
                                  and e.type = 4 and u.snapshot_status = 'stored'
             where e.camera_id in (select camera_id from cameras where owner_id = :owner)
-              and %3$s
+              and %4$s
             %%s
             order by e.wall_time desc, e.event_id desc
             limit :limit
             """.formatted(
                     LocalIdResolution.localId("e.profile_id", "e.class_id"),
                     LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"),
+                    ClipLinks.leftJoin("c", "e.event_id", "e.camera_id", "e.wall_time"),
                     NOT_AN_ERASED_PERSON);
 
     private final JdbcClient jdbc;

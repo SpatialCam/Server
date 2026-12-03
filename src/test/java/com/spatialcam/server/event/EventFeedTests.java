@@ -56,6 +56,8 @@ class EventFeedTests {
     static final String ADMIN_PASSWORD = "feed-test-admin";
     static final String PASSWORD = "quiet-feed-river";
     static final int FALL = EventType.EVENT_TYPE_FALL.getNumber();
+    static final int LOITERING = EventType.EVENT_TYPE_LOITERING.getNumber();
+    static final int TRANSIT = EventType.EVENT_TYPE_TRANSIT.getNumber();
 
     @Value("${local.server.port}")
     int port;
@@ -359,6 +361,69 @@ class EventFeedTests {
         assertThat(clip).containsEntry("contentType", "video/mp4");
         assertThat(Instant.parse((String) clip.get("eventTime"))).isEqualTo(base);
         assertThat(feed.get(1)).containsEntry("eventId", withoutClip).containsEntry("clip", null);
+    }
+
+    /**
+     * V17 클립 연결(ClipHeader.extra_event_ids): 합쳐진 이벤트도 같은 클립 링크를 받는다 — eventTime 은 자기 발생 시각(재생 위치 =
+     * 그 이벤트 − 클립 시작), 대표 프레임은 없다. 메타가 클립보다 늦게 와도 연결된다.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void mergedClipServesLinkedEventsAtTheirOwnPosition() {
+        String rep = event(cameraA, LOITERING, base, "배회", null);
+        String early = event(cameraA, TRANSIT, base.plusMillis(400), "이동", null);
+        String late = "test-" + UUID.randomUUID();                              // 메타는 클립 뒤에 온다
+        clips.upsert(new ClipRecord(rep, cameraA, "clips/" + rep + ".mp4", "video/mp4", 1234,
+                base.minusSeconds(5), base.plusSeconds(5), base, 1280, 720, 15, false,
+                "keyframes/" + rep + ".jpg", List.of(early, late)));
+        assertThat(events.saveIfAbsent(new EventRecord(late, cameraA, TRANSIT, 1, 0, null, null, null, "이동",
+                null, false, null, base.plusMillis(700), new byte[] {1}, List.of()))).isTrue();
+
+        Map<String, Object> repClip = (Map<String, Object>) itemOf(alice, rep).get("clip");
+        Map<String, Object> earlyClip = (Map<String, Object>) itemOf(alice, early).get("clip");
+        Map<String, Object> lateClip = (Map<String, Object>) itemOf(alice, late).get("clip");
+        assertThat(Instant.parse((String) repClip.get("eventTime"))).isEqualTo(base);
+        assertThat((String) repClip.get("keyframeUrl")).contains("keyframes/" + rep + ".jpg");
+        for (Map<String, Object> c : List.of(earlyClip, lateClip)) {
+            assertThat((String) c.get("url")).contains("clips/" + rep + ".mp4");
+            assertThat(Instant.parse((String) c.get("startTime"))).isEqualTo(base.minusSeconds(5));
+            assertThat(c).containsEntry("keyframeUrl", null).containsEntry("contentType", "video/mp4");
+        }
+        assertThat(Instant.parse((String) earlyClip.get("eventTime"))).isEqualTo(base.plusMillis(400));
+        assertThat(Instant.parse((String) lateClip.get("eventTime"))).isEqualTo(base.plusMillis(700));
+        assertThat(ids(feed(alice, ""))).containsExactly(late, early, rep);   // 연결이 피드 행을 늘리지 않는다
+    }
+
+    /**
+     * 재전송은 연결을 그 헤더 목록으로 바꾼다(멱등). 자기 클립이 있는 이벤트는 연결보다 자기 클립. 다른 카메라 기기가 적은 연결은
+     * 무시한다(event_id 는 엣지가 정하는 문자열 — 남의 영상이 내 이벤트에 붙지 않게).
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void retransmissionReplacesLinksOwnClipWinsAndForeignLinksAreIgnored() {
+        String rep = event(cameraA, FALL, base, "넘어짐", null);
+        String dropped = event(cameraA, FALL, base.minusSeconds(1), "넘어짐", null);
+        String kept = event(cameraA, FALL, base.minusSeconds(2), "넘어짐", null);
+        String self = event(cameraA, FALL, base.minusSeconds(3), "넘어짐", null);
+        clips.upsert(clipOf(self, cameraA, List.of()));
+        clips.upsert(clipOf(rep, cameraA, List.of(dropped, kept, self)));
+        clips.upsert(clipOf(rep, cameraA, List.of(kept, self)));                  // 재전송 — 목록이 바뀜
+        clips.upsert(clipOf(rep, cameraA, List.of(kept, self)));                  // 같은 재전송 — 그대로
+        String bobsClip = "test-" + UUID.randomUUID();
+        clips.upsert(clipOf(bobsClip, cameraB, List.of(dropped)));               // 카메라 B 기기가 A 의 이벤트를 적음
+
+        assertThat(jdbc.sql("select event_id from clip_event_links where clip_event_id = ? order by event_id")
+                .param(rep).query(String.class).list()).containsExactlyInAnyOrder(kept, self);
+        assertThat(itemOf(alice, dropped)).containsEntry("clip", null);
+        assertThat((String) ((Map<String, Object>) itemOf(alice, kept).get("clip")).get("url"))
+                .contains("clips/" + rep + ".mp4");
+        assertThat((String) ((Map<String, Object>) itemOf(alice, self).get("clip")).get("url"))
+                .contains("clips/" + self + ".mp4");
+    }
+
+    private static ClipRecord clipOf(String eventId, String cameraId, List<String> extra) {
+        return new ClipRecord(eventId, cameraId, "clips/" + eventId + ".mp4", "video/mp4", 1, null, null, null,
+                null, null, null, false, null, extra);
     }
 
     /** 6-3 E: description = 렌더러 문장 — 이름(as-of)·동반·가구 위치가 들어가고, 이름이 바뀌면 바로 반영, 사람 첫 감지는 고정 문구. */

@@ -2,6 +2,9 @@ package com.spatialcam.server.clip;
 
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
@@ -60,14 +63,37 @@ public class ClipIngest {
                 positiveOrNull(header.getHeight()),
                 positiveOrNull(header.getFps()),
                 header.getTruncated(),
-                keyframeKey));
-        // 피드가 재생 링크를 채우게 신호 (행 저장 = 커밋 뒤). 부가 기능이라 실패해도 ack 를 막지 않는다
+                keyframeKey,
+                extraEventIds(header)));
+        // 피드가 재생 링크를 채우게 신호 (행 저장 = 커밋 뒤). 부가 기능이라 실패해도 ack 를 막지 않는다.
+        // 연결된 이벤트도 이 클립으로 재생 링크가 생겼으니 각각 알린다(메타가 아직 없으면 받는 쪽이 아무것도 못 찾을 뿐 — 무해)
+        signal(eventId, header.getCameraId());
+        for (String linked : extraEventIds(header)) {
+            signal(linked, header.getCameraId());
+        }
+        return first;
+    }
+
+    /**
+     * 연결할 이벤트 — 엣지는 공백·대표 event_id·중복을 넣지 않는다(proto 계약)지만, 들어와도 거부하지 않고 걸러 낸다
+     * (클립을 거부하면 대표 이벤트의 클립까지 잃는다). 순서는 헤더 순서 그대로.
+     */
+    static List<String> extraEventIds(ClipHeader header) {
+        Set<String> ids = new LinkedHashSet<>();
+        for (String id : header.getExtraEventIdsList()) {
+            if (!id.isBlank() && !id.equals(header.getEventId())) {
+                ids.add(id);
+            }
+        }
+        return List.copyOf(ids);
+    }
+
+    private void signal(String eventId, String cameraId) {
         try {
-            events.publishEvent(new ClipStored(eventId, header.getCameraId()));
+            events.publishEvent(new ClipStored(eventId, cameraId));
         } catch (RuntimeException e) {
             log.warn("clip change signal failed (event_id={}): {}", eventId, e.toString());
         }
-        return first;
     }
 
     /** 키 확장자. 모르는 형식도 거부하지 않는다 (content_type 을 문자열로 둔 proto 의도). */

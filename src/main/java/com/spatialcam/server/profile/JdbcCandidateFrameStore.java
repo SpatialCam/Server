@@ -23,6 +23,10 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
      *       가리킬 때만(LocalIdResolution 의 감지 행 고르기 규칙 그대로).</li>
      * </ul>
      * 대표 프레임은 clips.keyframe_key 가 있는 이벤트만. 소스 이벤트의 카메라 = 후보 카메라는 심층 방어(event_id 는 엣지가 정하는 문자열).
+     * 클립 연결(V17 clip_event_links, {@link com.spatialcam.server.clip.ClipLinks})은 <b>일부러 보지 않는다</b>: 연결된(합쳐진)
+     * 이벤트는 자기 대표 프레임이 없고(proto 계약), 대표 이벤트의 프레임은 판정 시각이 최대 병합 허용 차(엣지 기본 1 s)만큼 달라
+     * 이 이벤트의 박스로 잘라 내면 남의 장면·빈 곳이 나올 수 있다. ClipLinks 규칙으로 골라도 keyframe_key 가 null 이라 결과가 같다 —
+     * 그래서 clips 를 그대로 join 한다(대표 이벤트 자신의 행은 연결과 무관하게 지금처럼 후보가 된다).
      * 가까운 순서는 이벤트 시각(wall_time) 기준이다. 엣지 a95b75a 부터 이벤트 시각은 발생 추정 시각(판정 − 앞당김, 최대 3.5 s)이고
      * 대표 프레임은 판정 프레임이라, 실제 사진 시각과는 그만큼 어긋난다 — 서버에는 판정 시각이 없다(clips.event_time 도 같은 값).
      * 같은 사람 안에서 고르는 순서만 조금 치우칠 뿐 고를 대상은 바뀌지 않는다.
