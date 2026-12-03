@@ -20,6 +20,7 @@ import java.util.List;
  * POST /api/auth/recovery — 비밀번호 찾기 (공개). 카메라 아이디 + 기기 비밀번호 → 재설정 토큰(10분).
  * POST /api/auth/password-reset — 재설정 토큰 + 새 비밀번호 (공개). 204, 기존 로그인 토큰은 모두 무효.
  * POST /api/auth/login  — 토큰 발급 (공개). body 에 토큰 + 대시보드용 HttpOnly 인증 쿠키.
+ * POST /api/auth/password — 비밀번호 변경 (인증 필수, 쿠키면 CSRF). 200 + 새 토큰·쿠키, 다른 로그인 토큰은 모두 무효.
  * POST /api/auth/logout — 인증 쿠키 삭제 (공개, 쿠키로 호출하면 CSRF 토큰 필요).
  * GET  /api/auth/me     — 자격 증명 주인 확인 (인증 필수) + CSRF 토큰 쿠키 발급.
  */
@@ -79,7 +80,10 @@ public class AuthController {
                 .orElseGet(() -> problem(HttpStatus.BAD_REQUEST, "invalid camera id or device secret"));
     }
 
-    /** 성공해도 쿠키를 주지 않는다 — 새 비밀번호로 로그인해서 받는다 (쿠키 발급 경로는 로그인 하나). */
+    /**
+     * 성공해도 쿠키를 주지 않는다 — 새 비밀번호로 로그인해서 받는다 (쿠키 발급 경로는 로그인, 예외는 로그인한 사용자의
+     * 비밀번호 변경 하나 — {@link #changePassword} 참고).
+     */
     @PostMapping("/password-reset")
     public ResponseEntity<?> passwordReset(@RequestBody PasswordResetRequest req) {
         if (req == null) {
@@ -100,15 +104,39 @@ public class AuthController {
         }
         // 클라이언트 IP: server.forward-headers-strategy=native — 내부망 peer(nginx)가 보낸 X-Forwarded-For 만 믿는다
         return auth.login(req.username(), req.password(), http.getRemoteAddr())
-                .<ResponseEntity<?>>map(t -> {
-                    long expiresIn = Math.max(0, Duration.between(Instant.now(), t.expiresAt()).toSeconds());
-                    return ResponseEntity.ok()
-                            .header(HttpHeaders.SET_COOKIE,
-                                    cookies.issue(t.value(), Duration.ofSeconds(expiresIn)).toString())
-                            .body(new LoginResponse(t.value(), "Bearer", expiresIn));
-                })
+                .<ResponseEntity<?>>map(this::issued)
                 // 없는 아이디 / 틀린 비밀번호 구분 없이 같은 응답
                 .orElseGet(() -> problem(HttpStatus.UNAUTHORIZED, "invalid username or password"));
+    }
+
+    public record PasswordChangeRequest(String currentPassword, String newPassword) {
+    }
+
+    /**
+     * 로그인한 사용자의 비밀번호 변경. 인증 필수(공개 경로 아님), 쿠키로 호출하면 CSRF 헤더 필요(기존 /api 규칙 그대로).
+     * 성공하면 그 전에 발급된 로그인 토큰은 모두 무효가 되고(다른 세션이 끊긴다), 이 요청에는 로그인과 같은 모양으로 새 토큰을 준다.
+     *
+     * <p><b>쿠키 발급 경로의 예외</b>: 원칙은 "인증 쿠키는 로그인에서만 발급"(가입·재설정은 주지 않는다)이다. 여기는 두 번째
+     * 경로다 — 변경이 호출한 세션의 토큰까지 무효로 만들기 때문에, 새 쿠키가 없으면 비밀번호를 바꾼 사람도 즉시 로그아웃된다.
+     * 이 요청은 방금 현재 비밀번호를 검증했으므로 로그인과 같은 강도의 증명이고, 쿠키 속성·수명도 로그인과 같은 {@link #issued}
+     * 하나로 만든다(사용자 결정 12-03: 안 A). 재설정은 기기 비밀번호 경로라 여전히 쿠키를 주지 않는다.
+     */
+    @PostMapping("/password")
+    public ResponseEntity<?> changePassword(Authentication authentication, @RequestBody PasswordChangeRequest req,
+                                            HttpServletRequest http) {
+        if (req == null) {
+            return problem(HttpStatus.BAD_REQUEST, "request body is required");
+        }
+        return issued(auth.changePassword(authentication.getName(), req.currentPassword(), req.newPassword(),
+                http.getRemoteAddr()));
+    }
+
+    /** 로그인 토큰 응답: body(Bearer 클라이언트용) + 같은 토큰의 HttpOnly 쿠키. 쿠키 Max-Age = 토큰 남은 수명. */
+    private ResponseEntity<?> issued(TokenService.IssuedToken t) {
+        long expiresIn = Math.max(0, Duration.between(Instant.now(), t.expiresAt()).toSeconds());
+        return ResponseEntity.ok()
+                .header(HttpHeaders.SET_COOKIE, cookies.issue(t.value(), Duration.ofSeconds(expiresIn)).toString())
+                .body(new LoginResponse(t.value(), "Bearer", expiresIn));
     }
 
     /**

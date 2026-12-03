@@ -12,6 +12,7 @@ import jakarta.servlet.http.HttpServletRequest;
  *   <tr><th>경로</th><th>인증</th><th>쿠키 읽기</th><th>CSRF</th></tr>
  *   <tr><td>login, signup, recovery, password-reset</td><td>공개</td><td>안 읽음</td><td>면제</td></tr>
  *   <tr><td>logout</td><td>공개</td><td>안 읽음</td><td>쿠키가 실렸으면 필요</td></tr>
+ *   <tr><td>password (변경)</td><td>인증 필수</td><td>읽음</td><td>쿠키면 필요(일반 /api 규칙 — 이 표의 집합에 넣지 않는다)</td></tr>
  * </table>
  *
  * <ul>

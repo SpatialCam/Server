@@ -21,7 +21,7 @@ import com.spatialcam.server.common.InvalidRequestException;
 import com.spatialcam.server.common.LogSafe;
 
 /**
- * 계정 업무: 로그인, 가입, 비밀번호 찾기(기기 인증 → 재설정 토큰), 비밀번호 재설정.
+ * 계정 업무: 로그인, 가입, 비밀번호 찾기(기기 인증 → 재설정 토큰), 비밀번호 재설정, 로그인한 사용자의 비밀번호 변경.
  *
  * <p>로그인·비밀번호 찾기에서는 실패 이유를 <b>구분할 수 없게</b> 한다: 응답이 같고, 걸리는 시간도 같다.
  * 대상이 없을 때도 미리 만든 더미 해시로 BCrypt 비교를 수행한다 — 안 하면 "없으면 즉시, 있으면 ~100 ms" 차이로
@@ -39,6 +39,9 @@ public class AuthService {
     static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_-]{3,32}");
     static final String ROLE_USER = "USER";
     static final String INVALID_RESET = "reset token is invalid or expired";
+    static final String CURRENT_REQUIRED = "current password is required";
+    static final String SAME_PASSWORD = "new password must be different from the current password";
+    static final String WRONG_CURRENT = "current password is incorrect";
 
     private final UserStore users;
     private final CameraCredentials cameras;
@@ -93,7 +96,8 @@ public class AuthService {
      * 공개 가입. 역할은 항상 USER — 요청에 무엇이 오든 서버가 정한다 (요청 필드를 그대로 저장하다 권한이 올라가는
      * mass assignment 를 구조적으로 막는다: 이 메서드는 role 을 인자로 받지 않는다).
      *
-     * <p>토큰은 발급하지 않는다 — 쿠키 발급 경로를 로그인 하나로 유지한다 (대시보드는 이어서 로그인을 호출).
+     * <p>토큰은 발급하지 않는다 — 쿠키 발급 경로를 로그인으로 유지한다 (대시보드는 이어서 로그인을 호출). 예외는 이미 로그인한
+     * 사용자의 비밀번호 변경 하나다({@link #changePassword}).
      *
      * @throws InvalidRequestException 아이디 형식·비밀번호 정책·동의 누락 (→ 400)
      * @throws ConflictException       이미 있는 아이디 (→ 409)
@@ -173,6 +177,55 @@ public class AuthService {
             throw new InvalidRequestException(INVALID_RESET);   // 동시에 들어온 다른 요청이 먼저 바꿈
         }
         log.info("password reset ok username='{}'", user.username());
+    }
+
+    /**
+     * 로그인한 사용자의 비밀번호 변경. 성공하면 credentials_changed_at 이 갱신돼 <b>그 전에 발급된 로그인 토큰이 모두 무효</b>가
+     * 되고(다른 브라우저·기기, 복사된 Bearer 토큰 — 재설정과 같은 규칙), 이 요청에는 새 로그인 토큰을 돌려준다(호출한 세션은 유지).
+     *
+     * <ul>
+     *   <li>입력 검사(빈 값·같은 비밀번호·정책)를 먼저 한다 — 형식이 틀린 요청은 시도로 세지 않고 bcrypt 도 돌리지 않는다.</li>
+     *   <li>현재 비밀번호 확인 실패는 <b>로그인 시도 한도(LOGIN scope)를 공유</b>한다(키 = username·IP, 로그인과 같다). 세션을 훔친
+     *       사람이 로그인과 변경으로 추측 횟수를 두 배로 늘리지 못한다. 대가: 세션을 가진 사람이 일부러 틀리면 그 계정의 로그인이
+     *       잠금 시간 동안 잠긴다 — 이미 유효한 세션이 있어야 하는 일이라 받아들인다(사용자 결정 12-03).</li>
+     *   <li>저장은 재설정과 같은 조건부 UPDATE — 확인한 해시가 그대로일 때만 바꾼다(동시 변경은 하나만 성공).</li>
+     * </ul>
+     *
+     * @param username 인증된 토큰의 주인(sub)
+     * @return 새 로그인 토큰 (발급 시각 ≥ 변경 시각 → 무효화에 걸리지 않는다)
+     * @throws InvalidRequestException 빈 값 · 새 비밀번호 = 현재 · 정책 위반 · 현재 비밀번호 틀림 (→ 400)
+     * @throws com.spatialcam.server.common.TooManyAttemptsException 잠김 (→ 429)
+     * @throws ConflictException 확인과 저장 사이에 다른 요청이 비밀번호를 바꿈 (→ 409)
+     */
+    public TokenService.IssuedToken changePassword(String username, String currentPassword, String newPassword,
+                                                   String clientIp) {
+        if (currentPassword == null || currentPassword.isEmpty()) {
+            throw new InvalidRequestException(CURRENT_REQUIRED);
+        }
+        if (currentPassword.equals(newPassword)) {
+            throw new InvalidRequestException(SAME_PASSWORD);
+        }
+        PasswordPolicy.check(username, newPassword);
+
+        AttemptLimiter.Keys keys = new AttemptLimiter.Keys(username, clientIp, clientIp);
+        attempts.check(AttemptLimiter.Scope.LOGIN, keys);
+        Optional<UserAccount> user = users.findByUserName(username);
+        String hash = user.map(UserAccount::passwordHash).orElse(dummyHash);
+        boolean matches = passwordEncoder.matches(currentPassword, hash);   // 항상 수행
+        if (user.isEmpty() || !matches) {
+            attempts.failed(AttemptLimiter.Scope.LOGIN, keys);
+            log.info("password change failed username='{}'", LogSafe.value(username));   // 인증된 토큰의 주인
+            throw new InvalidRequestException(WRONG_CURRENT);
+        }
+        attempts.succeeded(AttemptLimiter.Scope.LOGIN, keys);
+
+        boolean updated = users.updatePasswordIfUnchanged(username, user.get().passwordHash(),
+                passwordEncoder.encode(newPassword), clock.instant());
+        if (!updated) {
+            throw new ConflictException("password was changed by another request");
+        }
+        log.info("password change ok username='{}'", username);
+        return tokens.issue(user.get());
     }
 
     /**
