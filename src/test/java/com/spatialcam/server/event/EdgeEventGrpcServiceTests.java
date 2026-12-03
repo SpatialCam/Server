@@ -441,8 +441,9 @@ class EdgeEventGrpcServiceTests {
                 .build();
     }
 
+    /** 엣지 형식 "<camera_id>-…" — 서버가 접두어를 검사한다(DeviceContext.checkEventId). */
     private static String uniqueId() {
-        return "test-" + UUID.randomUUID();
+        return "cam-test-" + UUID.randomUUID();
     }
 
     private static int freePort() {

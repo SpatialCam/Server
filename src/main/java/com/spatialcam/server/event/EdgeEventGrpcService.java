@@ -63,8 +63,10 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
             return;
         }
 
-        // 본문 camera_id = 인증된 기기여야 한다 (다르면 PERMISSION_DENIED — 엣지는 이 레코드만 dead-letter)
-        Optional<Status> denied = DeviceContext.checkCamera(request.getCameraId());
+        // 본문 camera_id = 인증된 기기, event_id 접두어 = "<인증된 camera_id>-" 여야 한다
+        // (다르면 PERMISSION_DENIED — 엣지는 이 레코드만 dead-letter)
+        Optional<Status> denied = DeviceContext.checkCamera(request.getCameraId())
+                .or(() -> DeviceContext.checkEventId(request.getEventId()));
         if (denied.isPresent()) {
             log.warn("rejected event id='{}': {} (authenticated camera='{}')", request.getEventId(),
                     denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));

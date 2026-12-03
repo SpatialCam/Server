@@ -51,6 +51,34 @@ public final class DeviceContext {
         return Optional.of(Status.PERMISSION_DENIED.withDescription(MISMATCH_DETAIL));
     }
 
+    static final String FOREIGN_ID_DETAIL = "event_id is not prefixed with the authenticated camera_id";
+
+    /**
+     * 엣지가 정한 event_id(EventDTO.event_id, ClipHeader.event_id·extra_event_ids)가 인증된 기기의 것인지 — 형식
+     * "&lt;camera_id&gt;-&lt;process_start_ms&gt;-&lt;seq&gt;"(proto 501c0e7)의 접두어 "&lt;인증된 camera_id&gt;-" 로 시작해야 한다(사용자 결정
+     * 12-03 (A)). 구분자 '-' 까지 비교한다 — cam-1 이 "cam-10-…" 을 통과하지 않게. 접두어 뒤가 비어 있어도 거부한다.
+     * event_id 는 서버 전체에서 하나뿐인 키라, 다른 카메라 기기가 남의 id 를 미리 써서 그 카메라의 이벤트·클립을 막거나 가로채지 못하게
+     * 한다(7b938cc 의 남은 한계). 정상 엣지는 접두어와 기기 인증이 같은 설정값(cfg.camera_id)이라 거부되지 않는다.
+     * episode_id 는 검사하지 않는다(키가 아니다).
+     *
+     * @return {@link #checkCamera} 와 같은 규칙 — empty = 통과, 다른 카메라의 id 면 PERMISSION_DENIED(엣지는 그 레코드만 dead-letter),
+     *         Context 가 비면 UNAUTHENTICATED, 개발용 인증 끔이면 검사하지 않는다.
+     */
+    public static Optional<Status> checkEventId(String eventId) {
+        AuthenticatedDevice device = KEY.get();
+        if (device == null) {
+            return Optional.of(Status.UNAUTHENTICATED.withDescription(DeviceAuthInterceptor.UNAUTHENTICATED_DETAIL));
+        }
+        if (!device.verified()) {
+            return Optional.empty();
+        }
+        String prefix = device.cameraId() + "-";
+        if (eventId != null && eventId.length() > prefix.length() && eventId.startsWith(prefix)) {
+            return Optional.empty();
+        }
+        return Optional.of(Status.PERMISSION_DENIED.withDescription(FOREIGN_ID_DETAIL));
+    }
+
     /**
      * @param cameraId 인증된 camera_id. {@link #UNVERIFIED_ID} 는 개발용 인증 끔 상태 표시
      */

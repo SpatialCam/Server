@@ -230,7 +230,7 @@ class StreamTests {
     @Test
     void newEventReachesOnlyTheOwner() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
-            String eventId = "test-" + UUID.randomUUID();
+            String eventId = cameraA + "-" + UUID.randomUUID();   // 엣지 형식 — 서버가 접두어를 검사한다
             // 엣지가 SendMetadata 로 보낸 것과 같은 경로 (gRPC 서버의 전송 단계만 건너뜀 — 기기 인증 뒤의 Context 는 직접 넣는다)
             DeviceTestCredentials.runAs(cameraA, () -> grpc.sendMetadata(EventDTO.newBuilder().setEventId(eventId)
                     .setCameraId(cameraA).setType(EventType.EVENT_TYPE_FALL)
@@ -429,7 +429,7 @@ class StreamTests {
 
     /** 엣지가 SendMetadata 로 보낸 낙상 이벤트(설명을 고칠 수 있는 종류) — newEventReachesOnlyTheOwner 와 같은 경로. */
     private String seedFall(String cameraId) {
-        String eventId = "test-" + UUID.randomUUID();
+        String eventId = cameraId + "-" + UUID.randomUUID();   // 엣지 형식 — 서버가 접두어를 검사한다
         DeviceTestCredentials.runAs(cameraId, () -> grpc.sendMetadata(EventDTO.newBuilder().setEventId(eventId)
                 .setCameraId(cameraId).setType(EventType.EVENT_TYPE_FALL)
                 .setWallTimeUnixMs(System.currentTimeMillis()).build(), new NoopObserver()));

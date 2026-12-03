@@ -111,7 +111,7 @@ class DeviceAuthGrpcTests {
     /** 사용자 결정 D: claim 전(owner_id null) 카메라도 인증되면 수신한다 — 주인이 없으니 아무에게도 보이지 않는다. */
     @Test
     void provisionedButUnclaimedCameraIsAccepted() {
-        String id = "e-" + UUID.randomUUID();
+        String id = camera + "-" + UUID.randomUUID();   // 엣지 형식 — 서버가 접두어를 검사한다
 
         assertThat(send(attach(camera, secret), event(id, camera)).getAccepted()).isTrue();
 
@@ -122,7 +122,7 @@ class DeviceAuthGrpcTests {
 
     @Test
     void everyCredentialProblemIsTheSameUnauthenticatedAndStoresNothing() {
-        String id = "e-" + UUID.randomUUID();
+        String id = camera + "-" + UUID.randomUUID();   // 엣지 형식 — 서버가 접두어를 검사한다
 
         for (ClientInterceptor creds : List.of(
                 attach(camera, "d3JvbmctZGV2aWNlLXNlY3Jl"),          // 틀린 비밀번호
@@ -138,7 +138,7 @@ class DeviceAuthGrpcTests {
     /** 클립은 본문을 받기 전에 거부 — 행·오브젝트가 생기지 않는다. */
     @Test
     void clipWithBadCredentialsIsRejectedAndNothingIsStored() throws Exception {
-        String id = "e-" + UUID.randomUUID();
+        String id = camera + "-" + UUID.randomUUID();   // 엣지 형식 — 서버가 접두어를 검사한다
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Throwable> error = new AtomicReference<>();
         StreamObserver<ClipChunk> requests = EdgeEventServiceGrpc.newStub(channel)
@@ -221,11 +221,11 @@ class DeviceAuthGrpcTests {
                 .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
         assertThat(myCamera(jwt)).containsEntry("lastSeenAt", null);                 // 아직 한 번도 안 옴
 
-        send(attach(camera, secret), event("e-" + UUID.randomUUID(), camera));
+        send(attach(camera, secret), event(camera + "-" + UUID.randomUUID(), camera));
         Object first = myCamera(jwt).get("lastSeenAt");
         assertThat(first).isNotNull();
 
-        send(attach(camera, secret), event("e-" + UUID.randomUUID(), camera));     // 간격(60 s) 안 — 다시 쓰지 않는다
+        send(attach(camera, secret), event(camera + "-" + UUID.randomUUID(), camera));     // 간격(60 s) 안 — 다시 쓰지 않는다
         assertThat(myCamera(jwt).get("lastSeenAt")).isEqualTo(first);
 
         assertUnauthenticated(() -> send(attach(camera, "d3JvbmctZGV2aWNlLXNlY3Jl"), event("e-x", camera)));
@@ -260,7 +260,7 @@ class DeviceAuthGrpcTests {
      */
     @Test
     void grpcPathOnTheRestPortNeverReachesTheService() {
-        String id = "e-" + UUID.randomUUID();
+        String id = camera + "-" + UUID.randomUUID();   // 엣지 형식 — 서버가 접두어를 검사한다
         byte[] message = event(id, camera).toByteArray();
         byte[] framed = new byte[5 + message.length];                 // gRPC 프레임: 압축 플래그 1 + 길이 4 + 본문
         java.nio.ByteBuffer.wrap(framed).put((byte) 0).putInt(message.length).put(message);
@@ -286,7 +286,7 @@ class DeviceAuthGrpcTests {
         human.put(Metadata.Key.of("cookie", Metadata.ASCII_STRING_MARSHALLER), AuthCookies.NAME + "=" + jwt);
 
         assertUnauthenticated(() -> send(MetadataUtils.newAttachHeadersInterceptor(human),
-                event("e-" + UUID.randomUUID(), camera)));
+                event(camera + "-" + UUID.randomUUID(), camera)));
     }
 
     // ---------------------------------------------------------------- helpers

@@ -68,7 +68,7 @@ class ClipUploadObserverTests {
         // 콜백은 interceptor 가 붙인 기기 Context 안에서 불린다 — 같은 조건을 만든다
         DeviceTestCredentials.runAs(DeviceTestCredentials.CAMERA, () -> {
             observer.onNext(ClipChunk.newBuilder().setHeader(ClipHeader.newBuilder()
-                    .setEventId("test-commit-failure").setCameraId(DeviceTestCredentials.CAMERA)
+                    .setEventId("cam-test-commit-failure").setCameraId(DeviceTestCredentials.CAMERA)
                     .setContentType("video/mp4").setTotalBytes(video.length)).build());
             observer.onNext(ClipChunk.newBuilder().setData(ByteString.copyFrom(video)).build());
             observer.onCompleted();

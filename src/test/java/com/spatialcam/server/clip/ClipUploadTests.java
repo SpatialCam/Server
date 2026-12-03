@@ -214,7 +214,7 @@ class ClipUploadTests {
         try {
             EdgeEventServiceGrpc.EdgeEventServiceStub stub = EdgeEventServiceGrpc.newStub(shared);
             String idA = uniqueId();
-            String idB = uniqueId();
+            String idB = idFor(camB);
             String idX = uniqueId();
             byte[] video = randomBytes(300_000);
             Call a = openStream(stub.withInterceptors(DeviceTestCredentials.attach(DeviceTestCredentials.CAMERA,
@@ -411,8 +411,13 @@ class ClipUploadTests {
         return b;
     }
 
+    /** 엣지 형식 "<camera_id>-…" — 서버가 접두어를 검사한다(DeviceContext.checkEventId). */
     private static String uniqueId() {
-        return "test-" + UUID.randomUUID();
+        return idFor("cam-test");
+    }
+
+    private static String idFor(String cameraId) {
+        return cameraId + "-" + UUID.randomUUID();
     }
 
     private static int freePort() {

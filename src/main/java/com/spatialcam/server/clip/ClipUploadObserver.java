@@ -92,7 +92,16 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
         }
         // 헤더 camera_id = 인증된 기기여야 한다 — 스테이징 파일을 만들기 전, data 를 하나도 받기 전에 끊는다.
         // (콜백은 interceptor 가 붙인 gRPC Context 안에서 불린다)
-        Optional<Status> denied = DeviceContext.checkCamera(h.getCameraId());
+        // event_id·extra_event_ids 도 "<인증된 camera_id>-" 접두어여야 한다(DeviceContext.checkEventId). extra 가 하나라도 남의 것이면
+        // 클립 전체를 거부한다 — 정상 엣지는 만들 수 없는 헤더(모든 id 가 같은 cfg.camera_id 접두어)라 기기 결함·위조 신호이고,
+        // 공백·중복처럼 무해한 결함을 걸러 내는 것(ClipIngest.extraEventIds)과 다르다. 본문 camera_id 불일치와 같은 분류.
+        Optional<Status> denied = DeviceContext.checkCamera(h.getCameraId())
+                .or(() -> DeviceContext.checkEventId(h.getEventId()))
+                .or(() -> h.getExtraEventIdsList().stream()
+                        .filter(id -> !id.isBlank())
+                        .map(DeviceContext::checkEventId)
+                        .flatMap(Optional::stream)
+                        .findFirst());
         if (denied.isPresent()) {
             log.warn("rejected clip (event_id={}): {} (authenticated camera='{}')", h.getEventId(),
                     denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));

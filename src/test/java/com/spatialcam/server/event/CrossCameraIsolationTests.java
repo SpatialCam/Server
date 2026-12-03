@@ -151,16 +151,34 @@ class CrossCameraIsolationTests {
     }
 
     /**
-     * B 가 A 의 (아직 안 온) 이벤트 id 로 클립을 먼저 올려 두어도: A 의 피드·인덱싱에는 클립이 없고, B 의 주인은 A 의 이벤트를 보지
-     * 못한다. 남는 한계 — 그 뒤 A 의 진짜 클립은 거부된다(id 를 미리 알아야 하는 공격. event_id 앞부분 검사로 막을 수 있다, 보고서).
+     * B 가 A 의 (아직 안 온) 이벤트 id 로 클립을 먼저 올리려 해도 접두어 검사가 거부한다(사용자 결정 (A)) → A 의 이벤트·클립은 정상.
+     * 7b938cc 의 남은 한계(먼저 올린 클립 때문에 A 의 진짜 클립이 거부됨)가 닫혔다.
      */
     @Test
-    void aClipSquattedBeforeMyEventIsNeverShownOnIt() throws Exception {
+    void aClipForMyFutureEventIdIsRefusedSoMyRealClipStillArrives() throws Exception {
         String id = uniqueId();
         byte[] video = bytes(50_000, 6);
-        assertThat(upload(channelB, header(id, cameraB, video.length)
-                .setKeyframeJpeg(ByteString.copyFrom(bytes(500, 7))).build(), video).getAccepted()).isTrue();
+        assertDenied(() -> upload(channelB, header(id, cameraB, video.length).build(), video));
+
         assertThat(send(channelA, fall(id, cameraA)).getAccepted()).isTrue();
+        byte[] real = bytes(50_000, 8);
+        assertThat(upload(channelA, header(id, cameraA, real.length).build(), real).getAccepted()).isTrue();
+        assertThat(feed.byIds(ownerA, List.of(id))).singleElement()
+                .satisfies(r -> assertThat(r.clipKey()).isEqualTo("clips/" + cameraA + "/" + id + ".mp4"));
+    }
+
+    /**
+     * 읽기 방어(7b938cc)는 그대로: 접두어 검사 이전에 저장됐을 수 있는 다른 카메라의 클립 행은 A 의 피드·인덱싱에 보이지 않고, B 의 주인은
+     * A 의 이벤트를 보지 못한다.
+     */
+    @Test
+    void aForeignClipRowStoredBeforeThePrefixCheckIsNeverShown() {
+        String id = uniqueId();
+        assertThat(send(channelA, fall(id, cameraA)).getAccepted()).isTrue();
+        jdbc.sql("""
+                        insert into clips (event_id, camera_id, object_key, content_type, size_bytes, keyframe_key)
+                        values (:id, :camera, 'clips/legacy.mp4', 'video/mp4', 1, 'keyframes/legacy.jpg')
+                        """).param("id", id).param("camera", cameraB).update();
 
         assertThat(feed.byIds(ownerA, List.of(id))).singleElement()
                 .satisfies(r -> assertThat(r.clipKey()).isNull());
@@ -171,9 +189,49 @@ class CrossCameraIsolationTests {
                     assertThat(t.needsImage()).isFalse();
                     assertThat(t.keyframeKey()).isNull();
                 });
+    }
 
-        byte[] real = bytes(50_000, 8);
-        assertDenied(() -> upload(channelA, header(id, cameraA, real.length).build(), real));
+    // ---------------------------------------------------------------- event_id 접두어 (사용자 결정 12-03 (A))
+
+    /**
+     * 접두어는 구분자 '-' 까지 비교한다: 카메라 X 는 "X0-…"(카메라 X0 의 id)를 쓸 수 없고, 카메라 X0 은 "X-…" 를 쓸 수 없다.
+     * 메타·클립 둘 다.
+     */
+    @Test
+    void aPrefixThatIsOnlyTheStartOfAnotherCameraIdIsRefused() throws Exception {
+        String longer = cameraA + "0";                        // cam-1 과 cam-10 관계
+        ManagedChannel channelLonger = channel(longer, SECRET_B);
+        try {
+            assertDenied(() -> send(channelA, fall(idFor(longer), cameraA)));
+            assertDenied(() -> send(channelLonger, fall(idFor(cameraA), longer)));
+            byte[] video = bytes(20_000, 11);
+            assertDenied(() -> upload(channelA, header(idFor(longer), cameraA, video.length).build(), video));
+            assertThat(send(channelLonger, fall(idFor(longer), longer)).getAccepted()).isTrue();
+            assertThat(send(channelA, fall(idFor(cameraA), cameraA)).getAccepted()).isTrue();
+        } finally {
+            channelLonger.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * extra_event_ids 가 하나라도 다른 카메라 id 면 클립 전체를 거부한다(정상 엣지는 만들 수 없는 헤더 — 결함·위조 신호). 공백은 무해한
+     * 결함이라 S2 처럼 걸러 낸다. 거부되면 대표 클립도 저장되지 않는다.
+     */
+    @Test
+    void oneForeignExtraEventIdRefusesTheWholeClip() throws Exception {
+        String rep = uniqueId();
+        byte[] video = bytes(20_000, 12);
+        assertDenied(() -> upload(channelA, header(rep, cameraA, video.length)
+                .addExtraEventIds(uniqueId()).addExtraEventIds(idFor(cameraB)).build(), video));
+        assertThat(jdbc.sql("select count(*) from clips where event_id = ?").param(rep).query(Integer.class).single())
+                .isZero();
+        assertNoObject("clips/" + cameraA + "/" + rep + ".mp4");
+
+        String ok = uniqueId();
+        assertThat(upload(channelA, header(rep, cameraA, video.length).addExtraEventIds(ok).addExtraEventIds("")
+                .build(), video).getAccepted()).isTrue();
+        assertThat(jdbc.sql("select event_id from clip_event_links where clip_event_id = ?").param(rep)
+                .query(String.class).list()).containsExactly(ok);
     }
 
     /** 같은 event_id 의 이벤트를 B 가 보내면 거부 — A 의 이벤트 행·raw 그대로, B 의 감지 행·사진 없음. */
@@ -325,8 +383,13 @@ class CrossCameraIsolationTests {
         return b;
     }
 
-    private static String uniqueId() {
-        return "test-" + UUID.randomUUID();
+    /** A 의 event_id — 엣지 형식 "<camera_id>-…". B 가 이 id 를 쓰면 접두어 검사가 먼저 거부한다(7b938cc 의 저장 방어는 그 뒤에). */
+    private String uniqueId() {
+        return idFor(cameraA);
+    }
+
+    private static String idFor(String cameraId) {
+        return cameraId + "-" + UUID.randomUUID();
     }
 
     private static int freePort() {
