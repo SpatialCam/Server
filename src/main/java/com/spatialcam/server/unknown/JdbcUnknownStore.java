@@ -24,6 +24,10 @@ public class JdbcUnknownStore implements UnknownStore {
 
     private final JdbcClient jdbc;
 
+    /**
+     * 다른 카메라가 남의 event_id 로 감지를 보내는 경우는 수신 경로가 먼저 거부한다(EdgeEventGrpcService). 그래도 남은 불일치 행은
+     * events.raw 를 읽고 고치는 쪽이 카메라를 맞춰 막는다({@link #loadRawEvent}, JdbcProfileStore.rawEvent/replaceRaw).
+     */
     @Override
     public boolean insertIfAbsent(UnknownDetection d) {
         int rows = jdbc.sql("""
@@ -83,7 +87,12 @@ public class JdbcUnknownStore implements UnknownStore {
 
     @Override
     public Optional<byte[]> loadRawEvent(String eventId) {
-        return jdbc.sql("select raw from events where event_id = :eventId")
+        // 그 감지 행과 같은 카메라의 이벤트만(심층 방어 — insertIfAbsent 와 같은 조건)
+        return jdbc.sql("""
+                        select e.raw from events e
+                        join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
+                        where e.event_id = :eventId
+                        """)
                 .param("eventId", eventId)
                 .query(byte[].class)
                 .optional();

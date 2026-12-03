@@ -182,6 +182,20 @@ class CandidateFrameTests {
         assertThat(CandidateFrameService.normalized(new int[] {200, 0, 10, 10}, 100, 100)).isNull();   // 프레임 밖
     }
 
+    /**
+     * 사용자 격리(12-03): 같은 event_id 의 클립 행이 다른 카메라 것이면(다른 기기가 남의 id 로 올림 — 수신 경로가 막지만 이미 있던 행·
+     * 경쟁 대비) 그 대표 프레임은 후보 팝업에 쓰지 않는다.
+     */
+    @Test
+    void aKeyframeRowFromAnotherCameraIsNeverPicked() {
+        String candidate = unknownEvent(TRACK, base, "unknown-72");
+        String source = subjectEvent(TRACK, base.minusSeconds(1), null, new int[] {128, 72, 256, 360}, false);
+        jdbc.sql("update clips set camera_id = 'cam-intruder', keyframe_key = 'keyframes/cam-intruder/x.jpg'"
+                + " where event_id = :id").param("id", source).update();
+
+        frame(alice, candidate, 404);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** UnknownDetected 이벤트 + 감지 행 (수신 경로가 남기는 것). */

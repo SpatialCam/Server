@@ -11,7 +11,15 @@ public interface ClipStore {
      *
      * <p>반환 시점에 커밋 완료 — 호출자는 반환 직후 ack 를 보낸다.
      *
+     * <p>기존 행의 카메라가 다르면 갱신하지 않고 {@link ClipOwnershipConflict} (연결도 쓰지 않는다 — 롤백).
+     *
      * @return true = 새 행, false = 기존 행 갱신(재전송)
      */
     boolean upsert(ClipRecord clip);
+
+    /**
+     * 이 event_id 가 다른 카메라의 것인가 — 다른 카메라의 클립 행 또는 이벤트 행이 있다. 오브젝트를 올리기 <b>전에</b> 본다.
+     * 동시에 들어온 경쟁은 {@link #upsert} 의 카메라 조건과 카메라별 오브젝트 키가 막는다.
+     */
+    boolean ownedByAnotherCamera(String eventId, String cameraId);
 }

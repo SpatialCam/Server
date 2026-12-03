@@ -192,7 +192,12 @@ public class JdbcProfileStore implements ProfileStore {
 
     @Override
     public Optional<byte[]> rawEvent(String eventId) {
-        return jdbc.sql("select raw from events where event_id = :id")
+        // 감지 행과 같은 카메라의 이벤트만(심층 방어 — JdbcUnknownStore 와 같은 조건)
+        return jdbc.sql("""
+                        select e.raw from events e
+                        join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
+                        where e.event_id = :id
+                        """)
                 .param("id", eventId)
                 .query(byte[].class)
                 .optional();
@@ -200,7 +205,11 @@ public class JdbcProfileStore implements ProfileStore {
 
     @Override
     public void replaceRaw(String eventId, byte[] raw) {
-        jdbc.sql("update events set raw = :raw where event_id = :id")
+        jdbc.sql("""
+                        update events e set raw = :raw
+                        where e.event_id = :id
+                          and exists (select 1 from unknowns u where u.event_id = e.event_id and u.camera_id = e.camera_id)
+                        """)
                 .param("raw", raw)
                 .param("id", eventId)
                 .update();

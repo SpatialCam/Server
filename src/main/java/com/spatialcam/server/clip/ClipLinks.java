@@ -5,7 +5,9 @@ package com.spatialcam.server.clip;
  *
  * <p>규칙(조회하는 모든 곳이 같게):
  * <ol>
- *   <li>그 이벤트 자신이 대표인 클립(clips.event_id = 이벤트)이 있으면 그것. 병합을 끈 엣지·병합 전 클립과 같은 동작.</li>
+ *   <li>그 이벤트 자신이 대표인 클립(clips.event_id = 이벤트)이 있으면 그것. 병합을 끈 엣지·병합 전 클립과 같은 동작.
+ *       클립 행의 카메라 = 이벤트의 카메라일 때만 — event_id 는 엣지가 정하는 문자열이라 다른 카메라 기기가 같은 id 로 올린 클립이
+ *       남의 이벤트에 붙지 않게(사용자 격리, 12-03). 쓰기 쪽도 막지만({@link ClipIngest}) 읽기에서도 한 번 더 건다.</li>
  *   <li>없으면 그 이벤트를 연결한 클립 — 연결 행의 카메라 = 이벤트의 카메라일 때만(V17 주석, 심층 방어). 여러 클립이 연결했으면
  *       가장 최근에 (재)수신된 것, 같으면 대표 event_id 순(결과가 흔들리지 않게).</li>
  * </ol>
@@ -40,12 +42,12 @@ public final class ClipLinks {
                     select own.event_id, own.object_key, own.content_type, own.start_time, own.end_time,
                            own.event_time, own.keyframe_key, own.updated_at, false as linked
                     from clips own
-                    where own.event_id = %2$s
+                    where own.event_id = %2$s and own.camera_id = %3$s
                     union all
                     (select lk.event_id, lk.object_key, lk.content_type, lk.start_time, lk.end_time,
                             %4$s, null::text, lk.updated_at, true
                      from clip_event_links l
-                     join clips lk on lk.event_id = l.clip_event_id
+                     join clips lk on lk.event_id = l.clip_event_id and lk.camera_id = l.camera_id
                      where l.event_id = %2$s and l.camera_id = %3$s
                      order by lk.updated_at desc, lk.event_id
                      limit 1)

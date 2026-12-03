@@ -16,7 +16,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 검증이 끝난 클립 1개를 저장한다: 오브젝트 → 메타 행 순서.
+ * 검증이 끝난 클립 1개를 저장한다: 소유 확인 → 오브젝트 → 메타 행 순서.
+ *
+ * <p><b>오브젝트 키</b>: clips/&lt;camera_id&gt;/&lt;event_id&gt;.&lt;ext&gt;, keyframes/&lt;camera_id&gt;/&lt;event_id&gt;.jpg (12-03 —
+ * 카메라 격리). 그 전에 저장된 행은 옛 키(clips/&lt;event_id&gt;…)를 그대로 가리킨다(행에 키가 저장돼 있어 읽기는 무관).
  *
  * <p><b>순서가 불변식을 만든다</b>: 행은 오브젝트 업로드가 끝난 뒤에만 생기므로
  * "clips 행이 있으면 오브젝트도 있다" 가 항상 성립한다. 업로드 후 행 저장이 실패하면
@@ -41,18 +44,27 @@ public class ClipIngest {
         String contentType = header.getContentType().isBlank()
                 ? "application/octet-stream" : header.getContentType();
 
-        String objectKey = "clips/" + eventId + extensionOf(contentType);
+        String cameraId = header.getCameraId();
+        // 남의 event_id 면 오브젝트를 올리기 전에 거부(사용자 격리 — ClipOwnershipConflict 설명)
+        if (clips.ownedByAnotherCamera(eventId, cameraId)) {
+            throw new ClipOwnershipConflict(eventId, cameraId);
+        }
+
+        // 키에 카메라를 넣는다: 위 검사와 행 저장 사이에 다른 카메라가 같은 id 로 들어와도 남의 오브젝트를 덮어쓰지 못하게.
+        // (camera_id 는 '/' 를 포함할 수 없다 — CameraService.CAMERA_ID. 인증을 끈 개발 모드만 대비해 바꿔 둔다)
+        String prefix = cameraId.replace('/', '_') + "/" + eventId;
+        String objectKey = "clips/" + prefix + extensionOf(contentType);
         storage.put(objectKey, staged, contentType);
 
         String keyframeKey = null;
         if (!header.getKeyframeJpeg().isEmpty()) {
-            keyframeKey = "keyframes/" + eventId + ".jpg";
+            keyframeKey = "keyframes/" + prefix + ".jpg";
             storage.put(keyframeKey, header.getKeyframeJpeg().toByteArray(), "image/jpeg");
         }
 
         boolean first = clips.upsert(new ClipRecord(
                 eventId,
-                header.getCameraId(),
+                cameraId,
                 objectKey,
                 contentType,
                 header.getTotalBytes(),

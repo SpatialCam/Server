@@ -172,6 +172,10 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
             done = true;
             response.onNext(ACCEPTED);
             response.onCompleted();
+        } catch (ClipOwnershipConflict e) {
+            // 남의 event_id — 재전송해도 같다. 본문 camera_id 불일치와 같은 분류(엣지는 그 클립만 dead-letter)
+            log.warn("rejected clip (event_id={}): {}", header.getEventId(), e.getMessage());
+            fail(Status.PERMISSION_DENIED.withDescription("event_id belongs to another camera"));
         } catch (RuntimeException e) {
             // 스트림 콜백 안에서 직접 응답한다(예외를 던져 전역 핸들러에 맡기지 않음) → 같은 분류를 여기서 적용
             if (StorageFailures.isTransient(e)) {

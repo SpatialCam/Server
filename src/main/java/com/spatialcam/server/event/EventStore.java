@@ -21,4 +21,10 @@ public interface EventStore {
      * @throws org.springframework.dao.DataAccessException 저장소 장애
      */
     boolean saveIfAbsent(EventRecord event);
+
+    /**
+     * 저장된 이벤트의 카메라. 중복(saveIfAbsent = false)이 같은 카메라의 재전송인지, 다른 카메라가 같은 event_id 를 쓴 것인지
+     * 가르는 데 쓴다(사용자 격리, 12-03).
+     */
+    java.util.Optional<String> cameraOf(String eventId);
 }

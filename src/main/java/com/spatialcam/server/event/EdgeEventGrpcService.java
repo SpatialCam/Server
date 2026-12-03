@@ -90,6 +90,17 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
                     request.getTypeValue(), request.getWallTimeUnixMs());
             publishSafely(new EventRecorded(request.getEventId(), request.getCameraId(), request.getTypeValue()));
         } else {
+            // 이미 있는 event_id 가 다른 카메라의 것이면 재전송이 아니다 — 받은 척하지 않고(남의 행은 그대로) 거부한다.
+            // 아래 UnknownIngest 도 타지 않는다: 남의 이벤트 id 로 감지 행을 만들면 사진 업로드·프로필 삭제 정리가 남의 events.raw 를
+            // 읽고 고친다(사용자 격리, 12-03). 정상 엣지는 event_id 앞에 자기 camera_id 를 붙이므로(proto 형식) 일어나지 않는다.
+            Optional<String> owner = store.cameraOf(request.getEventId());
+            if (owner.isPresent() && !owner.get().equals(request.getCameraId())) {
+                log.warn("rejected event id={} from camera={}: event_id belongs to another camera",
+                        request.getEventId(), request.getCameraId());
+                responseObserver.onError(Status.PERMISSION_DENIED
+                        .withDescription("event_id belongs to another camera").asRuntimeException());
+                return;
+            }
             log.info("duplicate event id={} (already stored) -> ack", request.getEventId());
         }
 

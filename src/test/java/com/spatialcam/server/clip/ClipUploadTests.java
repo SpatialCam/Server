@@ -111,8 +111,8 @@ class ClipUploadTests {
                 video, video.length);
 
         assertThat(ack.getAccepted()).isTrue();
-        assertThat(objectBytes("clips/" + id + ".mp4")).isEqualTo(video);
-        assertThat(objectBytes("keyframes/" + id + ".jpg")).isEqualTo(keyframe);
+        assertThat(objectBytes("clips/cam-test/" + id + ".mp4")).isEqualTo(video);
+        assertThat(objectBytes("keyframes/cam-test/" + id + ".jpg")).isEqualTo(keyframe);
         assertThat(clipRows(id)).isEqualTo(1);
         assertThat(jdbc.sql("select size_bytes from clips where event_id = ?").param(id)
                 .query(Long.class).single()).isEqualTo(video.length);
@@ -133,7 +133,7 @@ class ClipUploadTests {
         assertThat(upload(header(id, video.length).build(), video, video.length).getAccepted()).isTrue();
 
         assertThat(clipRows(id)).isEqualTo(1);
-        assertThat(objectBytes("clips/" + id + ".mp4")).isEqualTo(video);
+        assertThat(objectBytes("clips/cam-test/" + id + ".mp4")).isEqualTo(video);
     }
 
     // ---------------------------------------------------------------- 클립 병합 (extra_event_ids → V17 연결)
@@ -183,7 +183,7 @@ class ClipUploadTests {
                 Status.Code.INVALID_ARGUMENT);
 
         assertThat(clipRows(id)).isZero();
-        assertNoObject("clips/" + id + ".mp4");
+        assertNoObject("clips/cam-test/" + id + ".mp4");
         assertStagingEmpty();
     }
 
@@ -197,7 +197,7 @@ class ClipUploadTests {
                 Status.Code.PERMISSION_DENIED);
 
         assertThat(clipRows(id)).isZero();
-        assertNoObject("clips/" + id + ".mp4");
+        assertNoObject("clips/cam-test/" + id + ".mp4");
         assertStagingEmpty();
     }
 
@@ -272,7 +272,7 @@ class ClipUploadTests {
         // 서버는 취소를 비동기로 받는다 → 스테이징 파일이 지워질 때까지 기다림
         await().atMost(Duration.ofSeconds(5)).untilAsserted(this::assertStagingEmpty);
         assertThat(clipRows(id)).isZero();
-        assertNoObject("clips/" + id + ".mp4");
+        assertNoObject("clips/cam-test/" + id + ".mp4");
     }
 
     // ---------------------------------------------------------------- 스토리지 장애 → UNAVAILABLE → 재전송 성공
@@ -297,7 +297,7 @@ class ClipUploadTests {
         // 엣지 동작 재현: UNAVAILABLE 이면 처음부터 다시 보냄 (resume 없음)
         assertThat(uploadWithRetry(header(id, video.length).build(), video).getAccepted()).isTrue();
         assertThat(clipRows(id)).isEqualTo(1);
-        assertThat(objectBytes("clips/" + id + ".mp4")).isEqualTo(video);
+        assertThat(objectBytes("clips/cam-test/" + id + ".mp4")).isEqualTo(video);
     }
 
     // ---------------------------------------------------------------- helpers

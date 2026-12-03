@@ -20,6 +20,7 @@ public class JdbcClipStore implements ClipStore {
 
     // RETURNING (xmax = 0): PostgreSQL 에서 이 문장이 새 행을 넣었으면 true, 기존 행을 갱신했으면 false.
     // (갱신된 행은 xmax 에 이 트랜잭션 id 가 기록된다) — 로그에서 최초 수신/재전송 구분용.
+    // where clips.camera_id = excluded.camera_id: 다른 카메라의 행은 덮어쓰지 않는다 → 0행(빈 결과) → ClipOwnershipConflict.
     private static final String UPSERT = """
             insert into clips (event_id, camera_id, object_key, content_type, size_bytes,
                                start_time, end_time, event_time,
@@ -41,6 +42,7 @@ public class JdbcClipStore implements ClipStore {
                 truncated    = excluded.truncated,
                 keyframe_key = coalesce(excluded.keyframe_key, clips.keyframe_key),
                 updated_at   = now()
+            where clips.camera_id = excluded.camera_id
             returning (xmax = 0) as inserted
             """;
 
@@ -82,6 +84,18 @@ public class JdbcClipStore implements ClipStore {
         return inserted;
     }
 
+    @Override
+    public boolean ownedByAnotherCamera(String eventId, String cameraId) {
+        return jdbc.sql("""
+                        select exists(select 1 from clips where event_id = :id and camera_id <> :camera)
+                            or exists(select 1 from events where event_id = :id and camera_id <> :camera)
+                        """)
+                .param("id", eventId)
+                .param("camera", cameraId)
+                .query(Boolean.class)
+                .single();
+    }
+
     private boolean upsertClip(ClipRecord c) {
         return jdbc.sql(UPSERT)
                 .param("eventId", c.eventId())
@@ -98,7 +112,8 @@ public class JdbcClipStore implements ClipStore {
                 .param("truncated", c.truncated())
                 .param("keyframeKey", c.keyframeKey(), Types.VARCHAR)
                 .query(Boolean.class)
-                .single();
+                .optional()
+                .orElseThrow(() -> new ClipOwnershipConflict(c.eventId(), c.cameraId()));
     }
 
     private static OffsetDateTime toTimestamp(Instant t) {

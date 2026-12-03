@@ -123,7 +123,15 @@ public class JdbcEventStore implements EventStore {
         return rows > 0;
     }
 
-    /** box 의 i 번째 값(x, y, w, h) 열. box 미설정이면 null 원소. */
+    @Override
+    public java.util.Optional<String> cameraOf(String eventId) {
+        return jdbc.sql("select camera_id from events where event_id = :id")
+                .param("id", eventId)
+                .query(String.class)
+                .optional();
+    }
+
+        /** box 의 i 번째 값(x, y, w, h) 열. box 미설정이면 null 원소. */
     private static Integer[] boxColumn(List<EventRecord.Participant> companions, int i) {
         return companions.stream().map(p -> p.box() == null ? null : p.box()[i]).toArray(Integer[]::new);
     }
