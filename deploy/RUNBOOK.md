@@ -148,6 +148,11 @@ nano .env    # DB_PASSWORD·JWT_SECRET·ADMIN_PASSWORD·QDRANT_API_KEY 는 `open
 
 사본은 비밀번호 관리자에만. `JWT_SECRET`·`DB_PASSWORD` 는 한 번 정하면 바꾸지 않는다(토큰 무효·DB 볼륨 비밀번호 불일치).
 
+**`GRPC_DEVICE_AUTH` 는 넣지 않는다**(기본 true = 기기 인증). 끄면 event_id 접두어 검사·본문 camera_id 검사도 함께 꺼진다. 서버는
+gRPC 를 loopback 이 아닌 주소에 열 때 인증 끔을 거부하지만(이 compose 는 `GRPC_ADDRESS: 0.0.0.0` 고정이라 기동 실패), **앱을 호스트에서
+직접 loopback bind 로 띄우고 nginx 가 `grpc_pass 127.0.0.1:50051` 로 넘기는 구성은 그 검사가 못 잡는다** — 그 구성에서는
+`GRPC_DEVICE_AUTH=false` 금지(외부 기기가 인증 없이 아무 camera_id 로 보낼 수 있다).
+
 ## 4. 이미지 받기·기동 (nginx 빼고)
 
 ```bash
@@ -229,6 +234,20 @@ curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
 2. 평가 사용자 가입(대시보드).
 3. 카메라 출고: 관리자 화면 또는 `POST /api/admin/cameras {"cameraId":"cam-eval64-01"}` → 응답의 `deviceSecret` 은 **한 번만** 나온다.
    사용자가 Jetson 의 `DEVICE_SECRET_FILE`(0600)에 직접 옮긴다 — 채팅·로그·argv 금지.
+   - **camera_id 겹침 규칙**: 엣지 event_id 는 `"<camera_id>-…"` 이고 서버는 그 접두어로 기기를 가른다. 그래서 기존 id 와 `-` 경계로
+     이어지는 id 는 **양방향으로** 출고되지 않는다 — 기존 `cam-1` 이 있으면 `cam-1-2`(아래), 기존 `cam-1-2` 가 있으면 `cam-1`(위)이
+     **409**("cameraId must not extend, or be extended by, an existing camera id at a '-' boundary …", 상대 id 는 응답에 없음).
+     `cam-10`·`cam-1_2`·`cam-1.2` 처럼 경계에 `-` 가 없는 비슷한 id, 대소문자만 다른 id 는 출고된다. 409 면 다른 id 를 고른다.
+   - **배포 전 점검**(이 규칙 이전에 출고된 행): 결과가 비어 있어야 한다.
+     ```bash
+     dc exec -T postgres psql -U spatialcam -d spatialcam -c \
+       "select a.camera_id, b.camera_id from cameras a join cameras b on starts_with(b.camera_id, a.camera_id || '-');"
+     ```
+     서버도 기동 때마다 같은 검사를 하고 쌍마다 WARN `camera ids overlap at a '-' boundary: '<짧은 id>' is a prefix of '<긴 id>'` 를 남긴다.
+   - **결과·WARN 이 있으면**(사람이 결정): 짧은 쪽 기기는 긴 쪽 기기의 event_id 를 통과시킬 수 있다(남의 데이터를 읽거나 덮어쓰지는
+     못하지만, id 를 맞혀 선점하면 긴 쪽 기기의 이벤트·클립이 거부된다). 둘 중 한 기기를 **새 id 로 다시 출고** — 겹치지 않는 새 id 로
+     출고 → 새 `deviceSecret` 을 사용자가 그 Jetson 의 `DEVICE_SECRET_FILE` 에 옮기고 엣지 `CAMERA_ID` 를 새 id 로 바꿔 재시작 → 주인이
+     대시보드에서 새 카메라를 claim. 옛 id 의 이벤트·프로필은 옛 카메라에 남는다(옮기는 기능 없음) — 어느 쪽을 바꿀지는 그 영향을 보고 정한다.
 4. 평가 사용자가 대시보드에서 카메라 claim.
 
 ## 7. 링크·업로드 smoke check (배포·재기동마다)
