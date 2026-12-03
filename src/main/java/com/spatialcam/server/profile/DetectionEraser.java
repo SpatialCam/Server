@@ -98,7 +98,7 @@ public class DetectionEraser {
      * 지울 것이 없으면 같은 배열을 돌려준다. 해석할 수 없는 raw 는 생체 정보가 들어 있을 수 있으므로 빈 바이트로 바꾼다
      * (그 이벤트의 정형 컬럼 — 종류·시각·카메라 — 은 events 행에 남는다).
      */
-    static byte[] scrub(String eventId, byte[] raw) {
+    public static byte[] scrub(String eventId, byte[] raw) {
         EventDTO event;
         try {
             event = EventDTO.parseFrom(raw);

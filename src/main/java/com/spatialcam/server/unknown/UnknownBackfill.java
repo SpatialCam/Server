@@ -49,7 +49,14 @@ public class UnknownBackfill implements ApplicationRunner {
             for(byte[] raw : batch){
                 try{
                     var detection = UnknownMapper.from(EventDTO.parseFrom(raw));
-                    if(detection.isPresent() && unknowns.insertIfAbsent(detection.get())){
+                    if(detection.isEmpty()){
+                        continue;
+                    }
+                    UnknownStore.Recorded result = unknowns.record(detection.get());
+                    if(result == UnknownStore.Recorded.ERASED){
+                        unknowns.scrubRaw(detection.get().eventId());   // 지운 사람 — raw 의 얼굴 데이터도 남기지 않는다
+                    }
+                    if(result != UnknownStore.Recorded.DUPLICATE){
                         recorded++;
                     }
                 } catch (InvalidProtocolBufferException e){

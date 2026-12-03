@@ -84,7 +84,9 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
                     request.getEventId(), request.getTypeValue());
         }
 
-        boolean inserted = store.saveIfAbsent(EventMapper.toRecord(request));  // 반환 = 커밋 완료
+        // 지운 사람의 늦게 온 감지면 얼굴 데이터를 뺀 사본으로 저장한다(raw 에 한 번도 들어가지 않게, 사용자 결정 12-03)
+        EventDTO event = unknownIngest.withoutErasedFaceData(request);
+        boolean inserted = store.saveIfAbsent(EventMapper.toRecord(event));  // 반환 = 커밋 완료
 
         if (inserted) {
             log.info("stored event id={} camera={} type={} wall_ms={}",
@@ -107,7 +109,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
         }
 
         // 중복이어도 호출: events 만 커밋되고 죽었던 경우를 재전송이 메운다 (내부 INSERT 도 멱등)
-        unknownIngest.onEventStored(request);
+        unknownIngest.onEventStored(event);
 
         responseObserver.onNext(ACCEPTED);
         responseObserver.onCompleted();

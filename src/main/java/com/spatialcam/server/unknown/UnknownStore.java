@@ -8,8 +8,41 @@ import java.util.Optional;
  */
 public interface UnknownStore {
 
-    /** @return true = 새로 기록, false = 이미 있던 event_id (엣지 재전송) */
-    boolean insertIfAbsent(UnknownDetection detection);
+    /** @return true = 새로 기록(지운 사람의 감지 포함), false = 이미 있던 event_id (엣지 재전송) */
+    default boolean insertIfAbsent(UnknownDetection detection) {
+        return record(detection) != Recorded.DUPLICATE;
+    }
+
+    /** {@link #record} 결과. */
+    enum Recorded {
+        /** 새 후보 — 사진 업로드·알림 대상. */
+        NEW,
+        /**
+         * 지운 사람의 늦게 온 감지(사용자 결정 12-03): 같은 camera·local_id 의 최신 감지(as-of 감지 시각)가 삭제된 프로필에 묶여 있다.
+         * 행은 그 삭제된 프로필에 묶여 embedding 없이 snapshot_status = 'deleted' 로 남는다(V12 와 같은 모양) — 사진을 올리지 않고,
+         * 후보 목록·피드에 나오지 않고, as-of 해석은 계속 "지운 사람" 을 가리킨다.
+         */
+        ERASED,
+        /** 이미 있던 event_id (엣지 재전송) — 아무것도 바꾸지 않았다. */
+        DUPLICATE
+    }
+
+    /**
+     * 감지 1건 기록 — 지운 사람인지 판정과 기록이 한 문장이다(판정과 삽입 사이에 바뀌지 않게).
+     */
+    Recorded record(UnknownDetection detection);
+
+    /**
+     * 이 감지가 지운 사람의 것이면 그 (삭제된) 프로필 id — 이벤트를 저장하기 <b>전에</b> events.raw 에서 얼굴 데이터를 빼려고 쓴다.
+     * 규칙은 {@link #record} 와 같다(LocalIdResolution.latestDetection, 기준 = 감지 시각).
+     */
+    Optional<String> erasedProfileFor(String cameraId, String localId, java.time.Instant detectedAt);
+
+    /**
+     * 그 감지의 events.raw 에서 얼굴 사진·Re-ID 벡터를 뺀다(DetectionEraser.scrub 와 같은 규칙, 멱등). 판정과 이벤트 저장 사이에
+     * 프로필이 지워진 경쟁에서 {@link #record} 가 ERASED 를 돌려준 경우의 뒷정리.
+     */
+    void scrubRaw(String eventId);
 
     /** 스냅샷이 아직 오브젝트 스토리지에 없는 감지의 event_id (오래된 것부터). */
     List<String> findPendingSnapshots(int limit);
