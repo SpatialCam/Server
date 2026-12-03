@@ -5,6 +5,7 @@ import java.util.List;
 
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -14,7 +15,8 @@ import lombok.RequiredArgsConstructor;
 
 /**
  * GET /api/unknowns — 내 카메라의, 아직 이름이 없는 사람 후보 (등록 화면의 목록). USER 만.
- * 이 클래스는 {@link ProfileService} 만 안다 — 후보 조회·제안 조합·링크 생성은 서비스가 한다.
+ * GET /api/unknowns/{eventId}/frame — 그 후보의 전체 장면(대표 프레임 링크 + 위치). 없으면 404.
+ * 이 클래스는 서비스({@link ProfileService}, {@link CandidateFrameService})만 안다 — 조회·제안 조합·링크 생성은 서비스가 한다.
  */
 @RestController
 @RequestMapping("/api/unknowns")
@@ -22,6 +24,7 @@ import lombok.RequiredArgsConstructor;
 public class UnknownController {
 
     private final ProfileService profiles;
+    private final CandidateFrameService frames;
 
     /**
      * "혹시 이 사람?" 제안. 엣지의 로컬 id 가 이미 등록된 사람에 묶여 있으면 서버가 그 사람으로 풀어 준다.
@@ -53,5 +56,14 @@ public class UnknownController {
     @GetMapping
     public List<UnknownView> list(Authentication auth, @RequestParam(defaultValue = "50") int limit) {
         return profiles.listCandidates(CurrentUser.id(auth), limit).stream().map(UnknownView::from).toList();
+    }
+
+    /**
+     * 후보의 전체 장면(같은 사람이 찍힌 이벤트 대표 프레임 + 위치). 더블클릭할 때만 부르므로 목록 비용은 그대로.
+     * 남의 후보·없음·지워진 후보·대표 프레임 없음은 404(구분 없음) — 화면은 기존 crop 을 보여 준다.
+     */
+    @GetMapping("/{eventId}/frame")
+    public CandidateFrameService.CandidateFrame frame(Authentication auth, @PathVariable String eventId) {
+        return frames.frame(CurrentUser.id(auth), eventId);
     }
 }

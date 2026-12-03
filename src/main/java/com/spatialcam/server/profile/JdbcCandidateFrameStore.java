@@ -1,0 +1,86 @@
+package com.spatialcam.server.profile;
+
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Optional;
+
+import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+@RequiredArgsConstructor
+public class JdbcCandidateFrameStore implements CandidateFrameStore {
+
+    /**
+     * 한 문장. d = 그 후보(소유·삭제 조건을 여기서 건다 — 이후 단계는 d 가 없으면 아무것도 고르지 않는다).
+     * <ul>
+     *   <li>track 쪽: events_camera_time_idx 로 같은 카메라 ±창 이벤트만 보고, 참여 행(PK 앞부분 event_id)에서 같은 track 의 사람 행.</li>
+     *   <li>local id 쪽: event_participants_person_idx(camera_id, profile_id, wall_time) 로 그 로컬 id 행만 보고, as-of 가 이 감지를
+     *       가리킬 때만(LocalIdResolution 의 감지 행 고르기 규칙 그대로).</li>
+     * </ul>
+     * 대표 프레임은 clips.keyframe_key 가 있는 이벤트만. 소스 이벤트의 카메라 = 후보 카메라는 심층 방어(event_id 는 엣지가 정하는 문자열).
+     */
+    private static final String FIND = """
+            with d as (
+                select u.event_id, u.camera_id, u.local_id, u.detected_at, e.track_id
+                from unknowns u
+                join events e on e.event_id = u.event_id and e.camera_id = u.camera_id
+                where u.event_id = :id
+                  and u.camera_id in (select camera_id from cameras where owner_id = :owner)
+                  and u.snapshot_status <> 'deleted'
+                  and not exists (select 1 from profiles dp where dp.profile_id = u.profile_id and dp.deleted)
+            ),
+            cand as (
+                select 0 as pref, pp.event_id, pp.wall_time, pp.box_x, pp.box_y, pp.box_w, pp.box_h
+                from d
+                join events s on s.camera_id = d.camera_id
+                             and s.wall_time between d.detected_at - make_interval(secs => :window)
+                                                 and d.detected_at + make_interval(secs => :window)
+                join event_participants pp on pp.event_id = s.event_id
+                                          and pp.track_id = d.track_id and pp.class_id = %1$d
+                union all
+                select 1, pp.event_id, pp.wall_time, pp.box_x, pp.box_y, pp.box_w, pp.box_h
+                from d
+                join event_participants pp on pp.camera_id = d.camera_id and pp.profile_id = d.local_id
+                                          and pp.class_id = %1$d
+                where (select ld.event_id from (%2$s) ld) = d.event_id
+            )
+            select c.pref, c.event_id, c.wall_time, c.box_x, c.box_y, c.box_w, c.box_h,
+                   s.frame_width, s.frame_height, k.keyframe_key, d.detected_at
+            from cand c
+            join d on true
+            join events s on s.event_id = c.event_id and s.camera_id = d.camera_id
+            join clips k on k.event_id = c.event_id and k.keyframe_key is not null
+            order by c.pref, abs(extract(epoch from c.wall_time - d.detected_at)), c.event_id
+            limit 1
+            """.formatted(LocalIdResolution.PERSON_CLASS_ID,
+                    LocalIdResolution.latestDetection("pp.camera_id", "pp.profile_id", "pp.wall_time"));
+
+    private final JdbcClient jdbc;
+
+    @Override
+    public Optional<Frame> find(long ownerId, String unknownEventId) {
+        return jdbc.sql(FIND)
+                .param("id", unknownEventId)
+                .param("owner", ownerId)
+                .param("window", TRACK_WINDOW_SECONDS)
+                .query((rs, n) -> {
+                    Integer x = (Integer) rs.getObject("box_x");
+                    Integer y = (Integer) rs.getObject("box_y");
+                    Integer w = (Integer) rs.getObject("box_w");
+                    Integer h = (Integer) rs.getObject("box_h");
+                    int[] box = x == null || y == null || w == null || h == null ? null : new int[] {x, y, w, h};
+                    return new Frame(rs.getString("event_id"), rs.getString("keyframe_key"),
+                            instant(rs.getObject("wall_time", OffsetDateTime.class)),
+                            instant(rs.getObject("detected_at", OffsetDateTime.class)),
+                            box, rs.getInt("frame_width"), rs.getInt("frame_height"),
+                            rs.getInt("pref") == 0 ? Match.TRACK : Match.LOCAL_ID);
+                })
+                .optional();
+    }
+
+    private static Instant instant(OffsetDateTime t) {
+        return t == null ? null : t.toInstant();
+    }
+}
