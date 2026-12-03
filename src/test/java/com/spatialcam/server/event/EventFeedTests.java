@@ -257,6 +257,24 @@ class EventFeedTests {
     }
 
     @Test
+    void asOfCoversTheEdgeLeadOfAStartedEvent() {
+        // 엣지 a95b75a: 발생 시각 = 판정 − 앞당김(최대 3.5 s, Loitering STARTED). 감지 시각은 판정 프레임 그대로라
+        // 같은 프레임에서 생긴 사람의 감지가 이벤트보다 3.5 s 늦게 찍힌다 — 여유(5 s)가 이보다 커야 한다(불변식)
+        String started = event(cameraA, EventType.EVENT_TYPE_LOITERING.getNumber(), base, "머무름 시작", "unknown-52");
+        register(alice, "엄마", detection(cameraA, "unknown-52", base.plusMillis(3_500)));
+
+        assertThat(itemOf(alice, started)).containsEntry("personName", "엄마");
+    }
+
+    @Test
+    void malformedBeforeOrLimitIs400() {
+        for (String query : List.of("before=yesterday", "before=2026-13-01T00:00:00Z", "limit=abc", "limit=1.5")) {
+            assertThat(http.get().uri("/api/events?" + query).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                    .retrieve().toBodilessEntity().getStatusCode().value()).as(query).isEqualTo(400);
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void companionByServerIdResolvesAndHidesADeletedProfile() {
         // 5단계 동기화 이후 엣지는 등록된 사람을 서버 프로필 id 로 보낸다 (direct)

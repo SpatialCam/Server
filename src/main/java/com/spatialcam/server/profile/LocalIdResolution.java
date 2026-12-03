@@ -16,9 +16,10 @@ package com.spatialcam.server.profile;
  *       기준 시각을 두면 재사용 전 이벤트는 예전 사람으로, 재사용 후 이벤트는 새 사람으로 둘 다 맞게 풀린다.
  *       <ul>
  *         <li>이벤트·동반 대상: 기준 = 이벤트 발생 시각(wall_time). 엣지는 새 unknown-N 을 판정 프레임에서 만들고
- *             UnknownDetected 를 같은 프레임의 다른 이벤트보다 먼저 내보낸다. 다만 발생 시각은 이벤트마다 따로 찍히므로
- *             (wall = 수용 시점 system now − 경과 ms, 엣지 transmit/event_stamp.hpp) 같은 프레임이어도 감지가 이벤트보다
- *             1ms 정도 늦게 찍힐 수 있다 → 여유({@link #AS_OF_TOLERANCE_SECONDS})를 둔다.</li>
+ *             UnknownDetected 를 같은 프레임의 다른 이벤트보다 먼저 내보낸다. 그런데 감지 시각은 Re-ID 를 푼 프레임 시각
+ *             그대로이고, 이벤트 발생 시각은 엣지 a95b75a 부터 판정보다 앞당겨 찍힌다(Loitering STARTED − 3.5 s, Fall − 2.0 s,
+ *             Transit − 1.5 s; 엣지 EVENT_LEAD_*_SEC). 그래서 같은 프레임에서 생긴 사람도 감지가 이벤트보다 최대 3.5 s 늦게
+ *             찍힌다(그 전에도 시각을 따로 찍어 ±1 ms 어긋났다) → 여유({@link #AS_OF_TOLERANCE_SECONDS})를 둔다.</li>
  *         <li>후보 제안: 기준 = 그 후보의 감지 시각. 엣지가 그때의 갤러리와 비교해 고른 id 이기 때문이다.</li>
  *       </ul>
  *       두 시각은 같은 카메라 시계에서 나온다. 한계: (1) 크래시 후 재부팅에서 NTP 동기화 전에 시계가 뒤로 가면 순서가 틀릴 수
@@ -36,9 +37,11 @@ public final class LocalIdResolution {
     /**
      * as-of 경계의 여유(초): 감지가 기준 시각보다 이만큼 늦게 찍혀도 "그 이전" 으로 본다.
      * <ul>
-     *   <li>왜 필요한가: 엣지는 이벤트마다 발생 시각을 따로 계산한다(system now − 경과 ms, ms 내림). 같은 프레임의
-     *       UnknownDetected 와 FALL 이 ±1ms 어긋날 수 있고, 여유가 없으면 감지보다 1ms 앞선 그 FALL 은 등록 뒤에도 영원히
-     *       이름이 없다.</li>
+     *   <li>왜 필요한가: 엣지는 이벤트 발생 시각을 판정 프레임보다 앞당겨 찍는다(최대 3.5 s, Loitering STARTED).
+     *       같은 판정 프레임에서 unknown-N 이 생겨도 감지는 그 이벤트보다 늦게 찍히고, 여유가 없으면 그 이벤트는 등록 뒤에도
+     *       영원히 이름이 없다.</li>
+     *   <li><b>불변식: 여유 &gt; 엣지의 최대 앞당김(지금 3.5 s).</b> 엣지 EVENT_LEAD_*_SEC 를 늘리면 이 상수도 같이 본다
+     *       (EventFeedTests.asOfCoversTheEdgeLeadOfAStartedEvent 가 3.5 s 경계를 지킨다). 지금 남는 여유는 1.5 s.</li>
      *   <li>왜 5초인가: 여유 안에서는 재사용 직전의 예전 사람 이벤트가 새 사람으로 풀릴 수 있다. 번호 재사용은 엣지가
      *       크래시 후 재시작할 때만 생기고, 재시작은 엔진(TensorRT) 로딩 때문에 5초보다 길다 [미측정 — 실측 시 갱신].
      *       그래서 5초 안에 "예전 사람의 마지막 이벤트"와 "새 사람의 첫 감지"가 같이 있을 수 없다.</li>

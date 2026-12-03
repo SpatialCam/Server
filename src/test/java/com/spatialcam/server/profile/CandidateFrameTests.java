@@ -113,6 +113,21 @@ class CandidateFrameTests {
     }
 
     @Test
+    void sameTrackRowsCarryingAnotherPersonIdAreSkipped() {
+        // 엣지가 재시작하면 track 번호가 다시 붙는다 — 창 안이라도 다른 사람 id 가 실린 행은 남의 장면이다
+        String candidate = unknownEvent(TRACK, base, "unknown-76");
+        subjectEvent(TRACK, base.minusMillis(500), "unknown-99", null, true);              // 가장 가깝지만 다른 사람
+        subjectEvent(TRACK, base.plusMillis(700), "p-" + UUID.randomUUID(), null, true);   // 등록된 다른 사람(서버 id)
+        String same = subjectEvent(TRACK, base.minusSeconds(3), "unknown-76", null, true); // 같은 로컬 id
+        Map<String, Object> body = frame(alice, candidate, 200);
+        assertThat(body).containsEntry("sourceEventId", same).containsEntry("match", "track");
+
+        String lonely = unknownEvent(TRACK + 2, base, "unknown-77");
+        subjectEvent(TRACK + 2, base.plusSeconds(1), "unknown-98", null, true);            // 다른 사람만 있음
+        frame(alice, lonely, 404);
+    }
+
+    @Test
     void fallsBackToEventsTheLocalIdResolvesToThisDetection() {
         String candidate = unknownEvent(TRACK, base, "unknown-72");
         String later = subjectEvent(9, base.plusSeconds(60), "unknown-72", null, true);   // track 창 밖, 로컬 id 일치

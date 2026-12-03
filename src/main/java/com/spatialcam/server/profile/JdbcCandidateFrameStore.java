@@ -15,11 +15,17 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
     /**
      * 한 문장. d = 그 후보(소유·삭제 조건을 여기서 건다 — 이후 단계는 d 가 없으면 아무것도 고르지 않는다).
      * <ul>
-     *   <li>track 쪽: events_camera_time_idx 로 같은 카메라 ±창 이벤트만 보고, 참여 행(PK 앞부분 event_id)에서 같은 track 의 사람 행.</li>
+     *   <li>track 쪽: events_camera_time_idx 로 같은 카메라 ±창 이벤트만 보고, 참여 행(PK 앞부분 event_id)에서 같은 track 의 사람 행.
+     *       그 행의 사람 id 가 비었거나 이 후보의 로컬 id 와 같을 때만 — 엣지가 재시작하면 track 번호가 1 부터 다시 붙어 창 안에서도
+     *       다른 사람일 수 있고, 다른 id 가 실린 행은 엣지가 다른 사람(다른 unknown-N 이든 등록된 사람이든)으로 본 것이다.
+     *       남의 장면을 보여 주느니 없는 편이 낫다(reviewer 12-03).</li>
      *   <li>local id 쪽: event_participants_person_idx(camera_id, profile_id, wall_time) 로 그 로컬 id 행만 보고, as-of 가 이 감지를
      *       가리킬 때만(LocalIdResolution 의 감지 행 고르기 규칙 그대로).</li>
      * </ul>
      * 대표 프레임은 clips.keyframe_key 가 있는 이벤트만. 소스 이벤트의 카메라 = 후보 카메라는 심층 방어(event_id 는 엣지가 정하는 문자열).
+     * 가까운 순서는 이벤트 시각(wall_time) 기준이다. 엣지 a95b75a 부터 이벤트 시각은 발생 추정 시각(판정 − 앞당김, 최대 3.5 s)이고
+     * 대표 프레임은 판정 프레임이라, 실제 사진 시각과는 그만큼 어긋난다 — 서버에는 판정 시각이 없다(clips.event_time 도 같은 값).
+     * 같은 사람 안에서 고르는 순서만 조금 치우칠 뿐 고를 대상은 바뀌지 않는다.
      */
     private static final String FIND = """
             with d as (
@@ -39,6 +45,7 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
                                                  and d.detected_at + make_interval(secs => :window)
                 join event_participants pp on pp.event_id = s.event_id
                                           and pp.track_id = d.track_id and pp.class_id = %1$d
+                where pp.profile_id is null or pp.profile_id = d.local_id
                 union all
                 select 1, pp.event_id, pp.wall_time, pp.box_x, pp.box_y, pp.box_w, pp.box_h
                 from d

@@ -85,9 +85,12 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 사람별 이벤트 목록의 추가 조건(피드 문장의 %%s 자리). 종류 1·2·3 = proto LOITERING / FALL / TRANSIT — 검색 대상과 같다
      * (UNKNOWN_DETECTED 는 그 사람을 등록하려고 남긴 "등록되지 않은 사람" 기록이라 그 사람의 목록에 넣지 않는다).
      * 사람 판정은 검색의 사람 조건과 같은 조각 — :cameras 는 그 프로필의 카메라 하나, :pids 는 그 프로필 하나.
+     * e.camera_id 조건은 결과를 바꾸지 않는다(참여 행이 같은 카메라로 묶여 있다) — 내 다른 카메라 이벤트까지 exists 를 확인하지
+     * 않게 바깥 행을 먼저 줄인다.
      */
     private static final String WITH_PERSON = """
             and e.type in (1, 2, 3)
+            and e.camera_id in (:cameras)
             and exists (select 1 %s and pp.event_id = e.event_id)
             """.formatted(LocalIdResolution.personRows());
 
