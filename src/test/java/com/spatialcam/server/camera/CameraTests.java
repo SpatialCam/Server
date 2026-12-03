@@ -5,10 +5,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -49,6 +54,9 @@ class CameraTests {
 
     @Autowired
     CameraIdOverlapCheck overlapCheck;
+
+    @Autowired
+    TransactionTemplate tx;
 
     private RestClient http;
     private String admin;
@@ -252,6 +260,40 @@ class CameraTests {
                 }
             }
         }
+    }
+
+    /**
+     * 결정적 확인(검토 A1): 시험 트랜잭션이 출고 잠금 (PROVISION_LOCK, 0) 을 쥔 동안 출고 요청은 그 잠금에서 기다리고(pg_locks
+     * not granted), 그 사이 시험이 넣은 겹치는 행을 잠금이 풀린 뒤 보고 409 를 낸다 — 잠금이 빠지거나 검사가 잠금 앞으로 가면 실패한다.
+     */
+    @Test
+    void provisioningWaitsForTheLockAndThenSeesTheCommittedOverlap() throws Exception {
+        String base = nestBase();
+        AtomicReference<CompletableFuture<Integer>> call = new AtomicReference<>();
+        AtomicBoolean waited = new AtomicBoolean();
+        tx.executeWithoutResult(status -> {
+            jdbc.sql("select pg_advisory_xact_lock(:ns, 0)").param("ns", JdbcCameraStore.PROVISION_LOCK)
+                    .query((rs, n) -> 1).single();
+            call.set(CompletableFuture.supplyAsync(() -> provision(admin, base + "-1").getStatusCode().value()));
+            long until = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+            while (System.nanoTime() < until && !waited.get()) {
+                // 두 int 키 advisory lock: classid = 첫 키(네임스페이스), objid = 둘째 키(0), objsubid = 2
+                waited.set(jdbc.sql("""
+                                select count(*) from pg_locks
+                                where locktype = 'advisory' and not granted and objsubid = 2
+                                  and classid::bigint = :ns and objid::bigint = 0""")
+                        .param("ns", JdbcCameraStore.PROVISION_LOCK).query(Integer.class).single() > 0);
+                if (!waited.get()) {
+                    LockSupport.parkNanos(20_000_000L);
+                }
+            }
+            assertThat(call.get()).as("provision must still be blocked").isNotDone();
+            jdbc.sql("insert into cameras (camera_id, secret_hash) values (:c, 'x')").param("c", base).update();
+        });
+        assertThat(waited.get()).as("provision waited on the advisory lock").isTrue();
+        assertThat(call.get().get(30, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(409);
+        assertThat(jdbc.sql("select count(*) from cameras where camera_id = :c").param("c", base + "-1")
+                .query(Integer.class).single()).isZero();
     }
 
     /** 이 검사 이전에 저장된 겹치는 쌍은 기동 시 경고(마이그레이션으로 거부하지 않는다). */

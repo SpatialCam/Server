@@ -43,7 +43,9 @@ public class JdbcCameraStore implements CameraStore, CameraCredentials, DeviceCr
     /**
      * 겹침은 두 행 사이의 조건이라 유니크 제약으로 막을 수 없고, 검사 → insert 사이에 다른 출고가 끼면(READ COMMITTED 의 각자
      * 스냅샷) "cam-1" 과 "cam-1-2" 가 동시에 들어간다. 그래서 출고 전체를 트랜잭션 advisory lock 하나로 직렬화한다: 잠금을 얻은
-     * 뒤의 검사 문장은 새 스냅샷이라 먼저 끝난 출고(커밋됨)를 본다. 출고는 운영자가 가끔 하는 일이라 전역 잠금 비용이 없다.
+     * 뒤의 검사 문장은 새 스냅샷이라 먼저 끝난 출고(커밋됨)를 본다. 이 정확성은 READ COMMITTED 의 문장별 스냅샷에 기댄다 —
+     * 바깥을 REPEATABLE READ 이상의 트랜잭션으로 감싸면 스냅샷이 잠금 전에 고정돼 먼저 커밋된 출고를 못 보고 깨진다.
+     * 출고는 운영자가 가끔 하는 일이라 전역 잠금 비용이 없다.
      * cameras 에 행을 만드는 다른 경로는 없다(claim·인증은 기존 행만 읽고 고친다). bcrypt 는 호출자가 잠금 밖에서 한다.
      */
     @Override
