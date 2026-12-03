@@ -372,6 +372,28 @@ class StreamTests {
     }
 
     @Test
+    void passwordChangeClosesThatUsersStreamsOnly() throws Exception {
+        // 토큰은 연결을 열 때만 검사한다 — 비밀번호가 바뀌면 열린 연결을 닫아야 무효 토큰으로 연 연결이 신호를 계속 받지 않는다
+        try (SseTestClient mine = SseTestClient.open(port, alice);
+             SseTestClient other = SseTestClient.open(port, bob)) {
+            assertThat(mine.awaitComment("connected", ARRIVES)).isTrue();
+            assertThat(other.awaitComment("connected", ARRIVES)).isTrue();
+
+            ResponseEntity<Map> changed = post(alice, "/api/auth/password",
+                    Map.of("currentPassword", PASSWORD, "newPassword", "bright-hill-evening"));
+            assertThat(changed.getStatusCode().value()).isEqualTo(200);
+
+            assertThat(mine.awaitEnd(ARRIVES)).isTrue();          // 정상 종료 → 브라우저는 retry 뒤 새 쿠키로 다시 붙는다
+            assertThat(other.awaitEnd(SILENCE)).isFalse();        // 다른 사용자는 그대로
+            try (SseTestClient renewed = SseTestClient.open(port, (String) changed.getBody().get("access_token"));
+                 SseTestClient stale = SseTestClient.open(port, alice)) {
+                assertThat(renewed.status).isEqualTo(200);        // 새 토큰으로 다시 연결
+                assertThat(stale.status).isEqualTo(401);          // 옛 토큰은 다시 붙지 못한다
+            }
+        }
+    }
+
+    @Test
     void heartbeatKeepsTheConnectionAlive() throws Exception {
         try (SseTestClient a = SseTestClient.open(port, alice)) {
             assertThat(a.awaitComment("ping", ARRIVES)).isTrue();

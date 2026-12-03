@@ -125,6 +125,30 @@ public class StreamRegistry {
         return total.get();
     }
 
+    /**
+     * 그 사용자의 연결을 모두 정상 종료로 닫는다(자격 증명이 바뀜 — {@link StreamBroadcaster}). 목록에서 먼저 빼고 닫는다 —
+     * 완료 콜백은 나중에 컨테이너 스레드에서 오므로, 그 사이 신호가 닫힌 연결로 가지 않게.
+     *
+     * @return 닫은 연결 수
+     */
+    int closeAll(long userId) {
+        Set<SseEmitter> mine = byUser.get(userId);
+        if (mine == null) {
+            return 0;
+        }
+        int closed = 0;
+        for (SseEmitter emitter : List.copyOf(mine)) {
+            remove(userId, emitter);
+            try {
+                emitter.complete();
+            } catch (RuntimeException ignored) {
+                // 이미 끝난 연결
+            }
+            closed++;
+        }
+        return closed;
+    }
+
     /** 종료 시 열린 연결을 닫는다 — 안 그러면 graceful shutdown 이 연결 수명(최대 30분)만큼 기다릴 수 있다. */
     @PreDestroy
     void shutdown() {

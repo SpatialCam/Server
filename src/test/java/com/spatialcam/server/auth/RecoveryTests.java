@@ -67,15 +67,14 @@ class RecoveryTests {
     }
 
     @Test
-    void recoverThenResetChangesPasswordAndEndsOldLogins() throws InterruptedException {
+    void recoverThenResetChangesPasswordAndEndsOldLogins() {
         ResponseEntity<Map> recovery = recover(camera, secret);
         assertThat(recovery.getStatusCode().value()).isEqualTo(200);
         assertThat(recovery.getBody()).containsEntry("username", username);   // 아이디도 잊은 경우
         assertThat(((Number) recovery.getBody().get("expiresIn")).longValue()).isEqualTo(600);
         String resetToken = recovery.getBody().get("resetToken").toString();
 
-        // 토큰 iat 와 변경 시각은 초 단위로 비교된다(같은 초 안의 토큰은 살아남는 1 초 창) — 그 창을 벗어나게 기다린다
-        Thread.sleep(1_100);
+        // 기다리지 않는다 — 변경 시각은 다음 초 경계로 저장돼 같은 초에 발급된 accessToken 도 끊긴다(12-03 I-1)
         ResponseEntity<Map> reset = reset(resetToken, NEW_PASSWORD);
         assertThat(reset.getStatusCode().value()).isEqualTo(204);
         assertThat(reset.getHeaders().getOrEmpty(HttpHeaders.SET_COOKIE))

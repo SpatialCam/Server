@@ -5,6 +5,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Optional;
@@ -12,6 +14,7 @@ import java.util.regex.Pattern;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -48,22 +51,24 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final TokenService tokens;
     private final AttemptLimiter attempts;
+    private final ApplicationEventPublisher events;
     private final Clock clock;
     private final String dummyHash;
 
     @Autowired
     public AuthService(UserStore users, CameraCredentials cameras, PasswordEncoder passwordEncoder,
-                       TokenService tokens, AttemptLimiter attempts) {
-        this(users, cameras, passwordEncoder, tokens, attempts, Clock.systemUTC());
+                       TokenService tokens, AttemptLimiter attempts, ApplicationEventPublisher events) {
+        this(users, cameras, passwordEncoder, tokens, attempts, events, Clock.systemUTC());
     }
 
     AuthService(UserStore users, CameraCredentials cameras, PasswordEncoder passwordEncoder, TokenService tokens,
-                AttemptLimiter attempts, Clock clock) {
+                AttemptLimiter attempts, ApplicationEventPublisher events, Clock clock) {
         this.users = users;
         this.cameras = cameras;
         this.passwordEncoder = passwordEncoder;
         this.tokens = tokens;
         this.attempts = attempts;
+        this.events = events;
         this.clock = clock;
         this.dummyHash = passwordEncoder.encode("timing-equalizer-not-a-password");
     }
@@ -172,11 +177,20 @@ public class AuthService {
         PasswordPolicy.check(user.username(), newPassword);
 
         boolean updated = users.updatePasswordIfUnchanged(user.username(), user.passwordHash(),
-                passwordEncoder.encode(newPassword), clock.instant());
+                passwordEncoder.encode(newPassword), revokedFrom(clock.instant()));
         if (!updated) {
             throw new InvalidRequestException(INVALID_RESET);   // 동시에 들어온 다른 요청이 먼저 바꿈
         }
+        events.publishEvent(new CredentialsChanged(user.id()));   // 열린 SSE 연결도 닫는다
         log.info("password reset ok username='{}'", user.username());
+    }
+
+    /**
+     * 비밀번호 변경·재설정이 저장하는 변경 시각 = 다음 초 경계(지금을 초로 내림 + 1 초). 토큰 iat 는 초 단위라, 이렇게 해야
+     * 변경한 그 초에 먼저 발급된 토큰까지 무효가 된다(규칙과 대가는 {@link CredentialsNotChangedValidator}).
+     */
+    static Instant revokedFrom(Instant now) {
+        return now.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
     }
 
     /**
@@ -188,7 +202,11 @@ public class AuthService {
      *   <li>현재 비밀번호 확인 실패는 <b>로그인 시도 한도(LOGIN scope)를 공유</b>한다(키 = username·IP, 로그인과 같다). 세션을 훔친
      *       사람이 로그인과 변경으로 추측 횟수를 두 배로 늘리지 못한다. 대가: 세션을 가진 사람이 일부러 틀리면 그 계정의 로그인이
      *       잠금 시간 동안 잠긴다 — 이미 유효한 세션이 있어야 하는 일이라 받아들인다(사용자 결정 12-03).</li>
-     *   <li>저장은 재설정과 같은 조건부 UPDATE — 확인한 해시가 그대로일 때만 바꾼다(동시 변경은 하나만 성공).</li>
+     *   <li>저장은 재설정과 같은 조건부 UPDATE — 확인한 해시가 그대로일 때만 바꾼다(동시 변경은 하나만 성공). 변경 시각은 다음
+     *       초 경계({@link #revokedFrom})라 이 초에 먼저 발급된 토큰도 끊기고, 새 토큰은 그 시각으로 발급한다.</li>
+     *   <li>성공하면 {@link CredentialsChanged} 를 발행해 이 사용자의 열린 SSE 연결을 모두 닫는다(토큰은 연결을 열 때만 검사하므로
+     *       안 닫으면 최대 연결 수명 동안 신호를 계속 받는다). 이 요청을 보낸 창의 연결도 닫히지만, 브라우저는 retry(3 초) 뒤
+     *       새 쿠키로 다시 붙는다.</li>
      * </ul>
      *
      * @param username 인증된 토큰의 주인(sub)
@@ -217,15 +235,16 @@ public class AuthService {
             log.info("password change failed username='{}'", LogSafe.value(username));   // 인증된 토큰의 주인
             throw new InvalidRequestException(WRONG_CURRENT);
         }
-        attempts.succeeded(AttemptLimiter.Scope.LOGIN, keys);
-
+        Instant changedAt = revokedFrom(clock.instant());
         boolean updated = users.updatePasswordIfUnchanged(username, user.get().passwordHash(),
-                passwordEncoder.encode(newPassword), clock.instant());
+                passwordEncoder.encode(newPassword), changedAt);
         if (!updated) {
             throw new ConflictException("password was changed by another request");
         }
+        attempts.succeeded(AttemptLimiter.Scope.LOGIN, keys);
+        events.publishEvent(new CredentialsChanged(user.get().id()));   // 이 사용자의 열린 SSE 연결을 닫는다
         log.info("password change ok username='{}'", username);
-        return tokens.issue(user.get());
+        return tokens.issue(user.get(), changedAt);   // iat = 변경 시각(최대 1 초 미래) — 무효화에 걸리지 않는 첫 시각
     }
 
     /**

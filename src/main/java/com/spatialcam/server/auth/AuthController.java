@@ -124,9 +124,7 @@ public class AuthController {
     @PostMapping("/password")
     public ResponseEntity<?> changePassword(Authentication authentication, @RequestBody PasswordChangeRequest req,
                                             HttpServletRequest http) {
-        if (req == null) {
-            return problem(HttpStatus.BAD_REQUEST, "request body is required");
-        }
+        // body 가 없거나 JSON 이 아니면 @RequestBody(필수)가 먼저 400 을 낸다(ApiExceptionHandler.unreadable) — null 분기 없음
         return issued(auth.changePassword(authentication.getName(), req.currentPassword(), req.newPassword(),
                 http.getRemoteAddr()));
     }

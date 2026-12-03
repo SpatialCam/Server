@@ -67,7 +67,16 @@ public class TokenService {
     }
 
     public IssuedToken issue(UserAccount user) {
-        Instant now = clock.instant();
+        return issue(user, clock.instant());
+    }
+
+    /**
+     * 발급 시각을 정해서 발급 — 비밀번호 변경 직후의 새 토큰용. 변경 시각은 다음 초 경계로 저장되므로(AuthService) 그 시각으로
+     * 발급해야 무효화 검사(iat ≥ 변경 시각)를 통과한다. 최대 1초 미래의 iat 가 되며, 미래 iat 를 거부하는 검사는 두지 않는다
+     * ({@link CredentialsNotChangedValidator} 참고). 만료는 그 발급 시각 + TTL.
+     */
+    IssuedToken issue(UserAccount user, Instant issuedAt) {
+        Instant now = issuedAt;
         Instant expiredAt = now.plus(props.tokenTtl());
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer(props.issuer())

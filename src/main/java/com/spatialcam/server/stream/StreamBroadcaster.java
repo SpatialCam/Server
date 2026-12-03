@@ -4,10 +4,12 @@ import java.util.Arrays;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
+import com.spatialcam.server.auth.CredentialsChanged;
 import com.spatialcam.server.camera.CameraService;
 import com.spatialcam.server.clip.ClipStored;
 import com.spatialcam.server.event.EventFeedService;
@@ -56,6 +58,20 @@ public class StreamBroadcaster {
     }
 
     public record EventUpdatedSignal(String eventId, String cameraId) {
+    }
+
+    /**
+     * 비밀번호 변경·재설정 → 그 사용자의 열린 연결을 모두 닫는다. 토큰은 연결을 열 때만 검사하므로, 안 닫으면 무효가 된
+     * 토큰으로 연 연결이 최대 연결 수명(30분) 동안 신호를 계속 받는다(reviewer I-2, 12-03). 신호가 아니라 연결 정리라 전송 풀을
+     * 거치지 않고 그 요청 안에서 바로 닫는다(완료는 소켓 쓰기를 기다리지 않는다). 브라우저는 retry 뒤 다시 붙는다 — 새 쿠키면 통과,
+     * 옛 쿠키면 401.
+     */
+    @EventListener
+    public void on(CredentialsChanged e) {
+        int closed = registry.closeAll(e.userId());
+        if (closed > 0) {
+            log.info("credentials changed: closed {} stream(s) of user {}", closed, e.userId());
+        }
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)

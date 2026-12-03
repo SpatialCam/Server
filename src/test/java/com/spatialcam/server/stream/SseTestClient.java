@@ -6,6 +6,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -19,6 +20,7 @@ final class SseTestClient implements AutoCloseable {
     final int status;
     final HttpResponse<Stream<String>> response;
     private final BlockingQueue<String> lines = new LinkedBlockingQueue<>();
+    private final CountDownLatch ended = new CountDownLatch(1);
 
     private SseTestClient(HttpResponse<Stream<String>> response) {
         this.response = response;
@@ -26,6 +28,7 @@ final class SseTestClient implements AutoCloseable {
         Thread reader = new Thread(() -> {
             try {
                 response.body().forEach(lines::add);
+                ended.countDown();   // 서버가 응답을 끝냈다(정상 종료)
             } catch (RuntimeException closed) {
                 // close() 로 스트림을 닫으면 여기로 온다
             }
@@ -105,6 +108,11 @@ final class SseTestClient implements AutoCloseable {
                 return true;
             }
         }
+    }
+
+    /** 서버가 연결을 끝냈는가(본문 끝까지 읽음) — within 안에. */
+    boolean awaitEnd(Duration within) throws InterruptedException {
+        return ended.await(within.toNanos(), TimeUnit.NANOSECONDS);
     }
 
     @Override
