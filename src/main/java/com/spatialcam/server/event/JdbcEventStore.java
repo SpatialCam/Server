@@ -40,12 +40,12 @@ public class JdbcEventStore implements EventStore {
                                     box_x, box_y, box_w, box_h,
                                     frame_width, frame_height,
                                     semantic_tag, profile_id, profile_known,
-                                    payload, wall_time, raw)
+                                    payload, wall_time, raw, judged_wall_ms)
                 values (:eventId, :cameraId, :type, :trackId, :classId,
                     :boxX, :boxY, :boxW, :boxH,
                     :frameWidth, :frameHeight,
                     :semanticTag, :profileId, :profileKnown,
-                    cast(:payload as jsonb), :wallTime, :raw)
+                    cast(:payload as jsonb), :wallTime, :raw, :judgedWallMs)
                 on conflict (event_id) do nothing
                 returning event_id, camera_id, wall_time, track_id, class_id,
                           box_x, box_y, box_w, box_h, profile_id, profile_known
@@ -104,6 +104,7 @@ public class JdbcEventStore implements EventStore {
                 .param("wallTime", OffsetDateTime.ofInstant(e.wallTime(), ZoneOffset.UTC),
                         Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("raw", e.raw(), Types.BINARY)
+                .param("judgedWallMs", e.judgedWallMs(), Types.BIGINT)
                 .param("cTrack", array("int4", c.stream().map(p -> p.trackId()).toArray(Integer[]::new)))
                 .param("cClass", array("int4", c.stream().map(p -> p.classId()).toArray(Integer[]::new)))
                 .param("cBoxX", array("int4", boxColumn(c, 0)))

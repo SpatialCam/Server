@@ -31,7 +31,8 @@ public record EventRecord (
     Instant wallTime,
     byte[] raw,
     List<Participant> present,
-    List<Place> places){
+    List<Place> places,
+    Long judgedWallMs){
 
     public EventRecord {
         present = present == null ? List.of() : List.copyOf(present);
@@ -43,7 +44,16 @@ public record EventRecord (
                        Integer frameWidth, Integer frameHeight, String semanticTag, String profileId,
                        boolean profileKnown, String payloadJson, Instant wallTime, byte[] raw, List<Participant> present) {
         this(eventId, cameraId, type, trackId, classId, box, frameWidth, frameHeight, semanticTag, profileId,
-                profileKnown, payloadJson, wallTime, raw, present, List.of());
+                profileKnown, payloadJson, wallTime, raw, present, List.of(), null);
+    }
+
+    /** 판정 시각 없이(null = 모름 → 읽는 쪽이 wall_time 으로 후퇴) — 기존 호출(테스트·구 경로)용. */
+    public EventRecord(String eventId, String cameraId, int type, int trackId, int classId, int[] box,
+                       Integer frameWidth, Integer frameHeight, String semanticTag, String profileId,
+                       boolean profileKnown, String payloadJson, Instant wallTime, byte[] raw, List<Participant> present,
+                       List<Place> places) {
+        this(eventId, cameraId, type, trackId, classId, box, frameWidth, frameHeight, semanticTag, profileId,
+                profileKnown, payloadJson, wallTime, raw, present, places, null);
     }
 
     /**

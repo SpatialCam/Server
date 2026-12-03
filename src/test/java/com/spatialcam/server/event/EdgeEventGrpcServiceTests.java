@@ -129,6 +129,28 @@ class EdgeEventGrpcServiceTests {
                 .query(Integer.class).single()).isEqualTo(720);
     }
 
+    // ---------------------------------------------------------------- 2-2. 판정 시각 (S6, EventDTO.judged_wall_ms = 20)
+
+    @Test
+    void judgedWallTimeIsStoredAndZeroMeansUnknown() {
+        String judged = uniqueId();
+        assertThat(send(fallEvent(judged).toBuilder().setJudgedWallMs(1_762_200_002_000L).build()).getAccepted()).isTrue();
+        String old = uniqueId();
+        assertThat(send(fallEvent(old)).getAccepted()).isTrue();                  // 구 엣지 = 0
+        String negative = uniqueId();
+        assertThat(send(fallEvent(negative).toBuilder().setJudgedWallMs(-5).build()).getAccepted()).isTrue();
+
+        assertThat(jdbc.sql("select judged_wall_ms from events where event_id = ?").param(judged)
+                .query(Long.class).single()).isEqualTo(1_762_200_002_000L);
+        for (String id : List.of(old, negative)) {
+            assertThat(jdbc.sql("select judged_wall_ms is null from events where event_id = ?").param(id)
+                    .query(Boolean.class).single()).as(id).isTrue();
+        }
+        assertThat(jdbc.sql("select wall_time from events where event_id = ?").param(judged)
+                .query(java.time.OffsetDateTime.class).single().toInstant())
+                .isEqualTo(java.time.Instant.ofEpochMilli(1_762_200_000_000L));   // 발생 시각은 그대로
+    }
+
     @Test
     void zeroFrameSizeIsStoredAsNull() {
         String id = uniqueId();   // fallEvent 는 frame_width/height 를 안 채움 = 0 (구 엣지·관측 단절 Ended)

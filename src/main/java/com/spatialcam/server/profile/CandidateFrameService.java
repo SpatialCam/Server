@@ -81,10 +81,10 @@ public class CandidateFrameService {
     /**
      * @param keyframeUrl   대표 프레임 presigned URL. 서명 실패면 null
      * @param sourceEventId 그 대표 프레임의 이벤트
-     * @param offsetSec     그 이벤트의 발생 시각(events.wall_time) − 감지 시각(초, 음수 = 감지 전). <b>사진이 찍힌 시각이 아니다</b>:
-     *                      엣지 a95b75a 부터 발생 시각은 판정보다 앞당겨 찍히고(Loitering STARTED 3.5 s, Fall 2.0 s, Transit
-     *                      1.5 s — 엣지 EVENT_LEAD_*_SEC 설정값) 대표 프레임은 판정 프레임이라, 사진은 이 값보다 최대 그만큼 뒤다.
-     *                      서버는 판정 시각을 받지 않는다(clips.event_time = 같은 발생 시각). 화면은 대략값으로만 쓰거나 보이지 않는다
+     * @param offsetSec     대표 프레임이 찍힌 시각 − 후보 사진이 찍힌 시각(초, 음수 = 후보 사진보다 앞 장면). 둘 다 판정 시각
+     *                      (EventDTO.judged_wall_ms, V18) — 대표 프레임·box 와 UnknownDetected 의 snapshot 이 그 시점의 것이다.
+     *                      판정 시각이 없는 쪽(구 엣지 이벤트)은 발생 시각(wall_time / detected_at)으로 후퇴 — 그때는 이전처럼
+     *                      대략값(엣지 a95b75a 부터 발생 시각은 판정보다 최대 3.5 s 앞당겨져 있다)
      * @param box           그 사람 위치(대표 프레임 기준 0–1). 모르면 null
      * @param match         "track"(같은 track) | "local-id"(as-of 로 같은 로컬 id)
      */

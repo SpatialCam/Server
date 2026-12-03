@@ -76,7 +76,8 @@ public final class EventMapper {
                 dto.toByteArray(),                // 모르는 필드 포함 원본 보존 (잘린 동반 대상도 여기엔 남는다)
                 dto.getPresentList().stream().limit(MAX_PRESENT).map(EventMapper::toParticipant).toList(),
                 dto.getPlacesList().stream().filter(EventMapper::storable).limit(MAX_PLACES)
-                        .map(EventMapper::toPlace).toList());
+                        .map(EventMapper::toPlace).toList(),
+                dto.getJudgedWallMs() > 0 ? dto.getJudgedWallMs() : null);   // 0 = 모름(구 엣지) → null, 음수도 모름
     }
 
     /**

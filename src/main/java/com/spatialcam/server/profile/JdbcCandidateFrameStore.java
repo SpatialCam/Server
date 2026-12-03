@@ -28,13 +28,14 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
      * 이벤트는 자기 대표 프레임이 없고(proto 계약), 대표 이벤트의 프레임은 판정 시각이 최대 병합 허용 차(엣지 기본 1 s)만큼 달라
      * 이 이벤트의 박스로 잘라 내면 남의 장면·빈 곳이 나올 수 있다. ClipLinks 규칙으로 골라도 keyframe_key 가 null 이라 결과가 같다 —
      * 그래서 clips 를 그대로 join 한다(대표 이벤트 자신의 행은 연결과 무관하게 지금처럼 후보가 된다).
-     * 가까운 순서는 이벤트 시각(wall_time) 기준이다. 엣지 a95b75a 부터 이벤트 시각은 발생 추정 시각(판정 − 앞당김, 최대 3.5 s)이고
-     * 대표 프레임은 판정 프레임이라, 실제 사진 시각과는 그만큼 어긋난다 — 서버에는 판정 시각이 없다(clips.event_time 도 같은 값).
-     * 같은 사람 안에서 고르는 순서만 조금 치우칠 뿐 고를 대상은 바뀌지 않는다.
+     * 가까운 순서는 이벤트 시각(wall_time) 기준이다(정렬은 wall_time — 사용자 결정, V18 주석). 엣지 a95b75a 부터 이벤트 시각은 발생
+     * 추정 시각(판정 − 앞당김, 최대 3.5 s)이라 같은 사람 안에서 고르는 순서만 조금 치우칠 뿐 고를 대상은 바뀌지 않는다.
+     * 돌려주는 시각은 사진 시각: 대표 프레임 = 소스 이벤트의 판정 시각, 후보 사진 = 후보 이벤트의 판정 시각(V18 judged_wall_ms,
+     * null = 구 엣지 → 각각 wall_time / detected_at 으로 후퇴).
      */
     private static final String FIND = """
             with d as (
-                select u.event_id, u.camera_id, u.local_id, u.detected_at, e.track_id
+                select u.event_id, u.camera_id, u.local_id, u.detected_at, e.track_id, e.judged_wall_ms as photo_ms
                 from unknowns u
                 join events e on e.event_id = u.event_id and e.camera_id = u.camera_id
                 where u.event_id = :id
@@ -59,7 +60,8 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
                 where (select ld.event_id from (%2$s) ld) = d.event_id
             )
             select c.pref, c.event_id, c.wall_time, c.box_x, c.box_y, c.box_w, c.box_h,
-                   s.frame_width, s.frame_height, k.keyframe_key, d.detected_at
+                   s.frame_width, s.frame_height, k.keyframe_key, d.detected_at,
+                   s.judged_wall_ms as source_photo_ms, d.photo_ms
             from cand c
             join d on true
             join events s on s.event_id = c.event_id and s.camera_id = d.camera_id
@@ -84,15 +86,19 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
                     Integer h = (Integer) rs.getObject("box_h");
                     int[] box = x == null || y == null || w == null || h == null ? null : new int[] {x, y, w, h};
                     return new Frame(rs.getString("event_id"), rs.getString("keyframe_key"),
-                            instant(rs.getObject("wall_time", OffsetDateTime.class)),
-                            instant(rs.getObject("detected_at", OffsetDateTime.class)),
+                            photoAt(rs.getObject("source_photo_ms", Long.class), rs.getObject("wall_time", OffsetDateTime.class)),
+                            photoAt(rs.getObject("photo_ms", Long.class), rs.getObject("detected_at", OffsetDateTime.class)),
                             box, rs.getInt("frame_width"), rs.getInt("frame_height"),
                             rs.getInt("pref") == 0 ? Match.TRACK : Match.LOCAL_ID);
                 })
                 .optional();
     }
 
-    private static Instant instant(OffsetDateTime t) {
-        return t == null ? null : t.toInstant();
+    /** 판정 시각(epoch ms)이 있으면 그것, 없으면(구 엣지) 후퇴 시각. */
+    private static Instant photoAt(Long judgedMs, OffsetDateTime fallback) {
+        if (judgedMs != null) {
+            return Instant.ofEpochMilli(judgedMs);
+        }
+        return fallback == null ? null : fallback.toInstant();
     }
 }

@@ -97,6 +97,34 @@ class CandidateFrameTests {
         assertThat(body.get("box")).isEqualTo(Map.of("x", 0.1, "y", 0.1, "w", 0.2, "h", 0.5));   // 1280x720 기준 0–1
     }
 
+    /**
+     * S6: offsetSec = 대표 프레임 사진 시각 − 후보 사진 시각, 둘 다 판정 시각(judged_wall_ms). 고르는 순서는 wall_time 그대로.
+     * 앞당긴 발생 시각끼리의 차(−2 s)가 아니라 실제 두 사진 사이(판정 1.5 s − 후보 사진 4 s = −2.5 s).
+     */
+    @Test
+    void offsetIsBetweenTheJudgedPhotoTimes() {
+        String candidate = unknownEvent(TRACK, base, "unknown-79");
+        judged(candidate, base.plusSeconds(4));                                 // 얼굴 대기 뒤 사진(판정 = 사진 시각)
+        String picked = subjectEvent(TRACK, base.minusSeconds(2), null, new int[] {128, 72, 256, 360}, true);
+        judged(picked, base.plusMillis(1_500));                                 // 발생은 앞당겨짐, 대표 프레임은 판정 프레임
+
+        assertThat(frame(alice, candidate, 200)).containsEntry("sourceEventId", picked).containsEntry("offsetSec", -2.5);
+    }
+
+    /** 판정 시각이 없는 쪽(구 엣지)은 그쪽만 발생 시각으로 후퇴한다. */
+    @Test
+    void aMissingJudgedTimeFallsBackPerSide() {
+        String candidate = unknownEvent(TRACK, base, "unknown-80");             // 구 엣지 후보 → detected_at
+        String picked = subjectEvent(TRACK, base.minusSeconds(2), null, null, true);
+        judged(picked, base.plusMillis(1_500));
+        assertThat(frame(alice, candidate, 200)).containsEntry("offsetSec", 1.5);
+
+        String newCandidate = unknownEvent(TRACK + 7, base, "unknown-81");
+        judged(newCandidate, base.plusSeconds(3));
+        subjectEvent(TRACK + 7, base.minusSeconds(1), null, null, true);        // 구 엣지 소스 → wall_time
+        assertThat(frame(alice, newCandidate, 200)).containsEntry("offsetSec", -4.0);
+    }
+
     @Test
     void companionRowOfTheSameTrackCountsToo() {
         String candidate = unknownEvent(TRACK, base, "unknown-71");
@@ -220,6 +248,12 @@ class CandidateFrameTests {
                     at.minusSeconds(5), at.plusSeconds(5), at, 640, 360, 15, false, null));
         }
         return id;
+    }
+
+    /** 수신 경로가 EventDTO.judged_wall_ms 로 남기는 값(EventMapper 는 EdgeEventGrpcServiceTests 가 본다). */
+    private void judged(String eventId, Instant at) {
+        jdbc.sql("update events set judged_wall_ms = :ms where event_id = :id")
+                .param("ms", at.toEpochMilli()).param("id", eventId).update();
     }
 
     private void keyframe(String eventId) {

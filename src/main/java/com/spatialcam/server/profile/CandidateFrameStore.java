@@ -30,8 +30,8 @@ public interface CandidateFrameStore {
     /**
      * @param sourceEventId 대표 프레임을 가진 이벤트
      * @param keyframeKey   그 대표 프레임의 저장소 key
-     * @param sourceAt      그 이벤트의 발생 시각
-     * @param detectedAt    후보의 감지 시각
+     * @param sourceAt      그 대표 프레임이 찍힌 시각 = 그 이벤트의 판정 시각(events.judged_wall_ms), 모르면(구 엣지) 발생 시각
+     * @param detectedAt    후보 사진이 찍힌 시각 = 후보 이벤트의 판정 시각(UnknownDetected 의 snapshot 시점), 모르면 감지 시각
      * @param box           그 사람의 원본 프레임 px {x, y, w, h} — 없으면 null
      * @param frameWidth    원본 프레임 너비(모르면 0)
      * @param frameHeight   원본 프레임 높이(모르면 0)
