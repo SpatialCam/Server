@@ -54,8 +54,8 @@ public class EventFeedService {
      * 같은 읽기 전용 트랜잭션이라 두 조회가 같은 시점을 본다).
      */
     @Transactional(readOnly = true)
-    public List<EventResult> recent(long ownerId, Instant before, int limit) {
-        return results(ownerId, store.recent(ownerId, before, bounded(limit)));
+    public List<EventResult> recent(long ownerId, EventFeedStore.Cursor cursor, int limit) {
+        return results(ownerId, store.recent(ownerId, cursor, bounded(limit)));
     }
 
     /**
@@ -66,7 +66,7 @@ public class EventFeedService {
      * @throws NotFoundException       내 카메라의 살아 있는 프로필이 아님 — 없음·남의 것·삭제됨을 구분하지 않는다 (→ 404)
      */
     @Transactional(readOnly = true)
-    public List<EventResult> recentWithPerson(long ownerId, String profileId, Instant before, int limit) {
+    public List<EventResult> recentWithPerson(long ownerId, String profileId, EventFeedStore.Cursor cursor, int limit) {
         if (profileId == null || profileId.isBlank()) {
             throw new InvalidRequestException("profileId must not be blank");
         }
@@ -75,7 +75,7 @@ public class EventFeedService {
         }
         String cameraId = store.liveProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found"));
-        return results(ownerId, store.recentWithPerson(ownerId, cameraId, profileId, before, bounded(limit)));
+        return results(ownerId, store.recentWithPerson(ownerId, cameraId, profileId, cursor, bounded(limit)));
     }
 
     private static int bounded(int limit) {

@@ -76,13 +76,26 @@ public class JdbcEventFeedStore implements EventFeedStore {
     private final JdbcClient jdbc;
 
     @Override
-    public List<FeedRow> recent(long ownerId, Instant before, int limit) {
-        // before 유무로 문장을 나눈다 — ":before is null or ..." 은 타입 없는 null 파라미터라 Postgres 가 타입을 못 정한다
-        JdbcClient.StatementSpec sql = before == null
-                ? jdbc.sql(FEED.formatted(""))
-                : jdbc.sql(FEED.formatted("and e.wall_time < :before"))
-                        .param("before", OffsetDateTime.ofInstant(before, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
-        return rows(sql.param("owner", ownerId).param("limit", limit));
+    public List<FeedRow> recent(long ownerId, Cursor cursor, int limit) {
+        return rows(page("", cursor).param("owner", ownerId).param("limit", limit));
+    }
+
+    /**
+     * 커서 유무·종류로 문장을 나눈다 — ":before is null or ..." 은 타입 없는 null 파라미터라 Postgres 가 타입을 못 정한다.
+     * 복합 커서는 행 비교 (wall_time, event_id) &lt; (:before, :beforeId) — 정렬과 같은 순서(event_id 는 text, 정렬과 같은 collation).
+     */
+    private JdbcClient.StatementSpec page(String filter, Cursor cursor) {
+        if (cursor == null) {
+            return jdbc.sql(FEED.formatted(filter));
+        }
+        OffsetDateTime before = OffsetDateTime.ofInstant(cursor.before(), ZoneOffset.UTC);
+        if (cursor.beforeId() == null) {                                       // 이전 계약(before 만)
+            return jdbc.sql(FEED.formatted(filter + " and e.wall_time < :before"))
+                    .param("before", before, Types.TIMESTAMP_WITH_TIMEZONE);
+        }
+        return jdbc.sql(FEED.formatted(filter + " and (e.wall_time, e.event_id) < (:before, :beforeId)"))
+                .param("before", before, Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("beforeId", cursor.beforeId());
     }
 
     /**
@@ -112,12 +125,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
     }
 
     @Override
-    public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Instant before, int limit) {
-        JdbcClient.StatementSpec sql = before == null
-                ? jdbc.sql(FEED.formatted(WITH_PERSON))
-                : jdbc.sql(FEED.formatted(WITH_PERSON + " and e.wall_time < :before"))
-                        .param("before", OffsetDateTime.ofInstant(before, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
-        return rows(sql.param("owner", ownerId)
+    public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Cursor cursor, int limit) {
+        return rows(page(WITH_PERSON, cursor).param("owner", ownerId)
                 .param("cameras", List.of(cameraId))
                 .param("pids", List.of(profileId))
                 .param("limit", limit));

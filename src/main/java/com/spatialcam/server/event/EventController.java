@@ -23,8 +23,8 @@ import com.spatialcam.server.common.NotFoundException;
 /**
  * 대시보드 이벤트 피드. USER 만, 내 카메라 것만. 이 클래스는 {@link EventFeedService} 만 안다.
  * <pre>
- *   GET  /api/events?limit=50&before=…   최근 이벤트 (항목마다 unread)
- *   GET  /api/events?profileId=…&limit&before   그 사람이 나온 이벤트만(주체·동반 대상 모두, 같은 모양). 남의 것·없음·삭제 404
+ *   GET  /api/events?limit=50&before=…&beforeId=…   최근 이벤트 (항목마다 unread)
+ *   GET  /api/events?profileId=…&limit&before&beforeId   그 사람이 나온 이벤트만(주체·동반 대상 모두, 같은 모양). 남의 것·없음·삭제 404
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
  *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
  *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
@@ -33,8 +33,10 @@ import com.spatialcam.server.common.NotFoundException;
  * </pre>
  * 읽음 지점은 사용자당 하나라 기기 간에 공유된다 (폰에서 본 알림은 노트북에서도 읽음).
  *
- * <p>더 보기: 마지막 항목의 occurredAt 을 before 로 넘긴다. 한계(정직하게): 같은 밀리초에 여러 이벤트가 있고 그 경계에서
- * 페이지가 끊기면 경계의 나머지가 건너뛰어질 수 있다 — 피드 규모에서는 드물어 (시각, id) 복합 커서는 두지 않았다.
+ * <p>더 보기: 마지막 항목의 occurredAt 을 before, eventId 를 beforeId 로 넘긴다 — (발생 시각, event_id) 복합 커서라 정렬
+ * (wall_time desc, event_id desc)과 같은 순서로 이어지고, 같은 밀리초의 이벤트가 페이지 경계에 걸려도 빠지거나 겹치지 않는다.
+ * 이전 계약(before 만)도 그대로 받는다 — 그때는 그 시각보다 이전 것만이라 경계 밀리초의 나머지가 건너뛰어질 수 있다(옮기기 전
+ * 대시보드와 같은 동작). beforeId 만 오거나 빈 값이면 400. 응답 모양은 바뀌지 않았다(커서 두 값 모두 항목에 이미 있다).
  */
 @RestController
 @RequestMapping("/api/events")
@@ -107,11 +109,13 @@ public class EventController {
     public List<EventView> recent(Authentication auth,
                                   @RequestParam(defaultValue = "50") int limit,
                                   @RequestParam(required = false) Instant before,
+                                  @RequestParam(required = false) String beforeId,
                                   @RequestParam(required = false) String profileId) {
         long owner = CurrentUser.id(auth);
+        EventFeedStore.Cursor cursor = EventFeedStore.Cursor.of(before, beforeId);
         List<EventFeedService.EventResult> results = profileId == null
-                ? feed.recent(owner, before, limit)
-                : feed.recentWithPerson(owner, profileId, before, limit);
+                ? feed.recent(owner, cursor, limit)
+                : feed.recentWithPerson(owner, profileId, cursor, limit);
         return results.stream().map(EventView::from).toList();
     }
 

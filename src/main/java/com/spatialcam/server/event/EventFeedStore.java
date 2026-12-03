@@ -13,11 +13,27 @@ import java.util.Optional;
 public interface EventFeedStore {
 
     /**
+     * 더 보기 커서 — 직전 페이지 마지막 항목의 (발생 시각, event_id). 정렬 (wall_time desc, event_id desc)과 같은 순서라
+     * {@code (wall_time, event_id) < (before, beforeId)} 로 이어진다. beforeId 가 null 이면 이전 계약: {@code wall_time < before}.
+     */
+    record Cursor(Instant before, String beforeId) {
+
+        /** null = 커서 없음(가장 최근부터). beforeId 만 있거나 빈 값이면 InvalidRequestException(→ 400). */
+        public static Cursor of(Instant before, String beforeId) {
+            if (beforeId != null && (before == null || beforeId.isBlank())) {
+                throw new com.spatialcam.server.common.InvalidRequestException(
+                        "beforeId must be a non-empty event id sent together with before");
+            }
+            return before == null ? null : new Cursor(before, beforeId);
+        }
+    }
+
+    /**
      * 그 사용자가 소유한 카메라의 이벤트, 최근 발생부터.
      *
-     * @param before null 이면 가장 최근부터, 아니면 그 시각보다 이전 것만 (더 보기)
+     * @param cursor null 이면 가장 최근부터, 아니면 그 커서 이후 것만 (더 보기, {@link Cursor})
      */
-    List<FeedRow> recent(long ownerId, Instant before, int limit);
+    List<FeedRow> recent(long ownerId, Cursor cursor, int limit);
 
     /**
      * 내 카메라의 살아 있는(삭제되지 않은) 프로필이면 그 카메라 id. 남의 프로필·없는 id·삭제된 프로필은 empty — 호출자가 셋을
@@ -31,7 +47,7 @@ public interface EventFeedStore {
      *
      * @param cameraId 그 프로필의 카메라({@link #liveProfileCamera} 결과). 내 카메라 조건은 여기서도 다시 건다
      */
-    List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Instant before, int limit);
+    List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Cursor cursor, int limit);
 
     /**
      * 주어진 이벤트들의 피드 행(검색 결과 표시용 — 피드와 같은 모양·같은 이름 규칙). 내 카메라 것만, 순서는 보장하지 않는다

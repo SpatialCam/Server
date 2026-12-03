@@ -851,6 +851,57 @@ class EventFeedTests {
         assertThat(ids(feed(alice, "?limit=2&before=" + cursor))).containsExactly(oldest);
     }
 
+    /**
+     * 복합 커서(S5): 같은 밀리초의 이벤트 3개가 페이지 경계에 걸려도 (occurredAt, eventId) 를 넘기면 빠지거나 겹치지 않는다.
+     * 같은 상황에서 이전 계약(before 만)은 경계 밀리초의 나머지를 건너뛴다 — 그 동작도 그대로(하위 호환).
+     */
+    @Test
+    void compositeCursorPagesThroughEventsSharingAMillisecond() {
+        String older = event(cameraA, FALL, base.minusSeconds(1), null, null);
+        List<String> tied = List.of(event(cameraA, FALL, base, null, null), event(cameraA, FALL, base, null, null),
+                event(cameraA, FALL, base, null, null));
+        List<String> tiedDesc = tied.stream().sorted(java.util.Comparator.reverseOrder()).toList();
+
+        List<Object> seen = new java.util.ArrayList<>();
+        String query = "?limit=2";
+        for (int page = 0; page < 4; page++) {
+            List<Map<String, Object>> items = feed(alice, query);
+            if (items.isEmpty()) {
+                break;
+            }
+            seen.addAll(ids(items));
+            Map<String, Object> last = items.get(items.size() - 1);
+            query = "?limit=2&before=" + last.get("occurredAt") + "&beforeId=" + last.get("eventId");
+        }
+        assertThat(seen).containsExactly(tiedDesc.get(0), tiedDesc.get(1), tiedDesc.get(2), older);
+
+        List<Map<String, Object>> first = feed(alice, "?limit=2");
+        assertThat(ids(feed(alice, "?limit=2&before=" + first.get(1).get("occurredAt"))))
+                .containsExactly(older);                                        // 이전 계약: tiedDesc[2] 건너뜀
+    }
+
+    @Test
+    void personEventsPageWithTheCompositeCursor() {
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-65", base.minusSeconds(100)));
+        String a = event(cameraA, FALL, base.minusSeconds(20), "넘어짐", "unknown-65");
+        String b = event(cameraA, FALL, base.minusSeconds(20), "넘어짐", "unknown-65");
+        String high = a.compareTo(b) > 0 ? a : b;
+        String low = high.equals(a) ? b : a;
+
+        List<Map<String, Object>> first = feed(alice, "?profileId=" + mom + "&limit=1");
+        assertThat(ids(first)).containsExactly(high);
+        assertThat(ids(feed(alice, "?profileId=" + mom + "&limit=1&before=" + first.get(0).get("occurredAt")
+                + "&beforeId=" + high))).containsExactly(low);
+    }
+
+    @Test
+    void beforeIdWithoutBeforeOrBlankIs400() {
+        for (String query : List.of("beforeId=x", "before=" + base + "&beforeId=")) {
+            assertThat(http.get().uri("/api/events?" + query).header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                    .retrieve().toBodilessEntity().getStatusCode().value()).as(query).isEqualTo(400);
+        }
+    }
+
     @Test
     void feedIsForCameraOwnersOnly() {
         String admin = login("admin", ADMIN_PASSWORD);
