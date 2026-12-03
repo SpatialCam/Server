@@ -4,12 +4,11 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 @Repository
-@RequiredArgsConstructor
 public class JdbcCandidateFrameStore implements CandidateFrameStore {
 
     /**
@@ -32,6 +31,17 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
      * 추정 시각(판정 − 앞당김, 최대 3.5 s)이라 같은 사람 안에서 고르는 순서만 조금 치우칠 뿐 고를 대상은 바뀌지 않는다.
      * 돌려주는 시각은 사진 시각: 대표 프레임 = 소스 이벤트의 판정 시각, 후보 사진 = 후보 이벤트의 판정 시각(V18 judged_wall_ms,
      * null = 구 엣지 → 각각 wall_time / detected_at 으로 후퇴).
+     *
+     * <p><b>사진 시각 차 상한</b>(12-04 사용자 결정 (나), 기본 {@value #DEFAULT_MAX_OFFSET_MS} ms): 두 사진 시각의 차(= 응답 offsetSec)가
+     * 상한을 넘는 대표 프레임은 <b>후보에서 뺀 뒤</b> 위 순서로 고른다 — 고른 뒤 검사해 통째로 404 로 만들지 않는다. 근거:
+     * <ul>
+     *   <li>같은 단계(pref) 안의 순서는 감지 시각과의 거리라 가장 가까운 행이 상한을 넘으면 나머지도 거의 다 넘는다. 두 방식이 갈리는 건
+     *       발생 시각의 앞당김(최대 3.5 s) 때문에 거리 순서와 사진 시각 차가 조금 어긋나는 경계뿐이다. 이때도 상한 안의 행은 같은 사람의
+     *       같은 순간에 가깝다.</li>
+     *   <li>단계를 건너는 경우(track 행은 상한 밖, local-id 행은 상한 안): local-id 행도 as-of 규칙이 이 감지를 가리키는 같은 사람이다.
+     *       화면은 "같은 사람으로 추정" 이라고 약하게 적는다. 사용자가 막으려던 것은 "다른 순간의 장면" 이지 "추정" 이 아니다.</li>
+     *   <li>상한 안에 행이 하나도 없으면 없음(404)이다. 화면은 장면 칸 없이 후보 사진만 보여 준다(6d12 +75.5 s 사례).</li>
+     * </ul>
      */
     private static final String FIND = """
             with d as (
@@ -66,12 +76,27 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
             join d on true
             join events s on s.event_id = c.event_id and s.camera_id = d.camera_id
             join clips k on k.event_id = c.event_id and k.camera_id = d.camera_id and k.keyframe_key is not null
+            where abs(coalesce(s.judged_wall_ms::numeric, extract(epoch from s.wall_time) * 1000)
+                      - coalesce(d.photo_ms::numeric, extract(epoch from d.detected_at) * 1000)) <= :maxOffsetMs
             order by c.pref, abs(extract(epoch from c.wall_time - d.detected_at)), c.event_id
             limit 1
             """.formatted(LocalIdResolution.PERSON_CLASS_ID,
                     LocalIdResolution.latestDetection("pp.camera_id", "pp.profile_id", "pp.wall_time"));
 
+    /** 사진 시각 차 상한 기본값(ms). 설정: spatialcam.profile.candidate-frame-max-offset-ms. */
+    static final long DEFAULT_MAX_OFFSET_MS = 10_000;
+
     private final JdbcClient jdbc;
+    private final long maxOffsetMs;
+
+    public JdbcCandidateFrameStore(JdbcClient jdbc,
+            @Value("${spatialcam.profile.candidate-frame-max-offset-ms:" + DEFAULT_MAX_OFFSET_MS + "}") long maxOffsetMs) {
+        if (maxOffsetMs < 0) {
+            throw new IllegalArgumentException("spatialcam.profile.candidate-frame-max-offset-ms must be >= 0: " + maxOffsetMs);
+        }
+        this.jdbc = jdbc;
+        this.maxOffsetMs = maxOffsetMs;
+    }
 
     @Override
     public Optional<Frame> find(long ownerId, String unknownEventId) {
@@ -79,6 +104,7 @@ public class JdbcCandidateFrameStore implements CandidateFrameStore {
                 .param("id", unknownEventId)
                 .param("owner", ownerId)
                 .param("window", TRACK_WINDOW_SECONDS)
+                .param("maxOffsetMs", maxOffsetMs)
                 .query((rs, n) -> {
                     Integer x = (Integer) rs.getObject("box_x");
                     Integer y = (Integer) rs.getObject("box_y");

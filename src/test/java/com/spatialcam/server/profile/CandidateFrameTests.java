@@ -158,7 +158,7 @@ class CandidateFrameTests {
     @Test
     void fallsBackToEventsTheLocalIdResolvesToThisDetection() {
         String candidate = unknownEvent(TRACK, base, "unknown-72");
-        String later = subjectEvent(9, base.plusSeconds(60), "unknown-72", null, true);   // track 창 밖, 로컬 id 일치
+        String later = subjectEvent(9, base.plusSeconds(8), "unknown-72", null, true);    // 다른 track, 로컬 id 일치(상한 10 s 안)
 
         Map<String, Object> body = frame(alice, candidate, 200);
         assertThat(body).containsEntry("sourceEventId", later).containsEntry("match", "local-id")
@@ -168,10 +168,70 @@ class CandidateFrameTests {
     @Test
     void localIdEventsAfterTheNumberIsReusedAreSomeoneElse() {
         String candidate = unknownEvent(TRACK, base, "unknown-73");
-        unknownEvent(11, base.plusSeconds(100), "unknown-73");                           // 엣지 재시작 뒤 같은 번호: 새 사람
-        subjectEvent(12, base.plusSeconds(120), "unknown-73", null, true);
+        unknownEvent(11, base.plusSeconds(2), "unknown-73");                             // 엣지 재시작 뒤 같은 번호: 새 사람
+        subjectEvent(12, base.plusSeconds(8), "unknown-73", null, true);                  // 상한 안이지만 새 사람의 것
 
         frame(alice, candidate, 404);
+    }
+
+    /**
+     * 12-04 (나): 두 사진 시각의 차가 상한(기본 10 s)을 넘는 장면은 쓰지 않는다. 시험 서버 사례 그대로:
+     * 6d12 — 같은 track 행은 대표 프레임이 없고 로컬 id 로 이은 행이 +75.5 s → 404. 0ff4 — 같은 track 의 −1.434 s → 그대로.
+     */
+    @Test
+    void aSceneFromAnotherMomentBeyondTheLimitIs404() {
+        String far = unknownEvent(TRACK, base, "unknown-82");
+        judged(far, base);
+        subjectEvent(TRACK, base.plusSeconds(1), null, null, false);                     // 같은 track, 대표 프레임 없음
+        String farScene = subjectEvent(15, base.plusMillis(75_500), "unknown-82", null, true);
+        judged(farScene, base.plusMillis(75_500));
+        frame(alice, far, 404);
+
+        String near = unknownEvent(TRACK + 3, base, "unknown-83");
+        judged(near, base.plusMillis(1_434));
+        String nearScene = subjectEvent(TRACK + 3, base.minusSeconds(4), null, new int[] {300, 397, 491, 317}, true);
+        judged(nearScene, base);
+        assertThat(frame(alice, near, 200)).containsEntry("sourceEventId", nearScene).containsEntry("match", "track")
+                .containsEntry("offsetSec", -1.434);
+    }
+
+    /** 경계: 정확히 10 s 는 쓰고 10.001 s 는 쓰지 않는다(시각 차는 ms 단위, 판정 시각 기준). */
+    @Test
+    void theLimitIsInclusiveToTheMillisecond() {
+        String at = unknownEvent(TRACK, base, "unknown-84");
+        judged(at, base);
+        String edge = subjectEvent(TRACK, base.plusSeconds(10), null, null, true);
+        judged(edge, base.plusSeconds(10));
+        assertThat(frame(alice, at, 200)).containsEntry("sourceEventId", edge).containsEntry("offsetSec", 10.0);
+
+        String over = unknownEvent(TRACK + 4, base, "unknown-85");
+        judged(over, base);
+        String beyond = subjectEvent(TRACK + 4, base.minusSeconds(10), null, null, true);
+        judged(beyond, base.minusMillis(10_001));
+        frame(alice, over, 404);
+    }
+
+    /**
+     * 상한 밖 행은 고르기 전에 빠진다: 같은 track 의 가장 가까운 행이 사진 시각으로 상한 밖이면(판정이 늦은 이벤트) 상한 안의 다음 행을 쓴다.
+     * 단계도 같다 — track 행이 모두 상한 밖이면 상한 안의 local-id 행(as-of 로 이 감지를 가리키는 같은 사람)을 쓴다.
+     */
+    @Test
+    void rowsBeyondTheLimitAreDroppedBeforePicking() {
+        String candidate = unknownEvent(TRACK, base, "unknown-86");
+        judged(candidate, base);
+        String late = subjectEvent(TRACK, base.plusSeconds(1), null, null, true);          // 발생은 가깝지만
+        judged(late, base.plusSeconds(12));                                                // 사진(판정)은 12 s 뒤
+        String next = subjectEvent(TRACK, base.minusSeconds(3), null, null, true);
+        judged(next, base.minusSeconds(3));
+        assertThat(frame(alice, candidate, 200)).containsEntry("sourceEventId", next).containsEntry("match", "track");
+
+        String other = unknownEvent(TRACK + 5, base, "unknown-87");
+        judged(other, base);
+        String trackFar = subjectEvent(TRACK + 5, base.plusSeconds(20), null, null, true);  // track 창 안, 상한 밖
+        judged(trackFar, base.plusSeconds(20));
+        String byLocalId = subjectEvent(16, base.plusSeconds(6), "unknown-87", null, true);  // as-of 가 이 감지를 가리킴
+        judged(byLocalId, base.plusSeconds(6));
+        assertThat(frame(alice, other, 200)).containsEntry("sourceEventId", byLocalId).containsEntry("match", "local-id");
     }
 
     @Test

@@ -20,6 +20,8 @@ public interface CandidateFrameStore {
      *   <li>{@link Match#LOCAL_ID}: 없으면 그 로컬 id 가 실린 사람 참여 행 중 as-of 규칙({@link LocalIdResolution#latestDetection})이
      *       바로 이 감지를 가리키는 것(번호 재사용 뒤의 다른 사람은 빠진다), 감지 시각에 가장 가까운 것.</li>
      * </ol>
+     * 두 사진 시각의 차(대표 프레임 − 후보 사진)가 상한(기본 10 s, spatialcam.profile.candidate-frame-max-offset-ms)을 넘는 이벤트는
+     * 처음부터 후보가 아니다 — 다른 순간의 장면을 같은 사람의 장면으로 보여 주지 않게(12-04 사용자 결정, 구현 주석 참고).
      * 내 카메라의 후보가 아니거나, 얼굴 데이터가 지워진 후보(snapshot_status 'deleted' — 프로필 삭제), 삭제된 프로필에 묶인 후보면
      * empty (호출자가 구분 없이 404).
      */
