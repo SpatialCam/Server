@@ -597,6 +597,11 @@ public class IndexingWorker implements SmartLifecycle {
                     || (!loaded.contains(task.eventId()) && inputs.load(task.eventId()).isEmpty())) {
                 continue;
             }
+            if (task.keyframeKey() == null) {
+                // 클립에 대표 프레임이 없음(늦은 이벤트, 엣지 설계) — 저장소를 읽지 않고 확정 skip. 장부 쓰기뿐이라 배치 수에 세지 않는다
+                skipImage(task, "keyframe-absent");
+                continue;
+            }
             taken++;
             Optional<byte[]> jpeg;
             try {

@@ -736,6 +736,23 @@ class IndexingWorkerTests {
     }
 
     @Test
+    void clipsWithoutAKeyframeAreSkippedAsAbsentWithoutReadingStorage() {
+        worker = imageWorker(true, 1);                                           // 배치 1 — skip 은 배치 수에 세지 않는다
+        String late1 = save(fall("unknown-1"));
+        clipRow(late1, null);
+        String late2 = save(fall("unknown-2"));
+        clipRow(late2, null);
+
+        assertThat(worker.cycle()).isEqualTo(Cycle.WORKED);
+
+        assertThat(ledgerRow(late1)).containsEntry("image_skipped", "keyframe-absent").containsEntry("image_attempts", 0);
+        assertThat(ledgerRow(late2)).containsEntry("image_skipped", "keyframe-absent");
+        assertThat(indexedCount()).isEqualTo(2);                                 // 텍스트는 그대로 인덱싱
+        assertThat(embedder.imageCalls.get()).isZero();
+        assertThat(worker.cycle()).isEqualTo(Cycle.IDLE);                        // 다시 할 일이 아니다
+    }
+
+    @Test
     void anImageRejectedByTheServiceCountsOnlyImageAttempts() throws IOException {
         worker = imageWorker(true, 8);
         String bad = save(fall("unknown-1"));
@@ -1938,7 +1955,7 @@ class IndexingWorkerTests {
                         values (:id, :camera, :key, 'video/mp4', 1, :keyframe)
                         """)
                 .param("id", eventId).param("camera", CAMERA).param("key", "clips/" + eventId + ".mp4")
-                .param("keyframe", keyframeKey).update();
+                .param("keyframe", keyframeKey, java.sql.Types.VARCHAR).update();
     }
 
     private static byte[] jpeg(int w, int h) throws IOException {

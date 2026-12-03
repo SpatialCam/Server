@@ -41,6 +41,10 @@ public class JdbcEventIndexStore implements EventIndexStore {
      *   (text_hash 만 보면 image 가 먼저 만든 포인트를 text 가 upsert 로 통째로 덮어 frame 벡터를 잃는다.)
      * text·image 할 일은 <b>각자의 실패 상태</b>로 판정한다(V13): text = attempts·next_attempt_at, image = image_attempts·
      *   image_next_attempt_at·image_skipped. 한쪽의 backoff·포기가 다른 쪽을 막지 않는다 — 깨진 대표 프레임이 텍스트 재렌더링을 막지 않게.
+     * 클립은 왔는데 대표 프레임이 없는 이벤트(엣지 설계상 늦은 이벤트 — ENDED·퇴장 등, 엣지 d975b62)도 이미지 할 일로 한 번 낸다 —
+     *   워커가 "keyframe-absent" skip 으로 기록해 "이미지 대기" 로 영영 남지 않게(12-03 사용자 승인). 그 판(clips.updated_at)을
+     *   image_source_at 에 남기므로 다시 나오지 않고, 클립이 대표 프레임과 함께 재전송되면 updated_at 이 바뀌어 위 규칙으로 다시 할 일이
+     *   된다. 클립이 아직 없는 이벤트는 내지 않는다(곧 올 수 있다).
      * 대표 프레임이 바뀌었으면(clips.updated_at ≠ image_source_at — 클립 재전송) 이미지 상태(인덱싱됨·skip·실패·포기)는 옛 프레임의
      *   것이라 무시하고 다시 할 일로 낸다(그때 image_attempts 는 0 으로 읽는다).
      * 템플릿 변경 재렌더링(6-3 E, V15): 기록된 text_render_version 이 현재 RENDER_VERSION 과 다르면 텍스트 할 일. hash 가
@@ -59,11 +63,14 @@ public class JdbcEventIndexStore implements EventIndexStore {
                          or x.text_render_version is distinct from :renderVersion)
                         and coalesce(x.attempts, 0) < :maxAttempts
                         and (x.next_attempt_at is null or x.next_attempt_at <= :now)) as needs_text,
-                       (:withImage and c.keyframe_key is not null
-                        and (x.image_source_at is distinct from c.updated_at
-                             or (x.image_indexed_at is null and x.image_skipped is null
-                                 and x.image_attempts < :maxAttempts
-                                 and (x.image_next_attempt_at is null or x.image_next_attempt_at <= :now)))) as needs_image,
+                       (:withImage and c.event_id is not null
+                        and ((c.keyframe_key is not null
+                              and (x.image_source_at is distinct from c.updated_at
+                                   or (x.image_indexed_at is null and x.image_skipped is null
+                                       and x.image_attempts < :maxAttempts
+                                       and (x.image_next_attempt_at is null or x.image_next_attempt_at <= :now))))
+                             or (c.keyframe_key is null
+                                 and x.image_source_at is distinct from c.updated_at))) as needs_image,
                        (x.text_hash is not null or x.image_indexed_at is not null) as point_exists,
                        (x.image_indexed_at is not null) as image_indexed,
                        x.text_hash, x.text_model, coalesce(x.text_generation, 0) as text_generation, c.keyframe_key,

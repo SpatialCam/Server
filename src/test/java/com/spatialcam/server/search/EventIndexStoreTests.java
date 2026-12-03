@@ -103,8 +103,34 @@ class EventIndexStoreTests {
         assertThat(due).extracting(Task::eventId).containsExactly("e-clip-first", "e-no-keyframe");
         assertThat(due.get(0).needsImage()).isTrue();
         assertThat(due.get(0).keyframeKey()).isEqualTo("keyframes/e-clip-first.jpg");
-        assertThat(due.get(1).needsImage()).isFalse();
+        assertThat(due.get(1).needsImage()).isTrue();          // 대표 프레임 없는 클립도 한 번 — 워커가 keyframe-absent 로 확정
         assertThat(due.get(1).keyframeKey()).isNull();
+    }
+
+    /** 12-03: 대표 프레임 없는 클립(늦은 이벤트)은 skip 기록 뒤 다시 나오지 않고, 대표 프레임과 함께 재전송되면 다시 할 일. */
+    @Test
+    void aClipWithoutKeyframeIsDueOnceUntilAKeyframeArrives() {
+        event("e-late", 2, T0.minusSeconds(10));
+        clip("e-late", null);
+        store.markTextIndexed("e-late", "h", 0, "m", 0, T0);
+        event("e-no-clip", 2, T0.minusSeconds(20));                                   // 클립 아직 없음 — 곧 올 수 있다
+        store.markTextIndexed("e-no-clip", "h", 0, "m", 0, T0);
+
+        List<Task> due = due(T0, 10);
+        assertThat(due).extracting(Task::eventId).containsExactly("e-late");
+        assertThat(store.due(T0, 10, 5, false)).isEmpty();                            // 이미지 꺼짐이면 이미지 할 일 없음
+
+        assertThat(store.markImageSkipped("e-late", "keyframe-absent", due.get(0).keyframeAt())).isTrue();
+        assertThat(row("e-late")).containsEntry("image_skipped", "keyframe-absent");
+        assertThat(due(T0, 10)).isEmpty();                                            // 영영 "대기" 로 남지 않는다
+
+        db.sql("update clips set keyframe_key = 'keyframes/e-late.jpg', updated_at = updated_at + interval '1 second'"
+                + " where event_id = 'e-late'").update();                             // 대표 프레임과 함께 재전송
+        List<Task> again = due(T0, 10);
+        assertThat(again).extracting(Task::eventId).containsExactly("e-late");
+        assertThat(again.get(0).needsImage()).isTrue();
+        assertThat(again.get(0).keyframeKey()).isEqualTo("keyframes/e-late.jpg");
+        assertThat(again.get(0).imageAttempts()).isZero();
     }
 
     @Test
