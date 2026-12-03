@@ -31,6 +31,10 @@ docker compose up -d     # Postgres :5432 + MinIO(S3) :9000 (객체 브라우저
 ./gradlew test           # Testcontainers 가 Postgres/MinIO 를 따로 띄움 (Docker 필요)
 ```
 
+compose 의 포트(5432·9000·9001)는 모두 `127.0.0.1` 에만 열린다 — 개발 기본 계정이라 같은 Wi-Fi 의 다른 기기가 DB·스토리지에 붙지 못하게.
+휴대폰 등 다른 기기에서 대시보드의 사진·클립(presigned URL)을 열려면 `S3_PUBLIC_ENDPOINT=http://<노트북 IP>:9000` 만으로는 안 되고,
+`-f` 로 덧붙이는 로컬 override 파일(커밋하지 않음 — `compose.override.yaml` 은 레포 파일이라 고치지 않는다)로 9000 을 따로 publish 해야 한다(그 동안은 같은 네트워크의 모든 기기에 열린다 — 필요할 때만).
+
 ### RAG 임베딩 서비스·Qdrant (profile `rag`)
 
 ```bash
