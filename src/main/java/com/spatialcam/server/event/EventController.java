@@ -24,6 +24,7 @@ import com.spatialcam.server.common.NotFoundException;
  * 대시보드 이벤트 피드. USER 만, 내 카메라 것만. 이 클래스는 {@link EventFeedService} 만 안다.
  * <pre>
  *   GET  /api/events?limit=50&before=…   최근 이벤트 (항목마다 unread)
+ *   GET  /api/events?profileId=…&limit&before   그 사람이 나온 이벤트만(주체·동반 대상 모두, 같은 모양). 남의 것·없음·삭제 404
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
  *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
  *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
@@ -98,11 +99,20 @@ public class EventController {
     public record SeenRequest(String lastEventId, List<String> eventIds) {
     }
 
+    /**
+     * profileId 가 있으면 그 사람이 나온 이벤트만(주체든 동반 대상이든, 배회·낙상·이동) — 피드와 같은 항목 모양·순서·더 보기라
+     * 화면이 같은 카드를 그대로 쓴다. 남의 프로필·없는 id·삭제된 프로필은 404(구분 없음), 빈 profileId 는 400.
+     */
     @GetMapping
     public List<EventView> recent(Authentication auth,
                                   @RequestParam(defaultValue = "50") int limit,
-                                  @RequestParam(required = false) Instant before) {
-        return feed.recent(CurrentUser.id(auth), before, limit).stream().map(EventView::from).toList();
+                                  @RequestParam(required = false) Instant before,
+                                  @RequestParam(required = false) String profileId) {
+        long owner = CurrentUser.id(auth);
+        List<EventFeedService.EventResult> results = profileId == null
+                ? feed.recent(owner, before, limit)
+                : feed.recentWithPerson(owner, profileId, before, limit);
+        return results.stream().map(EventView::from).toList();
     }
 
     @GetMapping("/unread-count")

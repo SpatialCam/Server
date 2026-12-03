@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * 이벤트 피드 조회 포트 (읽기 전용). 저장 포트({@link EventStore}, gRPC 수신용)와 나눈 이유: 수신은 쓰기 한 문장,
@@ -17,6 +18,20 @@ public interface EventFeedStore {
      * @param before null 이면 가장 최근부터, 아니면 그 시각보다 이전 것만 (더 보기)
      */
     List<FeedRow> recent(long ownerId, Instant before, int limit);
+
+    /**
+     * 내 카메라의 살아 있는(삭제되지 않은) 프로필이면 그 카메라 id. 남의 프로필·없는 id·삭제된 프로필은 empty — 호출자가 셋을
+     * 구분하지 않고 404 로 낸다(남의 프로필이 있는지 알려 주지 않게).
+     */
+    Optional<String> liveProfileCamera(long ownerId, String profileId);
+
+    /**
+     * {@link #recent} 와 같은 행·같은 순서·같은 더 보기에, 그 사람이 <b>나온</b>(주체든 동반 대상이든) 배회·낙상·이동 이벤트만.
+     * 사람 판정은 검색의 사람 조건과 같은 조각({@link com.spatialcam.server.profile.LocalIdResolution#personRows()} — as-of).
+     *
+     * @param cameraId 그 프로필의 카메라({@link #liveProfileCamera} 결과). 내 카메라 조건은 여기서도 다시 건다
+     */
+    List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Instant before, int limit);
 
     /**
      * 주어진 이벤트들의 피드 행(검색 결과 표시용 — 피드와 같은 모양·같은 이름 규칙). 내 카메라 것만, 순서는 보장하지 않는다

@@ -42,26 +42,10 @@ public class JdbcSearchStore implements SearchStore {
             """.formatted(JdbcEventIndexStore.EPISODE_KEY, INDEXED_TYPES);
 
     /**
-     * 사람 조건의 참여 행(6-3 A, 별칭 pp = event_participants). 두 단계:
-     * <ol>
-     *   <li>좁히기(인덱스 event_participants_person_idx): 그 프로필에 연결된 적 있는 로컬 id + 서버 id 자체인 참여 행만 —
-     *       없으면 내 이벤트 전체에 as-of 해석이 돈다.</li>
-     *   <li>확정: as-of 규칙으로 풀린 프로필이 그 사람일 때만(번호 재사용 전의 다른 사람, 연결 해제 뒤 이벤트는 빠진다).</li>
-     * </ol>
-     * 사람만(class 0 — 규칙 1). 주체·동반 구분 없음(2절 16번).
+     * 사람 조건의 참여 행(6-3 A, 별칭 pp = event_participants) — 사람별 이벤트 목록(피드)과 같은 조각
+     * ({@link LocalIdResolution#personRows()}, 좁히기 → as-of 확정 두 단계, 주체·동반 구분 없음). 파라미터 :cameras·:pids.
      */
-    private static final String PERSON_ROWS = """
-            from event_participants pp
-            %s
-            where pp.camera_id in (:cameras)
-              and pp.class_id = %d
-              and pp.profile_id in (select u.local_id from unknowns u
-                                    where u.profile_id in (:pids) and u.camera_id in (:cameras)
-                                    union all
-                                    select p.profile_id from profiles p where p.profile_id in (:pids))
-              and who.profile_id in (:pids)
-            """.formatted(LocalIdResolution.join("who", "pp.camera_id", "pp.profile_id", "pp.class_id", "pp.wall_time"),
-            LocalIdResolution.PERSON_CLASS_ID);
+    private static final String PERSON_ROWS = LocalIdResolution.personRows();
 
     private static final String EVENTS_WITH_PEOPLE = """
             select pp.event_id, max(pp.wall_time) as w

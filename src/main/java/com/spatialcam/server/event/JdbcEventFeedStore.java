@@ -11,6 +11,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -78,6 +79,41 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 : jdbc.sql(FEED.formatted("and e.wall_time < :before"))
                         .param("before", OffsetDateTime.ofInstant(before, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
         return rows(sql.param("owner", ownerId).param("limit", limit));
+    }
+
+    /**
+     * 사람별 이벤트 목록의 추가 조건(피드 문장의 %%s 자리). 종류 1·2·3 = proto LOITERING / FALL / TRANSIT — 검색 대상과 같다
+     * (UNKNOWN_DETECTED 는 그 사람을 등록하려고 남긴 "등록되지 않은 사람" 기록이라 그 사람의 목록에 넣지 않는다).
+     * 사람 판정은 검색의 사람 조건과 같은 조각 — :cameras 는 그 프로필의 카메라 하나, :pids 는 그 프로필 하나.
+     */
+    private static final String WITH_PERSON = """
+            and e.type in (1, 2, 3)
+            and exists (select 1 %s and pp.event_id = e.event_id)
+            """.formatted(LocalIdResolution.personRows());
+
+    @Override
+    public Optional<String> liveProfileCamera(long ownerId, String profileId) {
+        return jdbc.sql("""
+                        select p.camera_id from profiles p
+                        join cameras c on c.camera_id = p.camera_id
+                        where p.profile_id = :id and c.owner_id = :owner and not p.deleted
+                        """)
+                .param("id", profileId)
+                .param("owner", ownerId)
+                .query(String.class)
+                .optional();
+    }
+
+    @Override
+    public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Instant before, int limit) {
+        JdbcClient.StatementSpec sql = before == null
+                ? jdbc.sql(FEED.formatted(WITH_PERSON))
+                : jdbc.sql(FEED.formatted(WITH_PERSON + " and e.wall_time < :before"))
+                        .param("before", OffsetDateTime.ofInstant(before, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
+        return rows(sql.param("owner", ownerId)
+                .param("cameras", List.of(cameraId))
+                .param("pids", List.of(profileId))
+                .param("limit", limit));
     }
 
     @Override

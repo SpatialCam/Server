@@ -32,6 +32,8 @@ public class EventFeedService {
     static final int MAX_SEEN_IDS = 200;
     /** seen 의 id 1개 길이 상한 — 엣지 event_id("&lt;camera_id&gt;-&lt;start_ms&gt;-&lt;seq&gt;", proto 주석)보다 넉넉하게, 요청 크기는 묶어 둔다. */
     static final int MAX_EVENT_ID_LENGTH = 128;
+    /** 사람별 목록의 profileId 길이 상한 — 서버 발급 id("p-" + UUID)보다 넉넉하게, 요청 크기만 묶는다. */
+    static final int MAX_PROFILE_ID_LENGTH = 64;
     private static final String TYPE_PREFIX = "EVENT_TYPE_";
 
     /** 사람이 처음 감지된 이벤트(UNKNOWN_DETECTED)의 설명 — 렌더러의 표기("등록되지 않은 사람")와 같은 말(사용자 결정 ②). */
@@ -53,8 +55,34 @@ public class EventFeedService {
      */
     @Transactional(readOnly = true)
     public List<EventResult> recent(long ownerId, Instant before, int limit) {
-        int bounded = Math.max(1, Math.min(limit, MAX_LIMIT));
-        List<EventFeedStore.FeedRow> rows = store.recent(ownerId, before, bounded);
+        return results(ownerId, store.recent(ownerId, before, bounded(limit)));
+    }
+
+    /**
+     * 등록된 사람 한 명이 나온 이벤트(주체든 동반 대상이든 — 사용자 결정 12-03 "주인공이든 아니든 다"), 피드와 같은 모양·순서·더 보기.
+     * 종류는 배회·낙상·이동(검색 대상과 같다). 사람 판정은 검색의 사람 조건과 같은 as-of 규칙이라 등록 전에 찍힌 이벤트도 나온다.
+     *
+     * @throws InvalidRequestException profileId 가 비었거나 {@value #MAX_PROFILE_ID_LENGTH}자 초과 (→ 400)
+     * @throws NotFoundException       내 카메라의 살아 있는 프로필이 아님 — 없음·남의 것·삭제됨을 구분하지 않는다 (→ 404)
+     */
+    @Transactional(readOnly = true)
+    public List<EventResult> recentWithPerson(long ownerId, String profileId, Instant before, int limit) {
+        if (profileId == null || profileId.isBlank()) {
+            throw new InvalidRequestException("profileId must not be blank");
+        }
+        if (profileId.length() > MAX_PROFILE_ID_LENGTH) {
+            throw new InvalidRequestException("profileId must be at most " + MAX_PROFILE_ID_LENGTH + " characters");
+        }
+        String cameraId = store.liveProfileCamera(ownerId, profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found"));
+        return results(ownerId, store.recentWithPerson(ownerId, cameraId, profileId, before, bounded(limit)));
+    }
+
+    private static int bounded(int limit) {
+        return Math.max(1, Math.min(limit, MAX_LIMIT));
+    }
+
+    private List<EventResult> results(long ownerId, List<EventFeedStore.FeedRow> rows) {
         Map<String, List<EventFeedStore.CompanionRow>> companions = rows.isEmpty()
                 ? Map.of()
                 : store.companions(ownerId, rows.stream().map(EventFeedStore.FeedRow::eventId).toList());

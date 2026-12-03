@@ -99,4 +99,34 @@ public final class LocalIdResolution {
     public static String localId(String ref, String classId) {
         return "(case when %s = %d then %s end)".formatted(classId, PERSON_CLASS_ID, ref);
     }
+
+    /**
+     * "그 사람이 이 이벤트에 나왔다" 의 참여 행 — {@code from event_participants pp … where …} 조각(별칭 pp, 풀이 결과 who).
+     * 검색의 사람 조건(6-3 A)과 사람별 이벤트 목록이 같이 쓴다 — 두 화면이 같은 사람을 다르게 고르지 않게 규칙은 여기 하나.
+     * 두 단계:
+     * <ol>
+     *   <li>좁히기(인덱스 event_participants_person_idx): 그 프로필에 연결된 적 있는 로컬 id + 서버 id 자체인 참여 행만 —
+     *       없으면 내 이벤트 전체에 as-of 해석이 돈다.</li>
+     *   <li>확정: as-of 규칙({@link #join})으로 풀린 프로필이 그 사람일 때만(번호 재사용 전의 다른 사람, 연결 해제 뒤 이벤트는
+     *       빠진다).</li>
+     * </ol>
+     * 사람만(class 0 — 규칙 1). 주체·동반 구분 없음(rag_design 2절 16번). 이어 붙일 조건은 {@code and …} 로 시작한다.
+     * 이름 붙은 파라미터: {@code :cameras}(카메라 id 목록 — 소유 범위, 호출자가 내 카메라로 좁혀 넘긴다), {@code :pids}(프로필 id
+     * 목록). 삭제된 프로필은 as-of 가 풀지 않으므로(위 3) 자연히 아무것도 고르지 않는다.
+     */
+    public static String personRows() {
+        return PERSON_ROWS;
+    }
+
+    private static final String PERSON_ROWS = """
+            from event_participants pp
+            %s
+            where pp.camera_id in (:cameras)
+              and pp.class_id = %d
+              and pp.profile_id in (select u.local_id from unknowns u
+                                    where u.profile_id in (:pids) and u.camera_id in (:cameras)
+                                    union all
+                                    select p.profile_id from profiles p where p.profile_id in (:pids))
+              and who.profile_id in (:pids)
+            """.formatted(join("who", "pp.camera_id", "pp.profile_id", "pp.class_id", "pp.wall_time"), PERSON_CLASS_ID);
 }

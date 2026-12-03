@@ -926,6 +926,71 @@ class EventFeedTests {
         assertThat(unreadCount(alice)).isZero();
     }
 
+    // ---------------------------------------------------------------- 사람별 이벤트 (GET /api/events?profileId=)
+
+    @Test
+    void personEventsListEveryAppearanceAsSubjectOrCompanionNewestFirst() {
+        // 등록 근거인 UNKNOWN_DETECTED 자체는 목록에 없다 — "등록되지 않은 사람" 기록이라
+        String detected = unknownEvent(cameraA, base.minusSeconds(100), "unknown-60", false);
+        String mom = register(alice, "엄마", detected);
+        String asSubject = event(cameraA, FALL, base.minusSeconds(30), "넘어짐", "unknown-60");
+        String asCompanion = eventWithCompanions(cameraA, base.minusSeconds(20), List.of(
+                new EventRecord.Participant(11, 0, null, "unknown-60", false)));
+        event(cameraA, FALL, base.minusSeconds(10), "넘어짐", "unknown-61");      // 다른 사람
+        eventOfClass(cameraA, 16, base.minusSeconds(5), "unknown-60");           // 개 — 사람 id 가 실려 와도 사람 아님
+
+        List<Map<String, Object>> list = feed(alice, "?profileId=" + mom);
+        assertThat(ids(list)).containsExactly(asCompanion, asSubject);
+        // 피드와 같은 항목 모양 — 화면이 같은 카드를 쓴다
+        assertThat(list.get(1)).containsEntry("personName", "엄마").containsEntry("type", "FALL")
+                .containsKeys("clip", "companions", "unread", "description");
+        assertThat(ids(feed(alice, ""))).contains(detected, asSubject, asCompanion);   // 전체 피드는 그대로
+    }
+
+    @Test
+    void personEventsFollowTheAsOfRule() {
+        String early = event(cameraA, FALL, base.minusSeconds(200), "넘어짐", "unknown-62");   // 감지보다 한참 앞 — 그 사람 아님
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-62", base.minusSeconds(100)));
+        String during = event(cameraA, FALL, base.minusSeconds(50), "넘어짐", "unknown-62");
+        detection(cameraA, "unknown-62", base.minusSeconds(10));                                // 번호 재사용: 새 사람 X
+        String after = event(cameraA, FALL, base, "넘어짐", "unknown-62");
+
+        assertThat(ids(feed(alice, "?profileId=" + mom))).containsExactly(during).doesNotContain(early, after);
+    }
+
+    @Test
+    void personEventsPageWithBefore() {
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-63", base.minusSeconds(100)));
+        String older = event(cameraA, FALL, base.minusSeconds(30), "넘어짐", "unknown-63");
+        String newer = event(cameraA, FALL, base.minusSeconds(20), "넘어짐", "unknown-63");
+
+        List<Map<String, Object>> first = feed(alice, "?profileId=" + mom + "&limit=1");
+        assertThat(ids(first)).containsExactly(newer);
+        String cursor = (String) first.get(0).get("occurredAt");
+        assertThat(ids(feed(alice, "?profileId=" + mom + "&limit=1&before=" + cursor))).containsExactly(older);
+    }
+
+    @Test
+    void personEventsAreOwnerScopedAndHideDeletedProfiles() {
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-64", base.minusSeconds(100)));
+        event(cameraA, FALL, base, "넘어짐", "unknown-64");
+
+        assertThat(personEventsStatus(bob, mom)).isEqualTo(404);                      // 남의 프로필 — 있는지도 알려 주지 않는다
+        assertThat(personEventsStatus(alice, "p-" + UUID.randomUUID())).isEqualTo(404); // 없는 id
+        assertThat(personEventsStatus(alice, " ")).isEqualTo(400);                    // 빈 값(공백)
+        assertThat(personEventsStatus(alice, "x".repeat(65))).isEqualTo(400);         // 길이 상한
+
+        http.delete().uri("/api/profiles/" + mom)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        assertThat(personEventsStatus(alice, mom)).isEqualTo(404);                    // 삭제(tombstone)
+    }
+
+    private int personEventsStatus(String token, String profileId) {
+        return http.get().uri("/api/events?profileId=" + profileId)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toBodilessEntity()
+                .getStatusCode().value();
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** 수신 경로가 남기는 후보 감지 행 (unknowns). */
