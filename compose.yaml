@@ -6,7 +6,9 @@
 #   docker compose down                   # 정지 (데이터 유지) — rag 서비스까지 내리려면 --profile rag
 #   docker compose down -v                # 정지 + 데이터 초기화
 #
-# compose.override.yaml(개발 전용, 자동 로드)이 embedding·qdrant 를 127.0.0.1 에만 publish 한다. 이 파일 자체는 포트를 열지 않는다.
+# compose.override.yaml(개발 전용, 자동 로드)이 embedding·qdrant 를 127.0.0.1 에만 publish 한다. 이 파일 자체는 그 둘의 포트를 열지 않는다.
+# postgres·s3 도 127.0.0.1 에만 publish 한다(12-03): 호스트에서 도는 서버만 쓰면 되고, 기본 계정(spatialcam/spatialcam…)이라
+# 0.0.0.0 이면 같은 Wi-Fi 의 다른 기기가 DB·스토리지(얼굴 사진·클립)에 바로 붙을 수 있다. 다른 기기에서 써야 하면 override 로 연다.
 name: spatialcam
 
 services:
@@ -17,7 +19,7 @@ services:
       POSTGRES_USER: spatialcam
       POSTGRES_PASSWORD: spatialcam
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -38,8 +40,8 @@ services:
       MINIO_ROOT_USER: spatialcam              # = application.properties spatialcam.s3.access-key 기본값
       MINIO_ROOT_PASSWORD: spatialcam-secret   # = spatialcam.s3.secret-key 기본값 (8자 이상)
     ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # 웹 객체 브라우저 (http://localhost:9001)
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # 웹 객체 브라우저 (http://localhost:9001)
     volumes:
       - s3data:/data
 
