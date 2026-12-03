@@ -6,7 +6,7 @@ import java.time.Instant;
  * 등록 화면의 후보 1건: 아직 이름이 없는 Unknown + 엣지가 보낸 "혹시 이 사람?" 제안.
  *
  * @param snapshotUrl presigned URL. 스냅샷이 아직 업로드 전이거나 없으면 null
- * @param suggestion  엣지가 비교 후보를 보내지 않았으면 null
+ * @param suggestion  엣지가 비교 후보를 보내지 않았거나 그 후보가 삭제된 사람이면 null
  */
 public record CandidateResult(
         String eventId,

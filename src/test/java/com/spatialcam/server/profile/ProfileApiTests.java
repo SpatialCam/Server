@@ -146,18 +146,21 @@ class ProfileApiTests {
     }
 
     @Test
-    void deletedPersonIsNotSuggestedByName() {
+    void deletedPersonIsNotSuggestedAtAll() {
+        // 12-04 시험 F1: testD 를 지운 뒤에도 후보가 suggestion=p-…(삭제된 id) 로 나왔다
         String dad = register("아빠", seedUnknown("unknown-5", randomBytes(100)));
         String viaLocal = seedCandidate(camera, "unknown-11", Instant.now(), "unknown-5", 0.6f);
         String viaServerId = seedCandidate(camera, "unknown-12", Instant.now(), dad, 0.6f);
+        String mom = register("엄마", seedUnknown("unknown-50", randomBytes(100)));
+        String stillAlive = seedCandidate(camera, "unknown-51", Instant.now(), mom, 0.7f);
         http.delete().uri("/api/profiles/" + dad).retrieve().toBodilessEntity();
 
-        // 로컬 id 는 더 이상 풀리지 않는다 → 엣지가 보낸 그대로
-        assertThat(suggestionOf(viaLocal)).containsEntry("profileId", "unknown-5").containsEntry("name", null)
-                .containsEntry("localId", "unknown-5");
-        // 서버 id 로 직접 온 제안: id 는 남지만 이름은 없다 (tombstone)
-        assertThat(suggestionOf(viaServerId)).containsEntry("profileId", dad).containsEntry("name", null)
-                .containsEntry("localId", null);
+        // 로컬 id 의 대상 감지는 지워진 후보다 — 이름 없는 "다른 후보와 비슷함" 으로도 남기지 않는다
+        assertThat(suggestionOrNull(viaLocal)).isNull();
+        // 서버 id 로 직접 온 제안: 삭제된 id 를 내보내지 않는다
+        assertThat(suggestionOrNull(viaServerId)).isNull();
+        // 다른 사람을 가리키는 제안은 그대로
+        assertThat(suggestionOf(stillAlive)).containsEntry("profileId", mom).containsEntry("name", "엄마");
     }
 
     @Test
@@ -230,9 +233,24 @@ class ProfileApiTests {
         String candidate = seedCandidate(camera, "unknown-23", now, "unknown-22", 0.6f);
         http.delete().uri("/api/profiles/" + jisu).retrieve().toBodilessEntity();
 
-        // 이름은 풀지 않지만 대상 감지는 그 최신 행 그대로 — 더 오래된 민수 행으로 내려가지 않는다(대시보드 fallback 한계 해소)
-        assertThat(suggestionOf(candidate)).containsEntry("profileId", "unknown-22").containsEntry("name", null)
-                .containsEntry("localId", "unknown-22").containsEntry("targetEventId", jisusDetection);
+        // 최신 행(지수, 삭제됨) 이 기준 — 더 오래된 민수로 내려가 민수를 권하지도, 지워진 지수 행을 가리키지도 않는다
+        assertThat(suggestionOrNull(candidate)).isNull();
+    }
+
+    @Test
+    void deletingAPersonDropsThemFromTheSimilarCandidateLinks() {
+        // "비슷한 후보 선택" 은 targetEventId 로 이웃을 묶는다 — 그 후보가 지워진 사람에 합쳐졌다가 사람째 지워지면 이웃도 없어야 한다
+        Instant now = Instant.now();
+        String older = seedCandidate(camera, "unknown-60", now.minusSeconds(120), null, -1f);
+        String newer = seedCandidate(camera, "unknown-61", now, "unknown-60", 0.55f);
+        assertThat(suggestionOf(newer)).containsEntry("targetEventId", older).containsEntry("name", null);
+
+        String person = register("손님", older);
+        assertThat(suggestionOf(newer)).containsEntry("profileId", person).containsEntry("name", "손님");
+        http.delete().uri("/api/profiles/" + person).retrieve().toBodilessEntity();
+
+        assertThat(suggestionOrNull(newer)).isNull();
+        assertThat(unknowns()).noneMatch(u -> older.equals(u.get("eventId")));   // 지워진 후보는 목록에도 없다
     }
 
     @Test
@@ -499,6 +517,11 @@ class ProfileApiTests {
                 .findFirst().orElseThrow();
         assertThat(item.get("suggestion")).as("suggestion of %s", eventId).isNotNull();
         return (Map<String, Object>) item.get("suggestion");
+    }
+
+    private Object suggestionOrNull(String eventId) {
+        return unknowns().stream().filter(u -> eventId.equals(u.get("eventId")))
+                .findFirst().orElseThrow().get("suggestion");
     }
 
     private List<Map<String, Object>> unknowns() {

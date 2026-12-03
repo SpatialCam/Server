@@ -86,8 +86,8 @@ public interface ProfileStore {
 
     /**
      * 후보 제안이 가리키는 프로필을 푼다 (엣지가 보낸 비교 대상 id → 서버 프로필). 피드의 사람 이름과 같은 규칙
-     * ({@link LocalIdResolution}): direct(그 카메라의 서버 프로필 id, 삭제됐으면 이름 없이) 또는 alias(후보 감지 시각
-     * 이전의 최신 감지가 살아 있는 프로필에 묶인 로컬 id — 미할당·삭제면 풀지 않음).
+     * ({@link LocalIdResolution}): direct(그 카메라의 서버 프로필 id, 삭제됐으면 이름 없이 + deleted) 또는 alias(후보 감지 시각
+     * 이전의 최신 감지가 살아 있는 프로필에 묶인 로컬 id — 미할당·삭제면 풀지 않음, 삭제면 deleted).
      * 로컬 id 는 이름을 못 풀어도 그 감지 행이 있으면 결과에 있다(profileId null + targetEventId) — "아직 이름 없는 다른 후보와
      * 비슷함" 의 그 후보를 화면이 정확히 고르게.
      * 내 카메라의 ref 만 결과에 있다. 어느 쪽도 아니면 맵에 없다. 빈 컬렉션이면 조회 없이 빈 맵.
@@ -108,7 +108,9 @@ public interface ProfileStore {
      * @param direct        true = 엣지가 서버 프로필 id 로 보냄, false = 로컬 id (풀렸든 아니든)
      * @param targetEventId 로컬 id 일 때 as-of 규칙이 고른 감지 행의 이벤트 id ({@link LocalIdResolution#latestDetection}).
      *                      direct 면 null
+     * @param deleted       제안이 삭제된 사람을 가리킨다: direct 가 삭제된 프로필이거나, 로컬 id 의 as-of 감지 행이 삭제된
+     *                      프로필에 묶여 있다(지워진 후보). 이름·대상 감지가 없는 것만으로는 구분할 수 없어 따로 싣는다
      */
-    record SuggestionTarget(String profileId, String name, boolean direct, String targetEventId) {
+    record SuggestionTarget(String profileId, String name, boolean direct, String targetEventId, boolean deleted) {
     }
 }

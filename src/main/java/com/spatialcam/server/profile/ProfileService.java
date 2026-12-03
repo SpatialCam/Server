@@ -265,9 +265,16 @@ public class ProfileService {
                 p.localIds(), p.version(), p.createdAt(), p.updatedAt());
     }
 
+    /**
+     * 제안이 삭제된 사람을 가리키면(서버 id 로 직접, 또는 로컬 id 의 대상 감지가 삭제된 사람에 묶임) 제안 없음 — 사용자가 지운
+     * 사람을 "혹시 이 사람?" 으로 다시 권하지 않고, 지워진 후보를 "비슷한 후보" 로 가리키지 않는다(12-04 시험 F1). 더 오래된
+     * 링크로 내려가 다른 사람을 권하지도 않는다(as-of 규칙). 점수만 남기면 화면이 대상 없는 "비슷함" 을 보인다 → 통째로 null.
+     */
     private CandidateResult toCandidateResult(UnknownCandidate u,
                                               Map<ProfileStore.SuggestionRef, ProfileStore.SuggestionTarget> targets) {
-        CandidateResult.Suggestion suggestion = hasSuggestion(u) ? suggestionOf(u, targets.get(suggestionRef(u))) : null;
+        ProfileStore.SuggestionTarget target = hasSuggestion(u) ? targets.get(suggestionRef(u)) : null;
+        CandidateResult.Suggestion suggestion = !hasSuggestion(u) || (target != null && target.deleted())
+                ? null : suggestionOf(u, target);
         return new CandidateResult(u.eventId(), u.cameraId(), u.localId(), u.detectedAt(),
                 linkOf(u.snapshotKey()), suggestion);
     }
@@ -292,7 +299,7 @@ public class ProfileService {
         }
         // 대상 감지가 이 후보 자신이면 "다른 후보" 가 아니다 → null (규칙상 더 오래된 행으로 내려가지 않는다)
         String targetEventId = u.eventId().equals(target.targetEventId()) ? null : target.targetEventId();
-        if (target.profileId() == null) {   // 로컬 id 가 아직 사람에 안 묶임(또는 삭제된 사람) — 이름 없이 그 감지 행만
+        if (target.profileId() == null) {   // 로컬 id 가 아직 사람에 안 묶임 — 이름 없이 그 감지 행만
             return new CandidateResult.Suggestion(u.bestProfileId(), null, u.bestProfileId(), u.bestScore(), targetEventId);
         }
         return new CandidateResult.Suggestion(target.profileId(), target.name(),

@@ -56,7 +56,7 @@ public final class LocalIdResolution {
      * {@code left join lateral (…) <alias> on true} 조각. 결과 컬럼: {@code <alias>.profile_id}, {@code <alias>.name},
      * {@code <alias>.direct}(true = 서버 id 로 직접, false = 로컬 id 를 풀었음), {@code <alias>.deleted}(direct 가
      * 삭제된 프로필 — id 는 남고 이름은 null. alias 는 삭제된 프로필로 풀지 않으므로 항상 false). 못 풀면 모두 null.
-     * 삭제된 id 를 내보낼지는 호출하는 쪽이 정한다(후보 제안은 "서버 id 였다" 를 남기고, 피드 동반 대상은 숨긴다).
+     * 삭제된 id 를 내보낼지는 호출하는 쪽이 정한다(후보 제안·피드 동반 대상 모두 숨긴다).
      * 인자는 SQL 식이다 (사용자 입력이 아니라 호출 코드의 컬럼 이름).
      *
      * @param alias   결과 별칭

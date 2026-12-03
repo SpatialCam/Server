@@ -290,6 +290,8 @@ public class JdbcProfileStore implements ProfileStore {
      * Object[] 원소의 컬렉션은 Spring 이 "(?, ?, ?), (?, ?, ?)" 로 펼친다. 규칙은 {@link LocalIdResolution} (피드와 공통):
      * 기준 시각 = 후보의 감지 시각, 대상 = 사람(후보는 사람 Re-ID 에서만 생긴다). 결과에 행 번호(i)를 실어 입력 순서로
      * 되짚는다 — VALUES 의 시각을 다시 읽어 키를 만들면 정밀도·시간대 표현 차이로 어긋날 수 있다.
+     * deleted = direct 가 삭제된 프로필이거나, as-of 규칙이 고른 감지 행이 삭제된 프로필에 묶여 있음(그 행은 삭제 때 얼굴 사진·
+     * 벡터가 지워진 후보다) — 서비스가 제안 전체를 숨긴다.
      */
     @Override
     public Map<SuggestionRef, SuggestionTarget> resolveSuggestions(long ownerId, Collection<SuggestionRef> refs) {
@@ -305,7 +307,10 @@ public class JdbcProfileStore implements ProfileStore {
         }
         jdbc.sql("""
                         select k.i, who.profile_id, who.name, coalesce(who.direct, false) as direct,
-                               tgt.event_id as target_event_id
+                               tgt.event_id as target_event_id,
+                               coalesce(who.deleted, false)
+                                 or exists(select 1 from profiles gone
+                                           where gone.profile_id = tgt.profile_id and gone.deleted) as deleted
                         from (values :keys) as k(i, camera_id, ref, as_of)
                         %s
                         left join lateral (%s) tgt on true
@@ -323,7 +328,7 @@ public class JdbcProfileStore implements ProfileStore {
                     boolean direct = rs.getBoolean("direct");
                     targets.put(distinct.get(rs.getInt("i")), new SuggestionTarget(
                             rs.getString("profile_id"), rs.getString("name"), direct,
-                            direct ? null : rs.getString("target_event_id")));
+                            direct ? null : rs.getString("target_event_id"), rs.getBoolean("deleted")));
                 });
         return targets;
     }
