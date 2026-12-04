@@ -41,4 +41,20 @@ public interface ObjectStorage {
      * @throws ObjectStorageException 스토리지가 지금 요청을 받지 못함 (호출한 쪽이 나중에 다시)
      */
     void delete(String key);
+
+    /**
+     * 오브젝트의 바이트 구간 [first, last] 을 흘려 읽는다(연속 녹화 조각 프록시 — HLS Range 요청). 부른 쪽이 닫는다.
+     * 구간은 부른 쪽이 오브젝트 크기 안으로 맞춘다(조각 행의 total_bytes).
+     *
+     * @return 없는 key 면 empty
+     * @throws ObjectStorageException 스토리지가 지금 요청을 받지 못함
+     */
+    default Optional<java.io.InputStream> openRange(String key, long first, long last) {
+        throw new UnsupportedOperationException("ranged read is not supported by " + getClass().getSimpleName());
+    }
+
+    /** 이 접두어 아래 오브젝트를 모두 지운다(조각 GC — 재전송으로 확장자가 바뀐 옛 오브젝트까지). 멱등. */
+    default void deletePrefix(String prefix) {
+        throw new UnsupportedOperationException("prefix delete is not supported by " + getClass().getSimpleName());
+    }
 }

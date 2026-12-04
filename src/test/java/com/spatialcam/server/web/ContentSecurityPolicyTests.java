@@ -15,7 +15,7 @@ class ContentSecurityPolicyTests {
         String csp = ContentSecurityPolicy.forDashboard(URI.create("http://192.168.0.10:9000"));
 
         assertThat(csp).contains("img-src 'self' http://192.168.0.10:9000",
-                "media-src 'self' http://192.168.0.10:9000");
+                "media-src 'self' blob: http://192.168.0.10:9000");
         assertThat(csp).contains("script-src 'self';", "connect-src 'self';");
     }
 
@@ -29,7 +29,7 @@ class ContentSecurityPolicyTests {
 
     @Test
     void noStorageMeansSelfOnly() {
-        assertThat(ContentSecurityPolicy.forDashboard(null)).contains("img-src 'self';", "media-src 'self';");
+        assertThat(ContentSecurityPolicy.forDashboard(null)).contains("img-src 'self';", "media-src 'self' blob:;");
     }
 
     @Test

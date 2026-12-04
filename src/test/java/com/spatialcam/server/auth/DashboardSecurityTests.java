@@ -203,7 +203,7 @@ class DashboardSecurityTests {
             assertThat(headers.getFirst("Content-Security-Policy"))
                     .as(path)
                     .contains("default-src 'self'", "script-src 'self'", "style-src 'self'",
-                            "img-src 'self' " + STORAGE, "media-src 'self' " + STORAGE,
+                            "img-src 'self' " + STORAGE, "media-src 'self' blob: " + STORAGE,
                             "connect-src 'self'", "object-src 'none'", "frame-ancestors 'none'");
             assertThat(headers.getFirst("X-Content-Type-Options")).as(path).isEqualTo("nosniff");
             assertThat(headers.getFirst("X-Frame-Options")).as(path).isEqualTo("DENY");

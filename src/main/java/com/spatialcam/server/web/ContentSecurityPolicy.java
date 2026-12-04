@@ -27,7 +27,7 @@ public final class ContentSecurityPolicy {
                 "script-src 'self'",
                 "style-src 'self'",
                 "img-src 'self'" + storage,
-                "media-src 'self'" + storage,
+                "media-src 'self' blob:" + storage,   // blob: = hls.js 의 MSE(체류 전체 영상 재생 목록, 워커는 끔)
                 "connect-src 'self'",
                 "object-src 'none'",
                 "base-uri 'self'",
