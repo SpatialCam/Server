@@ -155,6 +155,10 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
             }
             throw cause instanceof RuntimeException r ? r : new IllegalStateException(cause.getClass().getSimpleName());
         }
+        if (log.isDebugEnabled()) {   // 비용·지연 실측용 — 숫자만(질의·응답 본문 없음)
+            log.debug("search interpreter usage: model={} input={} output={} stop={}", model,
+                    response.usage().inputTokens(), response.usage().outputTokens(), response.stopReason().orElse(null));
+        }
         StopReason stop = response.stopReason().orElse(null);
         if (StopReason.REFUSAL.equals(stop) || StopReason.MAX_TOKENS.equals(stop)) {
             throw new IllegalStateException("query interpretation stopped: " + stop);
