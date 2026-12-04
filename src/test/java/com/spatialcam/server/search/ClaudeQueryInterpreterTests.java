@@ -45,9 +45,10 @@ class ClaudeQueryInterpreterTests {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", ex -> {
             calls.incrementAndGet();
-                        // 키 값은 기록하지 않는다 — 시험 키가 실렸는지만(SDK 는 x-api-key 또는 Authorization: Bearer 로 싣는다)
+                        // 키 값은 기록하지 않는다 — 표준 x-api-key 헤더로만 실렸는지(Authorization 없음)
             boolean keySent = FAKE_KEY.equals(ex.getRequestHeaders().getFirst("x-api-key"))
-                    || ("Bearer " + FAKE_KEY).equals(ex.getRequestHeaders().getFirst("authorization"));
+                    && ex.getRequestHeaders().get("x-api-key").size() == 1
+                    && !ex.getRequestHeaders().containsKey("authorization");
             requests.add(ex.getRequestURI().getPath() + " " + keySent + " "
                     + new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             try {

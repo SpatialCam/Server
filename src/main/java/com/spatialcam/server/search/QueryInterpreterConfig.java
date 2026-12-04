@@ -49,8 +49,11 @@ public class QueryInterpreterConfig {
             log.warn("search interpreter: llm requested but no API key is configured -> rule-based interpretation");
             return rule;
         }
+        // SDK 3.8 은 apiKey 를 정적 자격으로 보고 X-Api-Key 헤더가 없으면 "Authorization: Bearer" 로 싣는다. API 키의 표준
+        // 인증 헤더(x-api-key)를 직접 넣는다 — 그러면 SDK 는 Authorization 을 더하지 않는다(시험이 둘 다 단언).
         AnthropicOkHttpClient.Builder client = AnthropicOkHttpClient.builder()
                 .apiKey(apiKey)
+                .putHeader("x-api-key", apiKey)
                 .timeout(timeout)
                 .maxRetries(0);
         if (baseUrl != null && !baseUrl.isBlank()) {
