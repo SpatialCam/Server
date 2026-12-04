@@ -31,6 +31,7 @@ public class SegmentIngest {
 
     private final ObjectStorage storage;
     private final SegmentStore segments;
+    private final org.springframework.context.ApplicationEventPublisher events;
 
     static boolean isSegment(ClipHeader h) {
         return !h.getRecordingRunId().isEmpty();
@@ -97,9 +98,19 @@ public class SegmentIngest {
         String objectKey = "segments/" + header.getCameraId().replace('/', '_') + "/" + header.getRecordingRunId() + "/"
                 + header.getSegmentIndex() + extensionOf(contentType);
         storage.put(objectKey, staged, contentType);
-        return segments.upsert(new SegmentRecord(header.getCameraId(), header.getRecordingRunId(),
+        List<String> episodes = episodeIds(header);
+        boolean first = segments.upsert(new SegmentRecord(header.getCameraId(), header.getRecordingRunId(),
                 header.getSegmentIndex(), header.getStartWallMs(), header.getEndWallMs(), segmentEnd(header), contentType,
-                header.getSegmentInitSize(), header.getTotalBytes(), header.getTruncated(), objectKey,
-                episodeIds(header)));
+                header.getSegmentInitSize(), header.getTotalBytes(), header.getTruncated(), objectKey, episodes));
+        // 피드의 recording(재생 정보)이 바뀌었다 — 부가 기능이라 실패해도 ack 를 막지 않는다
+        if (!episodes.isEmpty()) {
+            try {
+                events.publishEvent(new SegmentStored(header.getCameraId(), episodes));
+            } catch (RuntimeException e) {
+                org.slf4j.LoggerFactory.getLogger(SegmentIngest.class)
+                        .warn("segment signal failed (camera={}): {}", header.getCameraId(), e.getClass().getSimpleName());
+            }
+        }
+        return first;
     }
 }

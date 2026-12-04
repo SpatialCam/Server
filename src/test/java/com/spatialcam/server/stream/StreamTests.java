@@ -270,6 +270,22 @@ class StreamTests {
         }
     }
 
+    /** 조각 도착 → 그 조각에 적힌 체류의 이벤트마다 event.updated(주인에게만). 다른 카메라의 같은 episode_id 는 건드리지 않는다. */
+    @Test
+    void segmentArrivalSignalsTheStayEventsUpdated() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = cameraA + "-" + j + "-ep1";
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String started = record(cameraA + "-" + j + "-0", 1, 3, j, "{\"episode_id\":\"" + ep + "\"}");
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            publisher.publishEvent(new com.spatialcam.server.clip.SegmentStored(cameraB, List.of(ep)));
+            publisher.publishEvent(new com.spatialcam.server.clip.SegmentStored(cameraA, List.of(ep)));
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + started + "\"");
+            assertThat(b.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+        }
+    }
+
     private String record(String id, int type, int track, long judgedMs, String payload) {
         tx.executeWithoutResult(s -> {
             assertThat(events.saveIfAbsent(new com.spatialcam.server.event.EventRecord(id, cameraA, type, track, 0, null,

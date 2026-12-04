@@ -70,11 +70,14 @@ public class EventController {
      * @param arrivedVia 같은 도착의 이동 멈춤(TRANSIT SETTLED)이 이 체류 시작(LOITERING STARTED)으로 접혔으면 {eventId, occurredAt},
      *                   아니면 null. 접힌 SETTLED 는 피드·사람별 목록·안 읽음 수에서 빠진다(12-04, 필드 추가만)
      * @param foldedInto 이 항목이 접힌 SETTLED 면 그것을 접은 STARTED 의 eventId(단건 조회·검색에서만 보인다), 아니면 null
+     * @param recording  체류 전체 영상(LOITERING 이고 연속 녹화 조각이 있을 때만, 아니면 null): {hls, live, inSec, outSec}.
+     *                   hls = 같은 출처 재생 목록(쿠키 인증, hls.js), inSec/outSec = 그 목록 시간축의 체류 시작·끝(초),
+     *                   live(녹화 중)면 outSec null. 조각이 도착하면 event.updated
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, int classId, Instant occurredAt,
                             String description, String localId, String personName, ClipView clip, String snapshotUrl,
                             boolean unread, List<CompanionView> companions, String phase, Double dwellSec,
-                            ArrivedViaView arrivedVia, String foldedInto) {
+                            ArrivedViaView arrivedVia, String foldedInto, RecordingView recording) {
 
         public static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
@@ -87,8 +90,14 @@ public class EventController {
                             m.personName())).toList(),
                     e.phase(), e.dwellSec(),
                     e.arrivedVia() == null ? null : new ArrivedViaView(e.arrivedVia().eventId(), e.arrivedVia().occurredAt()),
-                    e.foldedInto());
+                    e.foldedInto(),
+                    e.recording() == null ? null : new RecordingView(e.recording().hls(), e.recording().live(),
+                            e.recording().inSec(), e.recording().outSec()));
         }
+    }
+
+    /** 체류 전체 영상 재생 정보. */
+    public record RecordingView(String hls, boolean live, double inSec, Double outSec) {
     }
 
     /** 접힌 이동 멈춤 이벤트(TRANSIT SETTLED). */

@@ -39,7 +39,7 @@ class EventFeedDescriptionTests {
         when(renderer.render(argThat(in -> in != null && "bad".equals(in.eventId()))))
                 .thenThrow(new IllegalStateException("broken data"));
 
-        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), mock(ObjectStorage.class), inputs, renderer)
+        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), mock(ObjectStorage.class), inputs, renderer, mock(com.spatialcam.server.recording.RecordingService.class))
                 .recent(1, null, 20);
 
         assertThat(feed).extracting(EventFeedService.EventResult::eventId).containsExactly("good", "bad");
@@ -63,7 +63,7 @@ class EventFeedDescriptionTests {
         ObjectStorage storage = mock(ObjectStorage.class);
         when(storage.downloadUrl(any())).thenThrow(new ObjectStorageException("presign failed", new RuntimeException()));
 
-        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), storage, inputs, renderer).recent(1, null, 20);
+        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), storage, inputs, renderer, mock(com.spatialcam.server.recording.RecordingService.class)).recent(1, null, 20);
 
         assertThat(feed).hasSize(1);
         assertThat(feed.get(0).clip()).isNotNull();

@@ -50,6 +50,8 @@ public class EventFeedService {
     /** description = 인덱싱과 같은 렌더러 문장(6-3 E) — 피드·검색·RAG 가 한 정의를 쓴다. */
     private final com.spatialcam.server.search.RenderInputStore renderInputs;
     private final com.spatialcam.server.search.KoreanSentenceRenderer renderer;
+    /** 체류 전체 영상(연속 녹화 조각)의 재생 정보 — LOITERING 항목의 recording. */
+    private final com.spatialcam.server.recording.RecordingService recordings;
 
     /**
      * 이벤트 목록 + 항목별 함께 있던 대상. 대상은 페이지의 이벤트 id 로 한 번 더 조회해 붙인다(항목마다 조회하는 N+1 없음,
@@ -89,8 +91,9 @@ public class EventFeedService {
                 ? Map.of()
                 : store.companions(ownerId, rows.stream().map(EventFeedStore.FeedRow::eventId).toList());
         Map<String, String> descriptions = descriptions(rows);
+        Map<String, com.spatialcam.server.recording.RecordingService.Recording> recording = recordings(rows);
         return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()),
-                descriptions.get(r.eventId()))).toList();
+                descriptions.get(r.eventId()), recording.get(r.eventId()))).toList();
     }
 
     /**
@@ -108,8 +111,27 @@ public class EventFeedService {
                 ? Map.of()
                 : store.companions(ownerId, rows.keySet());
         Map<String, String> descriptions = descriptions(rows.values());
+        Map<String, com.spatialcam.server.recording.RecordingService.Recording> recording = recordings(rows.values());
         return eventIds.stream().filter(rows::containsKey).distinct()
-                .map(id -> toResult(rows.get(id), companions.getOrDefault(id, List.of()), descriptions.get(id))).toList();
+                .map(id -> toResult(rows.get(id), companions.getOrDefault(id, List.of()), descriptions.get(id),
+                        recording.get(id))).toList();
+    }
+
+    /**
+     * LOITERING 항목만 묻는다. 실패하면 recording 없이 목록을 준다(조각 재생은 부가 기능 — 피드 전체가 500 이 되지 않게).
+     */
+    private Map<String, com.spatialcam.server.recording.RecordingService.Recording> recordings(
+            Collection<EventFeedStore.FeedRow> rows) {
+        List<String> stays = rows.stream().filter(r -> loitering(r.type())).map(EventFeedStore.FeedRow::eventId).toList();
+        if (stays.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            return recordings.forEvents(stays);
+        } catch (RuntimeException e) {
+            log.warn("feed: could not load stay recordings: {}", e.getClass().getSimpleName());
+            return Map.of();
+        }
     }
 
     /**
@@ -191,7 +213,7 @@ public class EventFeedService {
     }
 
     private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions,
-                                 String description) {
+                                 String description, com.spatialcam.server.recording.RecordingService.Recording recording) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
                 link(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(), link(r.keyframeKey()),
                 playStart.seconds(r.type(), r.phase(), r.occurredAt(), r.clipStartTime(), r.clipEndTime()));
@@ -203,7 +225,8 @@ public class EventFeedService {
                 loitering(r.type()) ? com.spatialcam.server.search.JdbcRenderInputStore.phase(r.phase()).name() : null,
                 loitering(r.type()) ? r.dwellSec() : null,
                 r.arrivedViaId() == null ? null : new EventResult.ArrivedVia(r.arrivedViaId(), r.arrivedViaTime()),
-                r.foldedInto());
+                r.foldedInto(),
+                recording);
     }
 
     private static boolean loitering(int type) {
@@ -254,16 +277,18 @@ public class EventFeedService {
      * @param arrivedVia  이 체류 시작(STARTED)으로 접힌 이동 멈춤(Transit SETTLED, {@link EventFolds}) — 없으면 null
      * @param foldedInto  이 이동 멈춤을 접은 체류 시작의 id — 없으면 null. 피드·사람별 목록에는 접힌 항목이 없으므로 단건 조회·검색
      *                    결과에서만 값이 있다
+     * @param recording   체류 전체 영상(연속 녹화 조각) — LOITERING 이고 재생할 조각이 있을 때만, 아니면 null
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, int classId,
                               Instant occurredAt, String description, String localId, String personName, Clip clip,
                               String snapshotUrl, boolean unread, List<Companion> companions, String phase,
-                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto) {
+                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto,
+                              com.spatialcam.server.recording.RecordingService.Recording recording) {
 
         /** 체류 단계·머문 시간만 바꾼 사본(검색이 episode 의 최신 값으로 맞출 때). */
         public EventResult withStay(String phase, Double dwellSec) {
             return new EventResult(eventId, cameraId, type, typeCode, classId, occurredAt, description, localId,
-                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec, arrivedVia, foldedInto);
+                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec, arrivedVia, foldedInto, recording);
         }
 
         /** 접힌 이동 멈춤 이벤트 — 화면의 "이동 후" 표시·그 이벤트 열기용. */
