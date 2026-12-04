@@ -47,4 +47,14 @@ public interface SearchStore {
      * @param to   상한(제외)
      */
     List<String> eventsWithPeople(Set<String> cameraIds, Set<String> profileIds, Instant from, Instant to, int limit);
+
+    /**
+     * "함께"(ALL): 사람마다 그 사람의 프로필 id 묶음(같은 이름이 여러 카메라에 있으면 여럿 — 묶음 안은 누구라도)을 받아, 한 이벤트의
+     * 참여 행(주체·동반)에 <b>모든 묶음</b>이 나오는 이벤트 id. 그 밖은 {@link #eventsWithPeople} 와 같다(대상 type·as-of·최신 순·소유 범위).
+     */
+    List<String> eventsWithEveryone(Set<String> cameraIds, List<Set<String>> people, Instant from, Instant to, int limit);
+
+    /** 필터만 질의 + "함께"(ALL) — {@link #eventsWithEveryone} 의 조건을 {@link #newest} 에 건 것. */
+    List<Folded> newestWithEveryone(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst,
+                                    List<Set<String>> people, int limit);
 }

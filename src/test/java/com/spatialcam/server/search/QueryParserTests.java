@@ -427,6 +427,37 @@ class QueryParserTests {
 
     static final Instant NAME_REF = Instant.parse("2026-11-25T12:00:00Z");   // 수요일 21:00 KST
 
+    /** 함께(사용자 결정 12-04): 이름 2개 이상 + 떨어진 함께·같이·둘이 → ALL, 그 낱말은 문장에서 빠진다. 아니면 ANY. */
+    @Test
+    void togetherWordsWithTwoOrMoreNamesRequireEveryone() {
+        ParsedQuery p = withNames("아빠랑 아들 함께", "아빠", "아들");
+        assertThat(p.people()).containsExactly("아빠", "아들");
+        assertThat(p.peopleMode()).isEqualTo(ParsedQuery.PeopleMode.ALL);
+        assertThat(p.text()).isEmpty();
+        assertThat(p.filterOnly()).isTrue();
+
+        assertThat(withNames("아빠랑 아들 같이 있는 장면", "아빠", "아들")).satisfies(q -> {
+            assertThat(q.peopleMode()).isEqualTo(ParsedQuery.PeopleMode.ALL);
+            assertThat(q.text()).isEqualTo("장면");
+        });
+        assertThat(withNames("어제 엄마 아빠 둘이서 넘어짐", "엄마", "아빠").peopleMode())
+                .isEqualTo(ParsedQuery.PeopleMode.ALL);
+        assertThat(withNames("엄마 아빠 다같이", "엄마", "아빠").peopleMode()).isEqualTo(ParsedQuery.PeopleMode.ALL);
+    }
+
+    @Test
+    void withoutATogetherWordOrWithOneNameItStaysAny() {
+        assertThat(withNames("아빠랑 아들", "아빠", "아들").peopleMode()).isEqualTo(ParsedQuery.PeopleMode.ANY);
+        ParsedQuery one = withNames("엄마 누구랑 같이", "엄마");
+        assertThat(one.peopleMode()).isEqualTo(ParsedQuery.PeopleMode.ANY);
+        assertThat(one.text()).isEqualTo("누구랑 같이");                          // 한 사람이면 문장에 남는다
+        ParsedQuery glued = withNames("엄마 아빠 같이하다", "엄마", "아빠");       // 낱말 전체가 맞아야 한다
+        assertThat(glued.peopleMode()).isEqualTo(ParsedQuery.PeopleMode.ANY);
+        assertThat(glued.text()).isEqualTo("같이하다");
+        assertThat(new ParsedQuery(null, null, null, "", List.of("엄마"), ParsedQuery.PeopleMode.ALL).peopleMode())
+                .isEqualTo(ParsedQuery.PeopleMode.ANY);                         // 한 사람의 ALL = ANY(정규화)
+    }
+
     private static ParsedQuery withNames(String q, String... names) {
         return new QueryParser().parse(q, NAME_REF, List.of(names));
     }

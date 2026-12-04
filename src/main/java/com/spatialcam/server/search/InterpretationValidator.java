@@ -82,7 +82,7 @@ public final class InterpretationValidator {
             violations.add(Rule.V5_TEXT);
         }
 
-        ParsedQuery normalized = new ParsedQuery(p.from(), p.to(), hours, text, p.people());
+        ParsedQuery normalized = new ParsedQuery(p.from(), p.to(), hours, text, p.people(), p.peopleMode());
         if (interpretation.source() != Interpretation.Source.RULE && normalized.filterOnly()
                 && !normalized.hasTimeCondition() && !normalized.hasPeople()
                 && ctx.query().codePoints().anyMatch(Character::isLetterOrDigit)) {

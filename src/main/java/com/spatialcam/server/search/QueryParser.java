@@ -50,6 +50,9 @@ import org.springframework.stereotype.Component;
  *       "엄마친구" 가 먼저). 다른 낱말의 일부는 이름이 아니다: 앞 글자가 한글·영문이면 건너뛰고, 뒤에는 낱말 끝 또는 붙은 조사
  *       ("엄마가", "아빠랑", "민수한테")만 올 수 있다 — 조사도 같이 지운다(남은 문장이 "가 넘어짐" 처럼 의미 검색을 흐리지 않게).
  *       찾은 이름은 남은 문장에서 빠진다 → 이름만 남은 질의("어제 엄마")는 필터만 질의가 된다.</li>
+ *   <li><b>함께(사용자 결정 12-04)</b>: 이름이 2개 이상이고 남은 문장에 떨어진 낱말 "함께·같이·둘이"(+ "서·한·있는" 같은 짧은 꼬리,
+ *       "다같이·둘이서")가 있으면 {@link ParsedQuery.PeopleMode#ALL} — 한 이벤트에 모두 있어야 한다. 그 낱말은 문장에서 뺀다(의미
+ *       검색이 아니라 조건이므로). 없으면 지금처럼 누구라도(ANY). 이름이 하나면 그 낱말은 문장에 남긴다("엄마 누구랑 같이").</li>
  *   <li>로그를 쓰지 않는다 — 검색어는 사생활 정보다(12절).</li>
  *   <li>지원하지 않음(한계): 시각 범위("7시부터 9시까지"의 두 번째 시각은 따로 해석), "7시반"·"3시 30분", "다음 주".
  *       "오늘 밤 1시" 는 항상 다음날 00–02시(밤 규칙). 여러 날 + 시각은 각 날 0시 기준 시 목록이라 자정을 넘는 시각(밤 1시 등)은
@@ -80,6 +83,13 @@ public class QueryParser {
 
     /** 이름·내용어가 될 수 없는 접속어 — 떨어진 낱말이어도 남은 문장에서 지운다("어제 그리고 오늘" → 필터만). */
     private static final Set<String> STANDALONE_CONNECTIVES = Set.of("그리고", "또는", "및", "아니면", "혹은");
+
+    /** 여러 이름을 "한 이벤트에 모두" 로 묶는 떨어진 낱말(클래스 설명 — 함께). 낱말 전체가 맞아야 한다("같이하다" 아님). */
+    private static final Pattern TOGETHER = Pattern.compile(
+            "(?:함께|같이|다같이|둘이|둘이서)(?:서|한|하는|했던|있는|있던|있었던|있을|있다|있었다|나온|나왔던)?");
+
+    /** 함께 낱말 바로 뒤에 띄어 쓴 "있는·있던·나온" 등 — 함께 낱말과 같이 뺀다. */
+    private static final Pattern TOGETHER_TAIL = Pattern.compile("있는|있던|있었던|있을|있다|있었다|나온|나왔던");
 
     /** 이름 뒤에 붙는 조사 하나(긴 것부터). */
     private static final String PARTICLE = "에게서|한테서|이랑|하고|에게|한테|께서|까지|부터|으로|처럼|보다|이가|이는|이도|이를|이의|이와|이나|랑|가|는|은|을|를|와|과|의|도|만|께|로|나|이";
@@ -239,7 +249,24 @@ public class QueryParser {
             }
         }
         List<String> people = people(q, taken, names);
-        return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), rest(q, taken), people);
+        String text = rest(q, taken);
+        ParsedQuery.PeopleMode mode = ParsedQuery.PeopleMode.ANY;
+        if (people.size() >= 2) {
+            List<String> words = text.isEmpty() ? List.of() : List.of(text.split(" "));
+            List<String> kept = new ArrayList<>();
+            for (int i = 0; i < words.size(); i++) {
+                if (!TOGETHER.matcher(words.get(i)).matches()) {
+                    kept.add(words.get(i));
+                } else if (i + 1 < words.size() && TOGETHER_TAIL.matcher(words.get(i + 1)).matches()) {
+                    i++;   // 띄어 쓴 "같이 있는" 의 "있는" 도 조건의 일부
+                }
+            }
+            if (kept.size() < words.size()) {
+                mode = ParsedQuery.PeopleMode.ALL;
+                text = String.join(" ", kept);
+            }
+        }
+        return new ParsedQuery(from, to, hours == null ? null : new TreeSet<>(hours), text, people, mode);
     }
 
     /**

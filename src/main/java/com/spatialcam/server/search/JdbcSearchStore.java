@@ -83,10 +83,51 @@ public class JdbcSearchStore implements SearchStore {
     @Override
     public List<Folded> newest(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst,
                                Set<String> profileIds, int limit) {
+        return newest(cameraIds, from, to, hoursKst, profileIds, null, limit);
+    }
+
+    @Override
+    public List<Folded> newestWithEveryone(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst,
+                                           List<Set<String>> people, int limit) {
+        return newest(cameraIds, from, to, hoursKst, null, people, limit);
+    }
+
+    /**
+     * "함께"(ALL) 조건 — 사람마다 참여 행 exists 하나. 사람 i 의 묶음은 :pids{i}(같은 조각을 파라미터 이름만 바꿔 쓴다). 이벤트 별칭 e.
+     * 묶음이 하나라도 비면 null(아무 이벤트도 맞지 않는다).
+     */
+    private static String everyoneClause(List<Set<String>> people) {
+        StringBuilder where = new StringBuilder();
+        for (int i = 0; i < people.size(); i++) {
+            if (people.get(i).isEmpty()) {
+                return null;
+            }
+            where.append(" and exists (select 1 ").append(PERSON_ROWS.replace(":pids", ":pids" + i))
+                    .append(" and pp.event_id = e.event_id)");
+        }
+        return where.toString();
+    }
+
+    private static JdbcClient.StatementSpec everyoneParams(JdbcClient.StatementSpec sql, List<Set<String>> people) {
+        for (int i = 0; i < people.size(); i++) {
+            sql = sql.param("pids" + i, people.get(i));
+        }
+        return sql;
+    }
+
+    private List<Folded> newest(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst,
+                                Set<String> profileIds, List<Set<String>> everyone, int limit) {
         if (cameraIds.isEmpty()) {
             throw new IllegalArgumentException("camera filter is required (owner isolation)");
         }
         StringBuilder where = new StringBuilder();
+        if (everyone != null) {
+            String clause = everyoneClause(everyone);
+            if (everyone.isEmpty() || clause == null) {
+                return List.of();
+            }
+            where.append(clause);
+        }
         if (from != null) {
             where.append(" and e.wall_time >= :from and e.wall_time < :to");
         }
@@ -111,6 +152,9 @@ public class JdbcSearchStore implements SearchStore {
         }
         if (hoursKst != null) {
             sql = sql.param("hours", hoursKst);
+        }
+        if (everyone != null) {
+            sql = everyoneParams(sql, everyone);
         }
         return sql.query((rs, n) -> new Folded(rs.getString("event_id"), rs.getString("episode_key"))).list();
     }
@@ -139,6 +183,38 @@ public class JdbcSearchStore implements SearchStore {
                 .param("cameras", cameraIds)
                 .param("pids", profileIds)
                 .param("limit", limit);
+        if (from != null) {
+            sql = sql.param("from", OffsetDateTime.ofInstant(from, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
+                    .param("to", OffsetDateTime.ofInstant(to, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
+        }
+        return sql.query((rs, n) -> rs.getString("event_id")).list();
+    }
+
+    private static final String EVENTS_WITH_EVERYONE = """
+            select e.event_id
+            from events e
+            where e.camera_id in (:cameras)
+              and e.type in %s
+              %%s
+            order by e.wall_time desc, e.event_id desc
+            limit :limit
+            """.formatted(INDEXED_TYPES);
+
+    @Override
+    public List<String> eventsWithEveryone(Set<String> cameraIds, List<Set<String>> people, Instant from, Instant to,
+                                           int limit) {
+        if (cameraIds.isEmpty()) {
+            throw new IllegalArgumentException("camera filter is required (owner isolation)");
+        }
+        String clause = everyoneClause(people);
+        if (people.isEmpty() || clause == null) {
+            return List.of();
+        }
+        String range = from == null ? "" : "and e.wall_time >= :from and e.wall_time < :to";
+        JdbcClient.StatementSpec sql = jdbc.sql(EVENTS_WITH_EVERYONE.formatted(range + clause))
+                .param("cameras", cameraIds)
+                .param("limit", limit);
+        sql = everyoneParams(sql, people);
         if (from != null) {
             sql = sql.param("from", OffsetDateTime.ofInstant(from, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
                     .param("to", OffsetDateTime.ofInstant(to, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);

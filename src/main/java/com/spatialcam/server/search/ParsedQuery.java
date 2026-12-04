@@ -17,9 +17,15 @@ import java.util.TreeSet;
  * @param hoursKst 허용하는 KST 시(0–23) 목록, 시간대 조건이 없으면 null. 자정을 넘는 시간대도 값 목록이라 그대로 표현된다
  *                 (QdrantClient.SearchFilter 의 hour_kst match any 와 같은 규칙)
  * @param text     시간 표현·사람 이름을 뺀 나머지(공백 정리). 비면 "필터만 질의"(8.4)
- * @param people   검색어에서 찾은 등록 이름(질의에 나온 순서, 중복 없음) — 사람 필터(6-3 A, OR). 없으면 빈 목록. 이름이므로 로그 금지
+ * @param people   검색어에서 찾은 등록 이름(질의에 나온 순서, 중복 없음) — 사람 필터(6-3 A). 없으면 빈 목록. 이름이므로 로그 금지
+ * @param peopleMode 여러 이름을 어떻게 거나 — {@link PeopleMode#ANY}(누구라도, 기본) / {@link PeopleMode#ALL}(한 이벤트에 모두 —
+ *                   "함께·같이·둘이", 사용자 결정 12-04). 이름이 2개 미만이면 항상 ANY 로 정규화(한 사람의 ALL = ANY)
  */
-public record ParsedQuery(Instant from, Instant to, SortedSet<Integer> hoursKst, String text, List<String> people) {
+public record ParsedQuery(Instant from, Instant to, SortedSet<Integer> hoursKst, String text, List<String> people,
+                          PeopleMode peopleMode) {
+
+    /** 여러 이름의 결합. REST interpreted.peopleMode 에 이름 그대로 나간다. */
+    public enum PeopleMode { ANY, ALL }
 
     public ParsedQuery {
         if ((from == null) != (to == null)) {
@@ -28,6 +34,17 @@ public record ParsedQuery(Instant from, Instant to, SortedSet<Integer> hoursKst,
         hoursKst = hoursKst == null ? null : java.util.Collections.unmodifiableSortedSet(new TreeSet<>(hoursKst));
         text = text == null ? "" : text;
         people = people == null ? List.of() : List.copyOf(people);
+        peopleMode = peopleMode == null || people.size() < 2 ? PeopleMode.ANY : peopleMode;
+    }
+
+    /** 여러 이름 = 누구라도(ANY). */
+    public ParsedQuery(Instant from, Instant to, SortedSet<Integer> hoursKst, String text, List<String> people) {
+        this(from, to, hoursKst, text, people, PeopleMode.ANY);
+    }
+
+    /** 한 이벤트에 모든 사람이 있어야 하는가(ALL, 이름 2개 이상). */
+    public boolean requiresEveryone() {
+        return peopleMode == PeopleMode.ALL;
     }
 
     /** 사람 조건 없이. */
@@ -71,6 +88,6 @@ public record ParsedQuery(Instant from, Instant to, SortedSet<Integer> hoursKst,
     @Override
     public String toString() {
         return "ParsedQuery[from=" + from + ", to=" + to + ", hoursKst=" + hoursKst + ", textLength=" + text.length()
-                + ", people=" + people.size() + "]";
+                + ", people=" + people.size() + ", peopleMode=" + peopleMode + "]";
     }
 }

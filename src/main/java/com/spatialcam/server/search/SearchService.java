@@ -357,18 +357,24 @@ public class SearchService {
         // 절제 "필터 끔": 조건 없이 검색어 전체를 의미 문장으로(해석 결과는 응답의 interpreted 로만 나간다)
         ParsedQuery effective = options.filters() ? parsed : new ParsedQuery(null, null, null, q, List.of());
         Set<String> people = new java.util.LinkedHashSet<>();
-        effective.people().forEach(n -> people.addAll(           // 여러 이름 = OR (미결 9)
-                byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of())));
+        List<Set<String>> perPerson = new ArrayList<>();
+        effective.people().forEach(n -> {                        // 여러 이름 = 기본 OR (미결 9)
+            Set<String> ids = byKey.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), Set.of());
+            people.addAll(ids);
+            perPerson.add(Set.copyOf(ids));
+        });
+        // "함께"(ALL, 사용자 결정 12-04): 사람마다 묶음 — 한 이벤트에 모든 묶음이 있어야 한다. null = OR
+        List<Set<String>> everyone = effective.requiresEveryone() ? List.copyOf(perPerson) : null;
         List<Item> items;
         Map<String, Double> topCosines = null;
         List<String> queried = null;
         if (cameras.isEmpty() || (effective.filterOnly() && !effective.hasTimeCondition() && !effective.hasPeople())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
         } else if (effective.filterOnly()) {
-            items = filterOnly(ownerId, cameras, effective, people);
+            items = filterOnly(ownerId, cameras, effective, people, everyone);
             stages.lap("list");
         } else {
-            Semantic semantic = semantic(ownerId, cameras, effective, people, started, options, stages);
+            Semantic semantic = semantic(ownerId, cameras, effective, people, everyone, started, options, stages);
             items = semantic.items();
             topCosines = semantic.topCosines();
             queried = semantic.signals();
@@ -429,15 +435,18 @@ public class SearchService {
      * 부르지 않고 결과 없음(사람이 확실히 없는 질의).
      *
      * @param people  사람 조건의 프로필 id 들(OR), 없으면 빈 집합
+     * @param everyone "함께"(ALL)면 사람마다 프로필 id 묶음, 아니면 null
      * @param started 요청 시작(nanoTime) — CLIP 대기 deadline 의 기준
      * @param options 절제 실험(평가 전용) — 운영은 {@link Ablation#NONE}. 이미지 신호를 하나도 안 쓰면 CLIP 질의를 시작하지 않는다
      * @param stages  구간별 소요(로그용)
      */
     private Semantic semantic(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
-                                long started, Ablation options, Stages stages) {
+                                List<Set<String>> everyone, long started, Ablation options, Stages stages) {
         Set<String> eventIds = null;
         if (!people.isEmpty()) {
-            List<String> ids = store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
+            List<String> ids = everyone != null
+                    ? store.eventsWithEveryone(cameras, everyone, parsed.from(), parsed.to(), peopleMaxEvents + 1)
+                    : store.eventsWithPeople(cameras, people, parsed.from(), parsed.to(), peopleMaxEvents + 1);
             stages.lap("people");
             if (ids.isEmpty()) {
                 return new Semantic(List.of(), Map.of(), List.of());
@@ -677,9 +686,13 @@ public class SearchService {
 
     /** 의미 문장이 없는 질의(8.4): 필터에 맞는 이벤트를 접어서 최신순. 임계 없음. 인덱서 상태와 무관(Postgres). */
     /** 필터만 질의 — 사람 조건이 있으면 같은 문장에서 그 사람의 이벤트만(Postgres, 상한 없음 — 최신 N 건만 읽는다). */
-    private List<Item> filterOnly(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people) {
-        List<Ranked> newest = store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(),
-                        people.isEmpty() ? null : people, RESULT_LIMIT).stream()
+    private List<Item> filterOnly(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
+                                  List<Set<String>> everyone) {
+        List<SearchStore.Folded> found = everyone != null
+                ? store.newestWithEveryone(cameras, parsed.from(), parsed.to(), parsed.hoursKst(), everyone, RESULT_LIMIT)
+                : store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(),
+                        people.isEmpty() ? null : people, RESULT_LIMIT);
+        List<Ranked> newest = found.stream()
                 .map(f -> new Ranked(f.eventId(), f.episodeKey(), null, List.of()))
                 .toList();
         return present(ownerId, newest);

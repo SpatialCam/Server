@@ -476,6 +476,52 @@ class SearchApiTests {
         assertThat(output).contains("people=1").contains("people=2").doesNotContain("엄마").doesNotContain("아빠");
     }
 
+    /**
+     * 함께(ALL, 사용자 결정 12-04): 두 사람이 한 이벤트(주체·동반)에 모두 있는 것만 — 필터만 질의와 의미 질의 모두. 함께 낱말이 없으면 OR.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void togetherRequiresEveryoneInTheSameEvent() throws Exception {
+        String dad = profile(camA, "아빠");
+        String son = profile(camA, "아들");
+        String both = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(dad)
+                .addPresent(SceneObject.newBuilder().setTrackId(9).setClassId(0).setProfileId(son)));
+        String bothReversed = save(transit(camA, "2026-11-24T19:00:00+09:00").setProfileId(son)
+                .addPresent(SceneObject.newBuilder().setTrackId(8).setClassId(0).setProfileId(dad)));
+        String dadAlone = save(fall(camA, "2026-11-24T20:00:00+09:00").setProfileId(dad));
+        String sonAlone = save(fall(camA, "2026-11-24T21:00:00+09:00").setProfileId(son));
+        indexed(both, bothReversed, dadAlone, sonAlone);
+
+        Map<String, Object> together = search(alice, Map.of("query", "아빠랑 아들 함께")).getBody();
+        assertThat((Map<String, Object>) together.get("interpreted")).containsEntry("peopleMode", "ALL")
+                .containsEntry("text", "").containsEntry("people", List.of("아빠", "아들"));
+        assertThat(ids((List<Map<String, Object>>) together.get("items"))).containsExactly(bothReversed, both);
+
+        List<Map<String, Object>> semantic = (List<Map<String, Object>>) search(alice,
+                Map.of("query", "아빠랑 아들 같이 넘어진 사람")).getBody().get("items");
+        assertThat(ids(semantic)).containsExactlyInAnyOrder(both, bothReversed);
+
+        Map<String, Object> either = search(alice, Map.of("query", "아빠랑 아들")).getBody();
+        assertThat((Map<String, Object>) either.get("interpreted")).containsEntry("peopleMode", "ANY");
+        assertThat(ids((List<Map<String, Object>>) either.get("items")))
+                .containsExactlyInAnyOrder(both, bothReversed, dadAlone, sonAlone);
+    }
+
+    /** 함께인데 같이 나온 이벤트가 없으면 결과 없음(임베딩·Qdrant 를 부르지 않는다). */
+    @Test
+    void togetherWithoutASharedEventIsANoMatch() {
+        String dad = profile(camA, "아빠");
+        String son = profile(camA, "아들");
+        save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(dad));
+        save(fall(camA, "2026-11-24T19:00:00+09:00").setProfileId(son));
+        int queries = embedder.queryCalls.get();
+
+        assertThat(search(alice, Map.of("query", "아빠랑 아들 같이 넘어진 사람")).getBody())
+                .containsEntry("noMatch", true).containsEntry("items", List.of());
+        assertThat(search(alice, Map.of("query", "아빠랑 아들 함께")).getBody()).containsEntry("items", List.of());
+        assertThat(embedder.queryCalls.get()).isEqualTo(queries);
+    }
+
     /** 이름만(또는 이름 + 시간) = 필터만 질의 — Postgres 에서 그 사람의 최신 이벤트. */
     @Test
     @SuppressWarnings("unchecked")
