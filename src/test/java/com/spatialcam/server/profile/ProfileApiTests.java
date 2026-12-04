@@ -510,6 +510,31 @@ class ProfileApiTests {
                 .isEqualTo(1);
     }
 
+    /**
+     * 불변식(proto rebuild_version): 붙인 후보 때문에 평균이 상쇄돼 엣지가 못 쓰는 값이 되면 붙이기 전 평균을 유지한다. 붙이기 자체는
+     * 된다(후보 연결은 사용자 결정). NaN 이 든 후보 벡터는 평균에서 빠진다.
+     */
+    @Test
+    void attachNeverLeavesAnUnusableMeanVector() {
+        String a = seedCandidate(camera, "unknown-1", Instant.now(), null, -1f);       // embedding = +e0
+        String id = register("아빠", a);
+        float[] before = embeddingOf(id);
+        float[] opposite = new float[512];
+        opposite[0] = -1f;
+        String b = "test-" + UUID.randomUUID();
+        unknownStore.insertIfAbsent(new UnknownDetection(b, camera, "unknown-2", Instant.now(), opposite, -1f, null));
+        float[] nan = new float[512];
+        nan[3] = Float.NaN;
+        String c = "test-" + UUID.randomUUID();
+        unknownStore.insertIfAbsent(new UnknownDetection(c, camera, "unknown-3", Instant.now(), nan, -1f, null));
+
+        ResponseEntity<Map> attached = post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(b, c)));
+
+        assertThat(attached.getStatusCode().value()).as("%s", attached.getBody()).isEqualTo(200);
+        assertThat(embeddingOf(id)).containsExactly(before);
+        assertThat(Embeddings.usableByEdge(embeddingOf(id))).isTrue();
+    }
+
     /** 남은 후보로 엣지가 쓸 벡터를 못 만들면 409 — 다시 만들기 Upsert 에 벡터가 없으면 엣지에서 그 사람이 사라진다. */
     @Test
     void detachRefusesWhenTheRestHaveNoUsableVector() {

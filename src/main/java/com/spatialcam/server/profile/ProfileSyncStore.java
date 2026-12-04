@@ -32,8 +32,10 @@ public interface ProfileSyncStore {
      * @param embedding  저장된 대표 임베딩(검증 전, 없으면 길이 0)
      * @param subEmbeddings 하위 대표 벡터 = 지금 묶인 후보의 임베딩, 엣지가 쓸 수 있는 것만 최근 감지부터 최대 8개(proto
      *                   ProfileUpsert.sub_embeddings). Remove 면 빈 목록
+     * @param rebuildVersion proto rebuild_version: Upsert = 그 프로필의 profiles.rebuild_version(다시 만든 적 없으면 0),
+     *                   다시 만들기 쌍의 Remove = 같은 값(> 0), 진짜 삭제(tombstone) = 항상 0
      */
     record Change(long version, String profileId, boolean deleted, String name, List<String> mergedFrom,
-                  float[] embedding, List<float[]> subEmbeddings) {
+                  float[] embedding, List<float[]> subEmbeddings, long rebuildVersion) {
     }
 }

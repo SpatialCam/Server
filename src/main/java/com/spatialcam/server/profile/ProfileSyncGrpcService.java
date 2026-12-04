@@ -93,12 +93,14 @@ public class ProfileSyncGrpcService extends ProfileSyncServiceGrpc.ProfileSyncSe
     private static ProfileChange toProto(ProfileSyncStore.Change c) {
         ProfileChange.Builder b = ProfileChange.newBuilder().setVersion(c.version());
         if (c.deleted()) {
-            return b.setRemove(ProfileRemove.newBuilder().setProfileId(c.profileId())).build();
+            return b.setRemove(ProfileRemove.newBuilder().setProfileId(c.profileId())
+                    .setRebuildVersion(c.rebuildVersion())).build();
         }
         ProfileUpsert.Builder u = ProfileUpsert.newBuilder()
                 .setProfileId(c.profileId())
                 .setDisplayName(c.name() == null ? "" : c.name())
-                .addAllMergedFrom(c.mergedFrom());
+                .addAllMergedFrom(c.mergedFrom())
+                .setRebuildVersion(c.rebuildVersion());
         if (usableEmbedding(c.embedding())) {
             for (float x : c.embedding()) {
                 u.addEmbedding(x);

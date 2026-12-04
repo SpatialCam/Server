@@ -156,9 +156,19 @@ public class ProfileService {
         long version = store.nextVersion(cameraId);
         assign(ids, profileId);
         List<UnknownCandidate> all = store.unknownsOf(profileId);   // 새로 붙인 것 포함
+        float[] embedding = Embeddings.meanDirection(all);
+        if (!Embeddings.usableByEdge(embedding)) {
+            // 붙인 후보 때문에 대표가 엣지가 못 쓰는 값이 되면(상쇄 등) 붙이기 전 평균을 유지한다 — 다시 만든 적 있는 프로필의
+            // Upsert 는 쓸 수 있는 embedding 을 반드시 싣는다(proto ProfileUpsert.rebuild_version 불변식).
+            List<UnknownCandidate> before = all.stream().filter(u -> !ids.contains(u.eventId())).toList();
+            float[] previous = Embeddings.meanDirection(before);
+            if (Embeddings.usableByEdge(previous)) {
+                log.warn("profile {}: attached candidates give no usable mean vector -> kept the previous one", profileId);
+                embedding = previous;
+            }
+        }
         Snapshot snapshot = snapshotOf(profileId, all);
-        store.updateRepresentation(profileId, Embeddings.meanDirection(all), snapshot.key(), snapshot.pinnedEventId(),
-                version);
+        store.updateRepresentation(profileId, embedding, snapshot.key(), snapshot.pinnedEventId(), version);
 
         log.info("profile {} attached {} unknown(s) v{}", profileId, ids.size(), version);
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.ATTACHED));

@@ -41,6 +41,12 @@ import org.springframework.transaction.annotation.Transactional;
  * 인식 중이던 트랙을 다시 해석한다. 전체 모드(since = 0·reset)에도 낸다(사용자 결정 12-04): 엣지는 서버 DB 초기화가 아니어도
  * (version 역행 감지·재동기화 요청·재설치) since = 0 으로 묻는데, 그때 쌍이 없으면 뺀 후보의 벡터가 엣지에 남는다. p 가 없는 엣지는
  * Remove 를 무시한다. 둘이 같은 version 이라 아래 페이지 경계 규칙이 한 페이지에 함께 싣는다(상한을 넘을 수 있다).
+ * proto 8fd06d1 부터 이 쌍은 <b>옛 엣지용</b>이다: 모든 Upsert 에 rebuild_version 을 싣고(없으면 0) 새 엣지는 저장값과 다르면
+ * 다시 만든다 — 쌍의 Remove 에는 rebuild_version(&gt; 0)을 실어 표시하고 새 엣지는 그것을 무시한다. 진짜 삭제의 Remove 는 항상 0.
+ * 옛 엣지의 한계: 전체 동기화가 여러 페이지로 나뉘면 2페이지부터는 변경분 모드라(since = 앞 페이지 version) rebuild_version 이 그
+ * 경계 이하인 프로필은 쌍 없이 와서 다시 만들지 못한다. 새 엣지는 Upsert 비교로 풀리므로 서버는 고치지 않는다.
+ * 불변식: rebuild_version &gt; 0 인 프로필의 Upsert 는 쌍이 아니어도 쓸 수 있는 embedding 을 싣는다 — detach 가 그런 평균을 만들 수
+ * 없으면 거부하고(409), attach 는 새 평균이 못 쓰는 값이면 붙이기 전 평균을 유지한다({@link ProfileService#attach}).
  *
  * <p><b>하위 대표 벡터</b>(proto ProfileUpsert.sub_embeddings, 사용자 결정 12-04): 이 프로필에 지금 묶인 후보 하나에 하나, 감지 시각
  * (= wall_time) 최근부터(같으면 event_id 내림차순), 엣지가 쓸 수 없는 벡터({@link Embeddings#usableByEdge})는 건너뛰고 앞에서 8개.
@@ -157,7 +163,9 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
         List<Change> rows = new ArrayList<>(found.size());
         for (Row r : found) {
             if (r.deleted()) {
-                rows.add(new Change(r.version(), r.profileId(), true, r.name(), r.mergedFrom(), r.embedding(), List.of()));
+                // 진짜 삭제는 다시 만든 적이 있어도 rebuild_version 0(proto ProfileRemove — 엣지는 > 0 인 Remove 를 무시한다)
+                rows.add(new Change(r.version(), r.profileId(), true, r.name(), r.mergedFrom(), r.embedding(), List.of(),
+                        0));
                 continue;
             }
             List<float[]> sub = subs.getOrDefault(r.profileId(), List.of());
@@ -171,7 +179,8 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
                             r.profileId());
                 }
             }
-            rows.add(new Change(r.version(), r.profileId(), false, r.name(), r.mergedFrom(), r.embedding(), sub));
+            rows.add(new Change(r.version(), r.profileId(), false, r.name(), r.mergedFrom(), r.embedding(), sub,
+                    r.rebuildVersion() == null ? 0 : r.rebuildVersion()));
         }
         boolean hasMore = cutoff != Long.MAX_VALUE && jdbc.sql(MORE.formatted(filter))
                 .param("camera", cameraId)
@@ -259,7 +268,8 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
 
     /** 다시 만들기 쌍의 앞쪽: 같은 프로필·같은 version 의 Remove. 엣지는 응답 순서대로 적용한다. */
     private static Change rebuildRemove(Row upsert) {
-        return new Change(upsert.version(), upsert.profileId(), true, null, List.of(), new float[0], List.of());
+        return new Change(upsert.version(), upsert.profileId(), true, null, List.of(), new float[0], List.of(),
+                upsert.rebuildVersion());
     }
 
     private static Row row(ResultSet rs) throws SQLException {

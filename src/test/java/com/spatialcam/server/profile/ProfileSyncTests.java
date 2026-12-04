@@ -270,6 +270,41 @@ class ProfileSyncTests {
         assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(broken);
     }
 
+    /**
+     * proto 8fd06d1: 모든 Upsert 에 rebuild_version(다시 만든 적 없으면 0) — 새 엣지는 저장값과 다르면 다시 만든다. 쌍의 Remove 에는
+     * 같은 값(> 0)을 실어 새 엣지가 무시하게 하고, 진짜 삭제는 다시 만든 적이 있어도 0.
+     */
+    @Test
+    void everyUpsertCarriesItsRebuildVersionAndOnlyPairRemovesAreMarked() {
+        String plain = profile("엄마", 1, false, unit(1));
+        String rebuilt = profile("아빠", 3, false, unit(2));
+        rebuild(rebuilt, 3);
+        String gone = profile("할머니", 2, false, unit(3));
+        rebuild(gone, 2);
+        update(gone, null, 4, true);
+        version(4);
+
+        ProfileChangesResponse r = ask(0, 0);
+        assertThat(upsert(r, plain).getRebuildVersion()).isZero();
+        assertThat(r.getChangesList()).filteredOn(ProfileChange::hasRemove).singleElement()
+                .satisfies(ch -> assertThat(ch.getRemove().getRebuildVersion()).isEqualTo(3));   // 쌍의 Remove
+        com.spatialcam.edge.event.v1.ProfileUpsert u = r.getChangesList().stream()
+                .filter(ch -> ch.hasUpsert() && ch.getUpsert().getProfileId().equals(rebuilt)).findFirst()
+                .orElseThrow().getUpsert();
+        assertThat(u.getRebuildVersion()).isEqualTo(3);
+        assertThat(ProfileSyncGrpcService.usableEmbedding(toArray(u.getEmbeddingList()))).isTrue();
+
+        ProfileChangesResponse delta = ask(1, 0);   // 진짜 삭제(tombstone) — 다시 만든 적이 있어도 0
+        assertThat(delta.getChangesList()).filteredOn(ch -> ch.hasRemove() && ch.getRemove().getProfileId().equals(gone))
+                .singleElement().satisfies(ch -> assertThat(ch.getRemove().getRebuildVersion()).isZero());
+        update(rebuilt, "아버지", 5, false);           // 다시 만든 뒤 이름 변경 → since 3 에는 쌍이 아닌 Upsert
+        version(5);
+        ProfileChangesResponse past = ask(3, 0);
+        assertThat(past.getChangesList()).filteredOn(ch -> ch.hasRemove() && ch.getRemove().getProfileId().equals(rebuilt))
+                .isEmpty();
+        assertThat(upsert(past, rebuilt).getRebuildVersion()).isEqualTo(3);
+    }
+
     /** 이미 다시 만든 엣지(since ≥ rebuild_version)에는 평소처럼 Upsert 만 — 다시 만들 때마다 엣지가 쌓은 관측을 잃으므로. */
     @Test
     void anEdgePastTheRebuildGetsOnlyTheUpsert() {
@@ -425,8 +460,8 @@ class ProfileSyncTests {
         for (int i = 0; i < 8; i++) {
             subs.add(unit(i));
         }
-        ProfileSyncStore.Change big = new ProfileSyncStore.Change(1, "p", false, "x", List.of(), unit(0), subs);
-        ProfileSyncStore.Change next = new ProfileSyncStore.Change(2, "q", false, "y", List.of(), unit(1), List.of());
+        ProfileSyncStore.Change big = new ProfileSyncStore.Change(1, "p", false, "x", List.of(), unit(0), subs, 0);
+        ProfileSyncStore.Change next = new ProfileSyncStore.Change(2, "q", false, "y", List.of(), unit(1), List.of(), 0);
 
         assertThat(JdbcProfileSyncStore.withinBytes(List.of(big, next), 1_000)).containsExactly(big);
         assertThat(JdbcProfileSyncStore.withinBytes(List.of(big, next), 1_000_000)).containsExactly(big, next);
@@ -602,6 +637,14 @@ class ProfileSyncTests {
                 .param("id", camera + "-" + eventSuffix).param("camera", camera).param("local", "unknown-" + eventSuffix)
                 .param("at", OffsetDateTime.ofInstant(at, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("profile", profileId, Types.VARCHAR).param("embedding", realArray(embedding)).update();
+    }
+
+    private static float[] toArray(List<Float> values) {
+        float[] a = new float[values.size()];
+        for (int i = 0; i < a.length; i++) {
+            a[i] = values.get(i);
+        }
+        return a;
     }
 
     /** unit(seed) 가 1 인 축. */
