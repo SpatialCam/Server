@@ -22,7 +22,11 @@ import org.slf4j.LoggerFactory;
  *       WARN 은 fallback 결과가 다시 통과할 때까지 1회.</li>
  *   <li>로그: 연속 실패의 첫 번째만 WARN(사유·예외 클래스 또는 규칙 id), 회복 시 INFO 1회(횟수) — SearchService 의 CLIP 실패와 같은
  *       방식. 질의·이름·예외 메시지(원문이 들어갈 수 있다)는 남기지 않는다(12절).</li>
- *   <li>운영에는 아직 조립하지 않는다(빈 아님) — LLM 해석기를 붙일 때 설정으로 {@code Fallback(llm, rule)} 를 만든다.</li>
+ *   <li>조립: {@link QueryInterpreterConfig}(interpreter=llm + 키) 만 만든다.</li>
+ *   <li>{@link QueryContext#remote()} 가 false 면 primary 를 부르지 않고 규칙 결과를 {@link Interpretation.Source#RULE} 로 — 실패가 아니라
+ *       정책이다(카메라 없는 사용자, 검토 S-5). 연속 실패 수에 넣지 않는다.</li>
+ *   <li>상한({@link InterpreterLimiter}, 선택)을 넘으면 기다리지 않고 규칙으로 — 사유 BUSY. 장애가 아니므로 연속 실패 수에 넣지 않는다
+ *       (WARN 은 BUSY 가 이어지는 동안 첫 번째만).</li>
  * </ul>
  */
 public class FallbackQueryInterpreter implements QueryInterpreter {
@@ -33,18 +37,37 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
     private final QueryInterpreter primary;
     private final QueryInterpreter fallback;
     private final InterpretationValidator validator;
+    private final InterpreterLimiter limiter;
     private final AtomicInteger failures = new AtomicInteger();
+    private final AtomicBoolean busyWarned = new AtomicBoolean();
     /** fallback 결과가 불변식을 어긴다는 WARN 을 이미 남겼나 — 규칙 버그는 같은 질의마다 되풀이되므로 fallback 이 다시 통과할 때까지 1회. */
     private final AtomicBoolean brokenFallbackWarned = new AtomicBoolean();
 
     public FallbackQueryInterpreter(QueryInterpreter primary, QueryInterpreter fallback, InterpretationValidator validator) {
+        this(primary, fallback, validator, null);
+    }
+
+    /** @param limiter 외부 호출 상한, null = 상한 없음 */
+    FallbackQueryInterpreter(QueryInterpreter primary, QueryInterpreter fallback, InterpretationValidator validator,
+                             InterpreterLimiter limiter) {
         this.primary = primary;
         this.fallback = fallback;
         this.validator = validator;
+        this.limiter = limiter;
     }
 
     @Override
     public Interpretation interpret(QueryContext ctx) {
+        if (!ctx.remote()) {
+            return checkedFallback(ctx, Interpretation.Source.RULE, null);
+        }
+        if (limiter != null && !limiter.tryAcquire(ctx.caller())) {
+            if (busyWarned.compareAndSet(false, true)) {
+                log.warn("query interpreter is busy (concurrency or per-user limit) - using the rule parser");
+            }
+            return checkedFallback(ctx, Interpretation.Source.FALLBACK, Interpretation.FallbackReason.BUSY);
+        }
+        busyWarned.set(false);
         Interpretation result;
         try {
             result = primary.interpret(ctx);
@@ -52,6 +75,10 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
             Interpretation.FallbackReason reason = isTimeout(e) ? Interpretation.FallbackReason.TIMEOUT
                     : Interpretation.FallbackReason.ERROR;
             return fallBack(ctx, reason, e.getClass().getSimpleName());
+        } finally {
+            if (limiter != null) {
+                limiter.release();
+            }
         }
         if (result == null) {   // 계약 위반 — 검색을 500 으로 만들지 않고 쓸 수 없는 결과로 본다
             return fallBack(ctx, Interpretation.FallbackReason.INVALID, "null");
@@ -76,6 +103,12 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
         if (failures.getAndIncrement() == 0) {
             log.warn("query interpreter fell back to the rule parser: {} ({})", reason, detail);
         }
+        return checkedFallback(ctx, Interpretation.Source.FALLBACK, reason);
+    }
+
+    /** 규칙 결과를 검사·정규화해 주어진 출처로. source 가 FALLBACK 일 때만 reason 이 있다. */
+    private Interpretation checkedFallback(QueryContext ctx, Interpretation.Source source,
+                                           Interpretation.FallbackReason reason) {
         Interpretation f = fallback.interpret(ctx);
         InterpretationValidator.Result checked;
         try {
@@ -90,10 +123,10 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
             if (checked != null && brokenFallbackWarned.compareAndSet(false, true)) {
                 log.warn("fallback interpretation breaks {} - used as is", checked.violations());
             }
-            return new Interpretation(f.parsed(), Interpretation.Source.FALLBACK, reason);
+            return new Interpretation(f.parsed(), source, reason);
         }
         brokenFallbackWarned.set(false);
-        return new Interpretation(checked.normalized(), Interpretation.Source.FALLBACK, reason);
+        return new Interpretation(checked.normalized(), source, reason);
     }
 
     /**

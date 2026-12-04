@@ -112,6 +112,36 @@ class SearchServiceGateTests {
         assertThat(embedder.clipCalls.get()).isEqualTo(2);
     }
 
+    /**
+     * 해석기에 넘기는 맥락(검토 S-5·S-2): 카메라가 없으면 remote=false(외부로 보내지 않음), 있으면 remote=true + 요청자 id.
+     * 해석된 이름은 등록 표기로(검토 N-7).
+     */
+    @Test
+    void interpreterContextCarriesCallerAndRemoteAndNamesComeBackInRegisteredSpelling() {
+        List<QueryContext> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        QueryInterpreter capturing = ctx -> {
+            seen.add(ctx);
+            return new Interpretation(new ParsedQuery(null, null, null, "", List.of("jisu")), Interpretation.Source.LLM,
+                    null);
+        };
+        SearchStore store = mock(SearchStore.class);
+        when(store.ownedCameras(1L)).thenReturn(Set.of());
+        when(store.ownedCameras(2L)).thenReturn(Set.of("cam-1"));
+        when(store.profileNames(2L)).thenReturn(java.util.Map.of("Jisu", Set.of("p-1")));
+        EventFeedService feed = mock(EventFeedService.class);
+        when(feed.byIds(anyLong(), any())).thenReturn(List.of());
+        SearchService service = new SearchService(capturing, store, feed, properties(new RagProperties.Query(1,
+                Duration.ZERO)), provider(null), provider(null), provider(null), pool);
+
+        service.search(1, "jisu", null);
+        SearchService.Result withCamera = service.search(2, "jisu", null);
+
+        assertThat(seen).extracting(QueryContext::caller, QueryContext::remote)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple(1L, false), org.assertj.core.groups.Tuple.tuple(2L, true));
+        assertThat(seen.get(1).names()).containsExactly("Jisu");
+        assertThat(withCamera.parsed().people()).containsExactly("Jisu");
+    }
+
     @Test
     void theClipPoolHasOneThreadPerSlot() {
         SearchService service = new SearchService(new RuleBasedQueryInterpreter(new QueryParser()), mock(SearchStore.class),

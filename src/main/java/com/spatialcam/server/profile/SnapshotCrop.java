@@ -31,6 +31,9 @@ public record SnapshotCrop(double x, double y, double w, double h) {
         if (x + w > 1 + EPS || y + h > 1 + EPS) {
             throw new InvalidRequestException("crop must stay inside the photo (x + w <= 1, y + h <= 1)");
         }
-        return new SnapshotCrop(x, y, w, h);
+        // 여유(EPS) 안의 경계 넘침은 저장 전에 [0, 1] 안으로 — 저장값·응답은 항상 사진 안(검토 N-1)
+        double cx = Math.min(Math.max(x, 0), 1);
+        double cy = Math.min(Math.max(y, 0), 1);
+        return new SnapshotCrop(cx, cy, Math.min(w, 1 - cx), Math.min(h, 1 - cy));
     }
 }

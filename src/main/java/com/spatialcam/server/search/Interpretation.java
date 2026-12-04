@@ -13,7 +13,7 @@ public record Interpretation(ParsedQuery parsed, Source source, FallbackReason f
 
     public enum Source { RULE, LLM, FALLBACK }
 
-    public enum FallbackReason { ERROR, TIMEOUT, INVALID }
+    public enum FallbackReason { ERROR, TIMEOUT, INVALID, BUSY }
 
     public Interpretation {
         Objects.requireNonNull(parsed, "parsed");

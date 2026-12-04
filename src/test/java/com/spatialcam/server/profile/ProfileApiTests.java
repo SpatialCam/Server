@@ -694,6 +694,10 @@ class ProfileApiTests {
         explicitNull.put("eventId", a);
         explicitNull.put("crop", null);
         assertThat(pinWith(id, explicitNull).getBody()).containsEntry("snapshotCrop", null);   // 기본으로
+
+        // 여유(1e-6) 안의 경계 넘침은 받되 [0, 1] 안으로 잘라 저장한다(검토 N-1)
+        pinWith(id, Map.of("eventId", a, "crop", crop(-5e-7, 0.5, 0.5, 0.5000005)));
+        assertThat(cropOf(id)).isEqualTo(crop(0.0, 0.5, 0.5, 0.5));
     }
 
     @Test

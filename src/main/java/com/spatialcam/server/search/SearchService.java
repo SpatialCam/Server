@@ -350,9 +350,11 @@ public class SearchService {
             }
         });
         stages.lap("names");
-        Interpretation interpretation = interpreter.interpret(
-                new QueryContext(q, reference == null ? clock.instant() : reference, display.values()));
-        ParsedQuery parsed = interpretation.parsed();
+        // 카메라가 없으면 외부 해석기를 부르지 않는다 — 결과가 없을 질의를 밖으로 보낼 이유가 없다(검토 S-5)
+        Interpretation interpretation = interpreter.interpret(new QueryContext(q,
+                reference == null ? clock.instant() : reference, List.copyOf(display.values()), ownerId,
+                !cameras.isEmpty()));
+        ParsedQuery parsed = registeredSpelling(interpretation.parsed(), display);
         stages.lap("parse");
         // 절제 "필터 끔": 조건 없이 검색어 전체를 의미 문장으로(해석 결과는 응답의 interpreted 로만 나간다)
         ParsedQuery effective = options.filters() ? parsed : new ParsedQuery(null, null, null, q, List.of());
@@ -387,6 +389,19 @@ public class SearchService {
                 indexer == null ? "none" : indexer.state(), options.label(), stages,
                 (System.nanoTime() - started) / 1_000_000);
         return new Result(parsed, items.isEmpty(), items, interpretation.source(), topCosines, queried);
+    }
+
+    /**
+     * 해석된 이름을 등록 표기로(검토 N-7): 응답 interpreted.people 이 질의에 쓴 표기(대소문자·NFD·공백)가 아니라 화면의 이름과 같게.
+     * 해석기는 등록 목록 안의 이름만 낸다(V-검증) — 목록에 없으면 그대로 둔다.
+     */
+    static ParsedQuery registeredSpelling(ParsedQuery p, Map<String, String> display) {
+        List<String> people = p.people().stream()
+                .map(n -> display.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), n))
+                .distinct()
+                .toList();
+        return people.equals(p.people()) ? p
+                : new ParsedQuery(p.from(), p.to(), p.hoursKst(), p.text(), people, p.peopleMode());
     }
 
     /** 파서와 같은 정규화(Unicode 공백 → 공백) 뒤에 비었는지·길이를 본다 — NBSP 만 있는 질의도 빈 질의다. */
@@ -506,7 +521,7 @@ public class SearchService {
         failures.succeeded();
         // 실제로 물은 신호(text 먼저 — 이미지가 빠지거나 거부되면 text 만). queries 와 같은 순서
         List<String> names = queries.subList(0, signals.size()).stream().map(VectorQuery::using).toList();
-        List<Item> items = present(ownerId, fold(fuse(names, signals)));
+        List<Item> items = latestStay(cameras, present(ownerId, fold(fuse(names, signals))));
         stages.lap("present");
         boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
         SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
@@ -744,6 +759,29 @@ public class SearchService {
                     return new Item(e, r.score(), r.matchedBy(), r.episodeKey());
                 })
                 .toList();
+    }
+
+    /**
+     * 의미 질의의 체류 대표는 순위가 가장 높은 이벤트라 STARTED 일 수 있다 — 그 사이 체류가 끝났으면 카드가 "머무는 중"으로 보인다.
+     * 카드의 phase·dwellSec 만 episode 의 가장 최근 이벤트 값으로(필터 질의와 같게, 검토 S-6). 대표 이벤트·문장·클립은 그대로.
+     */
+    private List<Item> latestStay(Set<String> cameras, List<Item> items) {
+        Set<String> episodes = new java.util.HashSet<>();
+        for (Item i : items) {
+            if (i.event().phase() != null && i.episodeKey() != null && !i.episodeKey().equals(i.event().eventId())) {
+                episodes.add(i.episodeKey());
+            }
+        }
+        if (episodes.isEmpty()) {
+            return items;
+        }
+        Map<String, SearchStore.EpisodeState> latest = store.episodeLatest(cameras, episodes);
+        return items.stream().map(i -> {
+            SearchStore.EpisodeState s = i.event().phase() == null ? null : latest.get(i.episodeKey());
+            return s == null ? i : new Item(i.event().withStay(JdbcRenderInputStore.phase(s.phase()).name(),
+                    com.spatialcam.server.event.JdbcEventFeedStore.dwellSec(s.dwellSec())),
+                    i.score(), i.matchedBy(), i.episodeKey());
+        }).toList();
     }
 
     /** 융합·접기 중간 결과. */

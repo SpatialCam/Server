@@ -125,6 +125,7 @@ class ClaudeQueryInterpreterTests {
         JsonNode body = json.readTree(parts[2]);
         assertThat(body.get("model").asString()).isEqualTo("claude-haiku-5-5");
         assertThat(body.get("output_config").get("effort").asString()).isEqualTo("low");
+        assertThat(body.get("thinking").get("type").asString()).isEqualTo("disabled");   // 검토 S-4
         JsonNode schema = body.get("output_config").get("format").get("schema");
         assertThat(body.get("output_config").get("format").get("type").asString()).isEqualTo("json_schema");
         assertThat(schema.get("additionalProperties").asBoolean()).isFalse();

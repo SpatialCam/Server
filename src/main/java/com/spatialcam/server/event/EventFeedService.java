@@ -255,6 +255,12 @@ public class EventFeedService {
                               String snapshotUrl, boolean unread, List<Companion> companions, String phase,
                               Double dwellSec) {
 
+        /** 체류 단계·머문 시간만 바꾼 사본(검색이 episode 의 최신 값으로 맞출 때). */
+        public EventResult withStay(String phase, Double dwellSec) {
+            return new EventResult(eventId, cameraId, type, typeCode, classId, occurredAt, description, localId,
+                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec);
+        }
+
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
         /** @param playFromSec 재생 시작 위치(클립 시작으로부터 초, {@link ClipPlayStart}). 클립 길이 이상이면 null */
         public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl,

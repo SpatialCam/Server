@@ -145,14 +145,14 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 .param("limit", eventIds.size()));
     }
 
-    /** payload dwell_sec(JSON 숫자 → 문자열). 없거나 숫자가 아니면 null. */
-    static Double dwellSec(String value) {
+    /** payload dwell_sec(JSON 숫자 → 문자열). 없거나 숫자가 아니거나 음수면 null(검토 N-5 — 엣지 이상값을 화면에 내지 않는다). */
+    public static Double dwellSec(String value) {
         if (value == null) {
             return null;
         }
         try {
             double d = Double.parseDouble(value);
-            return Double.isFinite(d) ? d : null;
+            return Double.isFinite(d) && d >= 0 ? d : null;
         } catch (NumberFormatException e) {
             return null;
         }

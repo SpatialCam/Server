@@ -13,13 +13,13 @@ import java.util.concurrent.TimeoutException;
 
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.core.JsonValue;
-import com.anthropic.models.messages.ContentBlock;
 import com.anthropic.models.messages.JsonOutputFormat;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.OutputConfig;
 import com.anthropic.models.messages.StopReason;
 import com.anthropic.models.messages.TextBlock;
+import com.anthropic.models.messages.ThinkingConfigDisabled;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -107,6 +107,9 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
                 .model(model)
                 .maxTokens(MAX_TOKENS)
                 .system(SYSTEM)
+                // Haiku 5.5 는 thinking 을 생략하면 adaptive — 생각 토큰이 1.5 s·max_tokens 를 먹는다. 짧은 추출이라 끈다(검토 S-4,
+                // effort ≤ high 에서 허용 — 설정 검증이 막지 않는 xhigh·max 와 함께 쓰면 API 가 400 → 규칙으로)
+                .thinking(ThinkingConfigDisabled.builder().build())
                 .outputConfig(OutputConfig.builder()
                         .effort(effort)
                         .format(JsonOutputFormat.builder().schema(schema()).build())

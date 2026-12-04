@@ -2,6 +2,8 @@ package com.spatialcam.server.search;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -25,6 +27,19 @@ class QueryInterpreterConfigTests {
         runner.withPropertyValues("spatialcam.search.interpreter=llm", "spatialcam.search.llm.api-key=test-key-not-real",
                         "spatialcam.search.llm.base-url=http://127.0.0.1:9")
                 .run(ctx -> assertThat(ctx.getBean(QueryInterpreter.class)).isInstanceOf(FallbackQueryInterpreter.class));
+    }
+
+    /** 설정 검증(검토 S-3): llm 일 때 timeout·effort·모델·상한이 틀리면 기동 실패 — 키가 없어도. */
+    @Test
+    void invalidLlmSettingsFailStartup() {
+        for (String bad : List.of("spatialcam.search.llm.timeout=0ms", "spatialcam.search.llm.timeout=6s",
+                "spatialcam.search.llm.effort=max", "spatialcam.search.llm.effort=fast", "spatialcam.search.llm.model= ",
+                "spatialcam.search.llm.max-concurrent=0", "spatialcam.search.llm.per-user-per-minute=0")) {
+            runner.withPropertyValues("spatialcam.search.interpreter=llm", "spatialcam.search.llm.api-key=", bad)
+                    .run(ctx -> assertThat(ctx).as(bad).hasFailed());
+        }
+        runner.withPropertyValues("spatialcam.search.interpreter=rule", "spatialcam.search.llm.timeout=0ms")
+                .run(ctx -> assertThat(ctx).hasNotFailed());                    // rule 이면 보지 않는다
     }
 
     @Test

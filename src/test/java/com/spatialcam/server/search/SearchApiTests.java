@@ -183,6 +183,10 @@ class SearchApiTests {
                 .containsEntry("classId", 0).containsEntry("snapshotUrl", null);   // 피드와 같은 매퍼(C1 필드)
         assertThat(((Number) items.get(0).get("score")).doubleValue()).isEqualTo(1.0 / 61, org.assertj.core.data.Offset.offset(1e-9));
         assertThat(items.stream().filter(i -> "ep-a".equals(i.get("episodeKey")))).hasSize(1);
+        Map<String, Object> stay = items.stream().filter(i -> "ep-a".equals(i.get("episodeKey"))).findFirst().orElseThrow();
+        assertThat(stay).containsEntry("eventId", started);                 // 의미 순위 대표는 STARTED 쪽
+        // 대표가 어느 쪽이든 카드의 단계·머문 시간은 체류의 가장 최근 값(검토 S-6 — 필터 질의와 같게)
+        assertThat(stay).containsEntry("phase", "ENDED").containsEntry("dwellSec", 1800.0);
 
         List<Map<String, Object>> bobs = (List<Map<String, Object>>) search(bob, Map.of("query", "넘어진 사람"))
                 .getBody().get("items");

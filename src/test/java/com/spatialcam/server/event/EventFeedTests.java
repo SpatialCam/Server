@@ -401,17 +401,20 @@ class EventFeedTests {
         String started = event(cameraA, LOITERING, base.minusSeconds(2), "배회", null);
         String unknownPhase = event(cameraA, LOITERING, base.minusSeconds(3), "배회", null);
         String fall = event(cameraA, FALL, base.minusSeconds(4), "넘어짐", null);
+        String negative = event(cameraA, LOITERING, base.minusSeconds(5), "배회 끝", null);
         payload(ended, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"dwell_sec\":192.5}");
         payload(endedNumeric, "{\"phase\":2,\"dwell_sec\":30}");
         payload(started, "{\"phase\":\"LOITERING_PHASE_STARTED\",\"dwell_sec\":3}");
         payload(unknownPhase, "{\"phase\":\"LOITERING_PHASE_UNSPECIFIED\"}");
         payload(fall, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"dwell_sec\":9}");
+        payload(negative, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"dwell_sec\":-3}");   // 엣지 이상값(검토 N-5)
 
         assertThat(itemOf(alice, ended)).containsEntry("phase", "ENDED").containsEntry("dwellSec", 192.5);
         assertThat(itemOf(alice, endedNumeric)).containsEntry("phase", "ENDED").containsEntry("dwellSec", 30.0);
         assertThat(itemOf(alice, started)).containsEntry("phase", "STARTED").containsEntry("dwellSec", 3.0);
         assertThat(itemOf(alice, unknownPhase)).containsEntry("phase", "STARTED").containsEntry("dwellSec", null);
         assertThat(itemOf(alice, fall)).containsEntry("phase", null).containsEntry("dwellSec", null);
+        assertThat(itemOf(alice, negative)).containsEntry("phase", "ENDED").containsEntry("dwellSec", null);
     }
 
     private void payload(String eventId, String json) {

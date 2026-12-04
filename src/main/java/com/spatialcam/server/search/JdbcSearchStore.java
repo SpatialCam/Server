@@ -27,6 +27,28 @@ public class JdbcSearchStore implements SearchStore {
     /** 인덱싱·검색 대상 type(proto LOITERING / FALL / TRANSIT — rag_design 4절). */
     static final String INDEXED_TYPES = "(1, 2, 3)";
 
+    private static final String EPISODE_LATEST = """
+            select distinct on (e.payload ->> 'episode_id')
+                   e.payload ->> 'episode_id' as episode_id, e.payload ->> 'phase' as phase,
+                   e.payload ->> 'dwell_sec' as dwell_sec
+            from events e
+            where e.camera_id in (:cameras) and e.type = 1 and e.payload ->> 'episode_id' in (:episodes)
+            order by e.payload ->> 'episode_id', e.wall_time desc, e.event_id desc
+            """;
+
+    @Override
+    public java.util.Map<String, EpisodeState> episodeLatest(Set<String> cameraIds, Set<String> episodeIds) {
+        if (cameraIds.isEmpty() || episodeIds.isEmpty()) {
+            return java.util.Map.of();
+        }
+        java.util.Map<String, EpisodeState> out = new java.util.HashMap<>();
+        jdbc.sql(EPISODE_LATEST).param("cameras", cameraIds).param("episodes", episodeIds)
+                .query((rs, n) -> out.put(rs.getString("episode_id"),
+                        new EpisodeState(rs.getString("phase"), rs.getString("dwell_sec"))))
+                .list();
+        return out;
+    }
+
     private static final String NEWEST = """
             select event_id, episode_key from (
                 select e.event_id, e.wall_time, %1$s as episode_key,

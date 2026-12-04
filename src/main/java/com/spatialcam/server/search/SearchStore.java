@@ -16,6 +16,18 @@ public interface SearchStore {
     record Folded(String eventId, String episodeKey) {
     }
 
+    /** episode(체류) 의 가장 최근 이벤트의 payload phase·dwell_sec 원문(검토 S-6). */
+    record EpisodeState(String phase, String dwellSec) {
+    }
+
+    /**
+     * 체류 episode 마다 가장 최근 LOITERING 이벤트의 상태 — 의미 질의는 순위가 가장 높은 이벤트(STARTED 일 수 있다)를 대표로 보이므로
+     * 카드의 단계·머문 시간은 필터 질의(최신 대표)와 같게 이것으로 맞춘다. 없는 키는 빠진다.
+     */
+    default java.util.Map<String, EpisodeState> episodeLatest(Set<String> cameraIds, Set<String> episodeIds) {
+        return java.util.Map.of();
+    }
+
     /**
      * 필터만 질의: 조건에 맞는 인덱싱 대상 이벤트(LOITERING / FALL / TRANSIT)를 episode 로 접어 최신순으로.
      *

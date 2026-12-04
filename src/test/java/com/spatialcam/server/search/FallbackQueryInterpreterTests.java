@@ -56,6 +56,62 @@ class FallbackQueryInterpreterTests {
         return rule.interpret(CTX).parsed();
     }
 
+    /** 카메라 없는 사용자 등 remote=false: primary 를 부르지 않고 규칙 결과를 RULE 로(실패 아님, 검토 S-5). */
+    @Test
+    void remoteNotAllowedUsesTheRuleParserWithoutCallingPrimary() {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        StubLlmQueryInterpreter llm = new StubLlmQueryInterpreter(c -> {
+            calls.incrementAndGet();
+            return ruleResult();
+        });
+        FallbackQueryInterpreter f = around(llm);
+
+        Interpretation result = f.interpret(new QueryContext(CTX.query(), REF, NAMES, 1L, false));
+
+        assertThat(result.label()).isEqualTo("rule");
+        assertThat(result.parsed()).isEqualTo(ruleResult());
+        assertThat(calls.get()).isZero();
+        assertThat(f.consecutiveFallbacks()).isZero();
+    }
+
+    /** 상한(검토 S-2): 자리가 없으면 기다리지 않고 BUSY, 사용자별 분당 상한도 BUSY. 예외가 나도 자리는 돌려준다. */
+    @Test
+    void limitsAnswerBusyWithoutWaitingAndReleaseSlots() throws Exception {
+        java.util.concurrent.CountDownLatch inside = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch leave = new java.util.concurrent.CountDownLatch(1);
+        StubLlmQueryInterpreter llm = new StubLlmQueryInterpreter(c -> {
+            if ("block".equals(c.query())) {
+                inside.countDown();
+                try {
+                    leave.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if ("boom".equals(c.query())) {
+                throw new IllegalStateException("x");
+            }
+            return rule.interpret(c).parsed();
+        });
+        java.time.Clock clock = java.time.Clock.fixed(REF, java.time.ZoneOffset.UTC);
+        FallbackQueryInterpreter f = new FallbackQueryInterpreter(llm, rule, new InterpretationValidator(),
+                new InterpreterLimiter(1, 3, clock));
+
+        Thread holder = new Thread(() -> f.interpret(new QueryContext("block", REF, NAMES, 1L, true)));
+        holder.start();
+        assertThat(inside.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("fallback(busy)");
+        leave.countDown();
+        holder.join(5000);
+
+        assertThat(f.interpret(new QueryContext("boom", REF, NAMES, 2L, true)).label()).isEqualTo("fallback(error)");
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("llm");   // 자리 반환됨
+        // 사용자 2: 이번 분에 busy 1 + error 1 + llm 1 → 넷째부터 상한(3) 초과
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("fallback(busy)");
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 3L, true)).label()).isEqualTo("llm");     // 다른 사용자
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, null, true)).label()).isEqualTo("llm");   // 모르면 전체 상한만
+    }
+
     @Test
     void aValidModelAnswerIsUsedAsIsAndNormalized() {
         ParsedQuery answer = new ParsedQuery(REF.minus(Duration.ofDays(1)), REF, null, " 넘어진 영상 ", List.of("엄마"));
