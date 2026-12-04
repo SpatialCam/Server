@@ -535,6 +535,47 @@ class ProfileApiTests {
         assertThat(Embeddings.usableByEdge(embeddingOf(id))).isTrue();
     }
 
+    /**
+     * 2단계 상쇄(검토 S2): 다시 만든(rv &gt; 0) 프로필에 상쇄 후보를 붙여 대표가 유지된 뒤, 다시 붙여도 지금 저장된 대표를 유지한다 —
+     * "붙이기 전 후보로 다시 계산한 평균" 은 이미 상쇄돼 있어 후퇴 대상이 될 수 없다.
+     */
+    @Test
+    void aSecondCancellingAttachKeepsTheStoredVector() {
+        String a = candidateWith("unknown-1", axis(0, 1f));
+        String x = candidateWith("unknown-2", axis(1, 1f));
+        String id = (String) post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, x)))
+                .getBody().get("profileId");
+        assertThat(detach(id, x).getStatusCode().value()).isEqualTo(200);
+        assertThat(jdbc.sql("select rebuild_version from profiles where profile_id = ?").param(id).query(Long.class)
+                .single()).isPositive();
+        float[] stored = embeddingOf(id);
+        assertThat(Embeddings.usableByEdge(stored)).isTrue();
+
+        String cancel = candidateWith("unknown-3", axis(0, -1f));
+        assertThat(post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(cancel)))
+                .getStatusCode().value()).isEqualTo(200);
+        assertThat(embeddingOf(id)).containsExactly(stored);
+        float[] nan = new float[512];
+        nan[3] = Float.NaN;
+        String broken = candidateWith("unknown-4", nan);
+        assertThat(post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(broken)))
+                .getStatusCode().value()).isEqualTo(200);
+
+        assertThat(embeddingOf(id)).containsExactly(stored);
+    }
+
+    private String candidateWith(String localId, float[] embedding) {
+        String eventId = "test-" + UUID.randomUUID();
+        unknownStore.insertIfAbsent(new UnknownDetection(eventId, camera, localId, Instant.now(), embedding, -1f, null));
+        return eventId;
+    }
+
+    private static float[] axis(int i, float value) {
+        float[] v = new float[512];
+        v[i] = value;
+        return v;
+    }
+
     /** 남은 후보로 엣지가 쓸 벡터를 못 만들면 409 — 다시 만들기 Upsert 에 벡터가 없으면 엣지에서 그 사람이 사라진다. */
     @Test
     void detachRefusesWhenTheRestHaveNoUsableVector() {

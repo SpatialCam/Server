@@ -1,6 +1,7 @@
 package com.spatialcam.server.event;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Instant;
 
@@ -32,6 +33,14 @@ class ClipPlayStartTests {
     @Test
     void secondsAreFractional() {
         assertThat(play.seconds(FALL, null, start.plusMillis(9_250), start, end)).isEqualTo(1.25);
+    }
+
+    @Test
+    void preSettingsOutsideZeroToThirtySecondsAreRejected() {
+        assertThatThrownBy(() -> new ClipPlayStart(-1, 3)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ClipPlayStart(8, 31)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ClipPlayStart(Double.NaN, 3)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(new ClipPlayStart(0, 30).seconds(FALL, null, start.plusSeconds(5), start, end)).isEqualTo(5.0);
     }
 
     /** 보통 클립은 PRE 부터 시작한다 → 0. 앞이면 음수가 아니라 0. */

@@ -158,13 +158,15 @@ public class ProfileService {
         List<UnknownCandidate> all = store.unknownsOf(profileId);   // 새로 붙인 것 포함
         float[] embedding = Embeddings.meanDirection(all);
         if (!Embeddings.usableByEdge(embedding)) {
-            // 붙인 후보 때문에 대표가 엣지가 못 쓰는 값이 되면(상쇄 등) 붙이기 전 평균을 유지한다 — 다시 만든 적 있는 프로필의
-            // Upsert 는 쓸 수 있는 embedding 을 반드시 싣는다(proto ProfileUpsert.rebuild_version 불변식).
-            List<UnknownCandidate> before = all.stream().filter(u -> !ids.contains(u.eventId())).toList();
-            float[] previous = Embeddings.meanDirection(before);
-            if (Embeddings.usableByEdge(previous)) {
-                log.warn("profile {}: attached candidates give no usable mean vector -> kept the previous one", profileId);
-                embedding = previous;
+            // 붙인 후보 때문에 대표가 엣지가 못 쓰는 값이 되면(상쇄 등) 지금 <b>저장된</b> 대표를 유지한다 — 다시 계산한 "붙이기 전 평균"
+            // 은 앞선 붙이기에서 이미 유지된 값과 다를 수 있다(2단계 상쇄). 다시 만든 적 있는 프로필의 Upsert 는 쓸 수 있는
+            // embedding 을 반드시 싣는다(proto ProfileUpsert.rebuild_version 불변식).
+            float[] stored = store.storedEmbedding(profileId);
+            if (Embeddings.usableByEdge(stored)) {
+                log.warn("profile {}: attached candidates give no usable mean vector -> kept the stored one", profileId);
+                embedding = stored;
+            } else {
+                log.warn("profile {}: no usable mean vector after attach and none stored -> saved as computed", profileId);
             }
         }
         Snapshot snapshot = snapshotOf(profileId, all);

@@ -45,8 +45,10 @@ import org.springframework.transaction.annotation.Transactional;
  * 다시 만든다 — 쌍의 Remove 에는 rebuild_version(&gt; 0)을 실어 표시하고 새 엣지는 그것을 무시한다. 진짜 삭제의 Remove 는 항상 0.
  * 옛 엣지의 한계: 전체 동기화가 여러 페이지로 나뉘면 2페이지부터는 변경분 모드라(since = 앞 페이지 version) rebuild_version 이 그
  * 경계 이하인 프로필은 쌍 없이 와서 다시 만들지 못한다. 새 엣지는 Upsert 비교로 풀리므로 서버는 고치지 않는다.
- * 불변식: rebuild_version &gt; 0 인 프로필의 Upsert 는 쌍이 아니어도 쓸 수 있는 embedding 을 싣는다 — detach 가 그런 평균을 만들 수
- * 없으면 거부하고(409), attach 는 새 평균이 못 쓰는 값이면 붙이기 전 평균을 유지한다({@link ProfileService#attach}).
+ * 불변식: rebuild_version &gt; 0 인 프로필의 Upsert 는 쌍이 아니어도 쓸 수 있는 embedding 을 싣는다 — <b>쓰기 경로가 보장한다</b>:
+ * detach 는 그런 평균을 만들 수 없으면 거부하고(409), attach 는 새 평균이 못 쓰는 값이면 저장된 대표를 유지한다
+ * ({@link ProfileService#attach}). 그래도 깨진 행(옛 데이터·직접 수정)이 있으면 여기서는 Remove 를 붙이지 않고 Upsert 만 보낸다 —
+ * 엣지는 서버 벡터가 없는 Upsert 를 다시 만들지 않고 적용 A 로 후퇴한다(사람을 잃지 않음, WARN).
  *
  * <p><b>하위 대표 벡터</b>(proto ProfileUpsert.sub_embeddings, 사용자 결정 12-04): 이 프로필에 지금 묶인 후보 하나에 하나, 감지 시각
  * (= wall_time) 최근부터(같으면 event_id 내림차순), 엣지가 쓸 수 없는 벡터({@link Embeddings#usableByEdge})는 건너뛰고 앞에서 8개.
@@ -170,11 +172,11 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
             }
             List<float[]> sub = subs.getOrDefault(r.profileId(), List.of());
             if (r.rebuildVersion() != null && r.rebuildVersion() > from) {
-                if (Embeddings.usableByEdge(r.embedding()) || !sub.isEmpty()) {
+                if (Embeddings.usableByEdge(r.embedding())) {
                     rows.add(rebuildRemove(r));   // 다시 만들기 쌍(클래스 설명) — 같은 version, Remove 먼저
                 } else {
-                    // 계약(proto ProfileUpsert): 다시 만들기 Upsert 에는 쓸 수 있는 벡터가 있어야 한다 — 없으면 엣지에 Remove 만
-                    // 남아 그 사람이 사라진다. 그럴 바엔 다시 만들지 않는다(뺀 후보의 벡터가 남는 쪽이 사람을 잃는 것보다 낫다).
+                    // 쌍은 sub_embeddings 를 모르는 옛 엣지용이라 embedding(필드 4)이 있어야 다시 만들 수 있다(적용 B) — 없으면 엣지에
+                    // Remove 만 남아 그 사람이 사라진다. 그럴 바엔 쌍을 내지 않는다(뺀 후보의 벡터가 남는 쪽이 사람을 잃는 것보다 낫다).
                     log.warn("profile {} needs a rebuild but has no vector the edge can use -> sent as a plain upsert",
                             r.profileId());
                 }

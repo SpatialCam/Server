@@ -58,6 +58,9 @@ public interface ProfileStore {
     void updateRepresentation(String profileId, float[] embedding, String snapshotKey, String snapshotEventId,
                               long version);
 
+    /** 지금 저장된 대표 임베딩(없으면 길이 0). */
+    float[] storedEmbedding(String profileId);
+
     /** 대표 사진만 바꾼다(R2 (b)) — version 은 그대로: 사진은 동기화에 실리지 않고 검색 문장과도 무관하다. */
     void updateSnapshot(String profileId, String snapshotKey, String snapshotEventId);
 

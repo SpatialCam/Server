@@ -138,7 +138,7 @@ public class JdbcRenderInputStore implements RenderInputStore {
     }
 
     /** LoiteringPhase: ENDED 만 구분한다. UNSPECIFIED(구 엣지)·모르는 값은 STARTED 로 읽는다(proto 주석). */
-    static RenderInput.Phase phase(String value) {
+    public static RenderInput.Phase phase(String value) {
         return "LOITERING_PHASE_ENDED".equals(value) || "2".equals(value)
                 ? RenderInput.Phase.ENDED : RenderInput.Phase.STARTED;
     }

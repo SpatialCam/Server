@@ -267,7 +267,25 @@ class ProfileSyncTests {
         ProfileChangesResponse r = ask(1, 0);
 
         assertThat(r.getChangesList()).hasSize(1);
-        assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(broken);
+        com.spatialcam.edge.event.v1.ProfileUpsert u = r.getChanges(0).getUpsert();
+        assertThat(u.getProfileId()).isEqualTo(broken);
+        assertThat(u.getRebuildVersion()).isEqualTo(3);     // 새 엣지는 비교하지만 서버 벡터가 없어 적용 A 로 후퇴
+        assertThat(u.getEmbeddingList()).isEmpty();
+        assertThat(u.getSubEmbeddingsList()).isEmpty();
+    }
+
+    /** 쌍은 sub_embeddings 를 모르는 옛 엣지용 — embedding 을 못 쓰면 sub 가 있어도 Remove 를 붙이지 않는다(검토 S3). */
+    @Test
+    void aRebuildWithOnlySubVectorsIsSentWithoutAPair() {
+        String broken = profile("아빠", 4, false, new float[128]);
+        detectionWith(broken, Instant.parse("2026-12-04T10:00:00Z"), unit(5), "s1");
+        rebuild(broken, 3);
+        version(4);
+
+        ProfileChangesResponse r = ask(1, 0);
+
+        assertThat(r.getChangesList()).hasSize(1);
+        assertThat(r.getChanges(0).getUpsert().getSubEmbeddingsCount()).isEqualTo(1);
     }
 
     /**

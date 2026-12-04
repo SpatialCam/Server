@@ -23,6 +23,14 @@ import org.springframework.stereotype.Repository;
 
 import lombok.RequiredArgsConstructor;
 
+/**
+ * Postgres 구현.
+ *
+ * <p>스키마 주의(V19): profiles.snapshot_event_id → unknowns, unknowns.profile_id·detached_from → profiles 로 FK 가 순환한다(모두
+ * NO ACTION). 지금은 두 표 모두 행을 지우지 않아(tombstone·as-of 근거) 문제없다. 나중에 실제 삭제를 넣으면 참조를 먼저 비우는 순서와
+ * detached_from·snapshot_event_id 인덱스(참조 검사용)를 함께 정할 것. (이 메모는 마이그레이션 파일에 두지 않는다 — 적용된 파일의
+ * 주석을 바꾸면 Flyway checksum 이 달라진다.)
+ */
 @Repository
 @RequiredArgsConstructor
 public class JdbcProfileStore implements ProfileStore {
@@ -185,6 +193,15 @@ public class JdbcProfileStore implements ProfileStore {
                 .param("version", version)
                 .param("id", profileId)
                 .update();
+    }
+
+    @Override
+    public float[] storedEmbedding(String profileId) {
+        return jdbc.sql("select embedding from profiles where profile_id = :id")
+                .param("id", profileId)
+                .query((rs, n) -> readReal(rs.getArray("embedding")))
+                .optional()
+                .orElse(new float[0]);
     }
 
     @Override
