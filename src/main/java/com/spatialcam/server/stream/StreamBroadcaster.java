@@ -13,6 +13,7 @@ import com.spatialcam.server.auth.CredentialsChanged;
 import com.spatialcam.server.camera.CameraService;
 import com.spatialcam.server.clip.ClipStored;
 import com.spatialcam.server.event.EventFeedService;
+import com.spatialcam.server.event.EventFeedStore;
 import com.spatialcam.server.event.EventRecorded;
 import com.spatialcam.server.event.EventTagEdited;
 import com.spatialcam.server.profile.ProfileChanged;
@@ -44,6 +45,8 @@ public class StreamBroadcaster {
 
     private final StreamRegistry registry;
     private final CameraService cameras;
+    /** event.created 의 접기 관계(같은 도착 — {@link com.spatialcam.server.event.EventFolds}). */
+    private final EventFeedStore feed;
 
     /** 클라이언트에게 보내는 내용 — 식별자만 (내용은 REST 로 다시 받는다). */
     public record UnknownSignal(String eventId, String cameraId) {
@@ -53,8 +56,14 @@ public class StreamBroadcaster {
     public record ProfileSignal(String profileId, String cameraId, long version, String kind) {
     }
 
-    /** @param type 피드와 같은 종류 이름 ("FALL", "LOITERING" 등 — EventFeedService.typeName) — 화면이 알림 문구를 고를 때 쓴다 */
-    public record EventSignal(String eventId, String cameraId, String type) {
+    /**
+     * @param type       피드와 같은 종류 이름 ("FALL", "LOITERING" 등 — EventFeedService.typeName) — 화면이 알림 문구를 고를 때 쓴다
+     * @param folds      이 체류 시작(LOITERING STARTED)으로 접힌 이동 멈춤(TRANSIT SETTLED) id 들 — 화면은 그 카드를 지운다. 없으면 []
+     * @param foldedInto 이 이동 멈춤이 이미 도착한 체류 시작으로 접혔으면 그 id — 화면은 이 카드를 그리지 않는다. 없으면 null
+     *                   (둘 다 필드 추가만 12-04 — 모르는 화면은 무시해도 재연결·재조회로 서버 목록에 수렴)
+     */
+    public record EventSignal(String eventId, String cameraId, String type, java.util.List<String> folds,
+                              String foldedInto) {
     }
 
     public record EventUpdatedSignal(String eventId, String cameraId) {
@@ -97,8 +106,30 @@ public class StreamBroadcaster {
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(EventRecorded e) {
-        toOwnerOf(e.cameraId(), EVENT_CREATED,
-                new EventSignal(e.eventId(), e.cameraId(), EventFeedService.typeName(e.type())));
+        registry.execute(() -> {
+            try {
+                cameras.ownerOf(e.cameraId()).ifPresent(owner -> {
+                    EventFeedStore.Folds f = folds(e);
+                    registry.sendTo(owner, java.util.List.of(new StreamRegistry.Signal(EVENT_CREATED, new EventSignal(
+                            e.eventId(), e.cameraId(), EventFeedService.typeName(e.type()), f.folds(), f.foldedInto()))));
+                });
+            } catch (RuntimeException ex) {
+                log.warn("sse signal {} for camera={} dropped: {}", EVENT_CREATED, e.cameraId(), ex.toString());
+            }
+        });
+    }
+
+    /** 접기 관계는 배회·이동만 본다. 조회 실패는 접기 없이 신호를 보낸다(화면은 재조회 때 서버 목록으로 맞춰진다). */
+    private EventFeedStore.Folds folds(EventRecorded e) {
+        if (e.type() != 1 && e.type() != 3) {
+            return EventFeedStore.Folds.NONE;
+        }
+        try {
+            return feed.foldsOf(e.cameraId(), e.eventId());
+        } catch (RuntimeException ex) {
+            log.warn("sse fold lookup for camera={} failed: {}", e.cameraId(), ex.getClass().getSimpleName());
+            return EventFeedStore.Folds.NONE;
+        }
     }
 
     /** 클립 도착 → 피드 항목에 재생 링크가 생긴다. */

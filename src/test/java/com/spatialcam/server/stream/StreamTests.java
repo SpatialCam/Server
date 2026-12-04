@@ -85,6 +85,9 @@ class StreamTests {
     @Autowired
     EventTagService tags;
 
+    @Autowired
+    com.spatialcam.server.event.EventStore events;
+
     private RestClient http;
     private String aliceName;
     private String alice;
@@ -240,6 +243,41 @@ class StreamTests {
                     .contains("\"eventId\":\"" + eventId + "\"").contains("\"type\":\"FALL\"");
             assertThat(b.awaitEvent(StreamBroadcaster.EVENT_CREATED, SILENCE)).isNull();
         }
+    }
+
+    /**
+     * 같은 도착 접기(12-04): STARTED 의 event.created 는 folds 에 먼저 온 SETTLED 를, 늦게 온 SETTLED 의 event.created 는
+     * foldedInto 에 STARTED 를 싣는다. 관계 없는 이벤트는 folds [] · foldedInto null.
+     */
+    @Test
+    void eventCreatedCarriesTheArrivalFold() throws Exception {
+        long j = System.currentTimeMillis() - 60_000;
+        String process = cameraA + "-" + j;
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String settled = record(process + "-0", 3, 4, j, "{\"end\":\"TRANSIT_END_SETTLED\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + settled + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+            String started = record(process + "-1", 1, 4, j + 2000, "{\"phase\":\"LOITERING_PHASE_STARTED\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + started + "\"").contains("\"folds\":[\"" + settled + "\"]");
+
+            // 순서가 뒤집힌 경우(재연결 뒤 일괄 전송): STARTED 가 먼저
+            String started2 = record(process + "-3", 1, 7, j + 12_000, "{}");
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            String settled2 = record(process + "-2", 3, 7, j + 10_500, "{\"end\":1}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + settled2 + "\"").contains("\"foldedInto\":\"" + started2 + "\"");
+        }
+    }
+
+    private String record(String id, int type, int track, long judgedMs, String payload) {
+        tx.executeWithoutResult(s -> {
+            assertThat(events.saveIfAbsent(new com.spatialcam.server.event.EventRecord(id, cameraA, type, track, 0, null,
+                    null, null, null, null, false, payload, java.time.Instant.ofEpochMilli(judgedMs - 1000), new byte[] {1},
+                    List.of(), List.of(), judgedMs))).isTrue();
+            publisher.publishEvent(new com.spatialcam.server.event.EventRecorded(id, cameraA, type));
+        });
+        return id;
     }
 
     @Test

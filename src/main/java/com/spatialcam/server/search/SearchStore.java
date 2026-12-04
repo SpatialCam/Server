@@ -29,6 +29,14 @@ public interface SearchStore {
     }
 
     /**
+     * 주어진 이벤트 중 접힌 이동 멈춤(Transit SETTLED, {@link com.spatialcam.server.event.EventFolds})마다 그것을 접은 체류 시작의
+     * episode 키(검색 접기 키). 접히지 않은 id 는 빠진다.
+     */
+    default java.util.Map<String, String> arrivalEpisodes(Set<String> cameraIds, java.util.Collection<String> eventIds) {
+        return java.util.Map.of();
+    }
+
+    /**
      * 필터만 질의: 조건에 맞는 인덱싱 대상 이벤트(LOITERING / FALL / TRANSIT)를 episode 로 접어 최신순으로.
      *
      * @param cameraIds 소유 카메라 (비면 안 된다)

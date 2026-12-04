@@ -36,6 +36,27 @@ public class JdbcSearchStore implements SearchStore {
             order by e.payload ->> 'episode_id', e.wall_time desc, e.event_id desc
             """;
 
+    /** 접힌 SETTLED → 그것을 접은 STARTED(판정이 가장 이른 것)의 episode 키. 별칭 e 가 STARTED(EPISODE_KEY 가 e 를 쓴다). */
+    private static final String ARRIVAL_EPISODES = """
+            select distinct on (s.event_id) s.event_id, %1$s as episode_key
+            from events s join events e on %2$s
+            where s.camera_id in (:cameras) and s.event_id in (:ids)
+            order by s.event_id, coalesce(e.judged_wall_ms, (extract(epoch from e.wall_time) * 1000)::bigint), e.event_id
+            """.formatted(JdbcEventIndexStore.EPISODE_KEY, com.spatialcam.server.event.EventFolds.pair("s", "e"));
+
+    @Override
+    public java.util.Map<String, String> arrivalEpisodes(Set<String> cameraIds, java.util.Collection<String> eventIds) {
+        java.util.Map<String, String> out = new java.util.HashMap<>();
+        if (cameraIds.isEmpty() || eventIds.isEmpty()) {
+            return out;
+        }
+        jdbc.sql(ARRIVAL_EPISODES).param("cameras", cameraIds).param("ids", eventIds)
+                .query(rs -> {
+                    out.put(rs.getString("event_id"), rs.getString("episode_key"));
+                });
+        return out;
+    }
+
     @Override
     public java.util.Map<String, EpisodeState> episodeLatest(Set<String> cameraIds, Set<String> episodeIds) {
         if (cameraIds.isEmpty() || episodeIds.isEmpty()) {

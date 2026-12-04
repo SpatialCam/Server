@@ -26,6 +26,7 @@ import com.spatialcam.server.common.NotFoundException;
  *   GET  /api/events?limit=50&before=…&beforeId=…   최근 이벤트 (항목마다 unread)
  *   GET  /api/events?profileId=…&limit&before&beforeId   그 사람이 나온 이벤트만(주체·동반 대상 모두, 같은 모양). 남의 것·없음·삭제 404
  *   GET  /api/events/unread-count        {count} — 로그인 직후 배지
+ *   GET  /api/events/{eventId}           이벤트 하나 (내 것만, 없으면 404)
  *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
  *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
  *   PATCH /api/events/{id}/tag {text}    설명 직접 수정(6-3 D) → 200 EventView. text 는 필수 문자열(되돌리기 없음). 남의 것·없음 404,
@@ -66,10 +67,14 @@ public class EventController {
      * @param companions 장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없거나 구 엣지면 빈 배열 — null 은 아니다
      * @param phase      LOITERING 만 "STARTED" | "ENDED"(UNSPECIFIED·모르는 값은 STARTED), 다른 종류 null. 필드 추가만(12-04)
      * @param dwellSec   LOITERING 의 머문 시간(초, 엣지 dwell_sec), 없거나 다른 종류 null — 체류 끝의 "N분 머묾" 표시용
+     * @param arrivedVia 같은 도착의 이동 멈춤(TRANSIT SETTLED)이 이 체류 시작(LOITERING STARTED)으로 접혔으면 {eventId, occurredAt},
+     *                   아니면 null. 접힌 SETTLED 는 피드·사람별 목록·안 읽음 수에서 빠진다(12-04, 필드 추가만)
+     * @param foldedInto 이 항목이 접힌 SETTLED 면 그것을 접은 STARTED 의 eventId(단건 조회·검색에서만 보인다), 아니면 null
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, int classId, Instant occurredAt,
                             String description, String localId, String personName, ClipView clip, String snapshotUrl,
-                            boolean unread, List<CompanionView> companions, String phase, Double dwellSec) {
+                            boolean unread, List<CompanionView> companions, String phase, Double dwellSec,
+                            ArrivedViaView arrivedVia, String foldedInto) {
 
         public static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
@@ -80,8 +85,14 @@ public class EventController {
                     e.snapshotUrl(), e.unread(),
                     e.companions().stream().map(m -> new CompanionView(m.classId(), m.localId(), m.profileId(),
                             m.personName())).toList(),
-                    e.phase(), e.dwellSec());
+                    e.phase(), e.dwellSec(),
+                    e.arrivedVia() == null ? null : new ArrivedViaView(e.arrivedVia().eventId(), e.arrivedVia().occurredAt()),
+                    e.foldedInto());
         }
+    }
+
+    /** 접힌 이동 멈춤 이벤트(TRANSIT SETTLED). */
+    public record ArrivedViaView(String eventId, Instant occurredAt) {
     }
 
     /**
@@ -131,6 +142,19 @@ public class EventController {
     @GetMapping("/unread-count")
     public UnreadCount unreadCount(Authentication auth) {
         return new UnreadCount(feed.unreadCount(CurrentUser.id(auth)));
+    }
+
+    /**
+     * 이벤트 하나(피드 항목과 같은 모양) — 접힌 이동 멈춤(arrivedVia.eventId)을 열 때, event.updated 신호 뒤 그 항목만 다시 받을 때.
+     * 내 카메라 것만: 없음·남의 것은 구분 없이 404(피드와 같은 소유 조건). 접힌 SETTLED 도 열린다(foldedInto 를 싣는다).
+     */
+    @GetMapping("/{eventId}")
+    public EventView one(Authentication auth, @PathVariable String eventId) {
+        if (eventId.length() > EventFeedService.MAX_EVENT_ID_LENGTH) {
+            throw new NotFoundException("event not found");
+        }
+        return feed.byIds(CurrentUser.id(auth), List.of(eventId)).stream().findFirst().map(EventView::from)
+                .orElseThrow(() -> new NotFoundException("event not found"));
     }
 
     /**

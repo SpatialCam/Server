@@ -201,7 +201,9 @@ public class EventFeedService {
                 companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
                         c.personName())).toList(),
                 loitering(r.type()) ? com.spatialcam.server.search.JdbcRenderInputStore.phase(r.phase()).name() : null,
-                loitering(r.type()) ? r.dwellSec() : null);
+                loitering(r.type()) ? r.dwellSec() : null,
+                r.arrivedViaId() == null ? null : new EventResult.ArrivedVia(r.arrivedViaId(), r.arrivedViaTime()),
+                r.foldedInto());
     }
 
     private static boolean loitering(int type) {
@@ -249,16 +251,23 @@ public class EventFeedService {
      * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
      * @param phase       LOITERING 만 "STARTED" / "ENDED"(문장 렌더러와 같은 해석 — 모르는 값·UNSPECIFIED 는 STARTED), 다른 종류 null
      * @param dwellSec    LOITERING 의 머문 시간(payload dwell_sec, 초), 없거나 다른 종류면 null
+     * @param arrivedVia  이 체류 시작(STARTED)으로 접힌 이동 멈춤(Transit SETTLED, {@link EventFolds}) — 없으면 null
+     * @param foldedInto  이 이동 멈춤을 접은 체류 시작의 id — 없으면 null. 피드·사람별 목록에는 접힌 항목이 없으므로 단건 조회·검색
+     *                    결과에서만 값이 있다
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, int classId,
                               Instant occurredAt, String description, String localId, String personName, Clip clip,
                               String snapshotUrl, boolean unread, List<Companion> companions, String phase,
-                              Double dwellSec) {
+                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto) {
 
         /** 체류 단계·머문 시간만 바꾼 사본(검색이 episode 의 최신 값으로 맞출 때). */
         public EventResult withStay(String phase, Double dwellSec) {
             return new EventResult(eventId, cameraId, type, typeCode, classId, occurredAt, description, localId,
-                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec);
+                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec, arrivedVia, foldedInto);
+        }
+
+        /** 접힌 이동 멈춤 이벤트 — 화면의 "이동 후" 표시·그 이벤트 열기용. */
+        public record ArrivedVia(String eventId, Instant occurredAt) {
         }
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */

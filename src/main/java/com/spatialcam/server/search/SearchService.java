@@ -521,7 +521,7 @@ public class SearchService {
         failures.succeeded();
         // 실제로 물은 신호(text 먼저 — 이미지가 빠지거나 거부되면 text 만). queries 와 같은 순서
         List<String> names = queries.subList(0, signals.size()).stream().map(VectorQuery::using).toList();
-        List<Item> items = latestStay(cameras, present(ownerId, fold(fuse(names, signals))));
+        List<Item> items = latestStay(cameras, present(ownerId, arrivals(cameras, fold(fuse(names, signals)))));
         stages.lap("present");
         boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
         SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
@@ -710,7 +710,7 @@ public class SearchService {
         List<Ranked> newest = found.stream()
                 .map(f -> new Ranked(f.eventId(), f.episodeKey(), null, List.of()))
                 .toList();
-        return present(ownerId, newest);
+        return present(ownerId, arrivals(cameras, newest));
     }
 
     /**
@@ -746,6 +746,45 @@ public class SearchService {
             best.putIfAbsent(r.episodeKey(), r);
         }
         return List.copyOf(best.values());
+    }
+
+    /** 같은 도착 접기(12-04, 피드와 같은 규칙): 저장소에서 접기 관계를 읽어 {@link #foldArrivals} 로. */
+    private List<Ranked> arrivals(Set<String> cameras, List<Ranked> ranked) {
+        if (ranked.size() < 2) {
+            return ranked;
+        }
+        return foldArrivals(ranked, store.arrivalEpisodes(cameras, ranked.stream().map(Ranked::eventId).toList()));
+    }
+
+    /**
+     * 접힌 이동 멈춤(SETTLED)과 그것을 접은 체류(STARTED 의 episode)가 <b>둘 다</b> 결과에 있으면 체류 카드 하나로: 자리는 둘 중
+     * 앞선 쪽, 점수는 큰 쪽, matchedBy 는 합친다. 체류가 결과에 없으면 SETTLED 를 그대로 둔다 — 검색이 맞힌 것은 그 이동이다.
+     *
+     * @param into 접힌 SETTLED id → 접은 체류의 episode 키
+     */
+    static List<Ranked> foldArrivals(List<Ranked> ranked, Map<String, String> into) {
+        if (into.isEmpty()) {
+            return ranked;
+        }
+        Map<String, Ranked> byEpisode = new HashMap<>();
+        ranked.forEach(r -> byEpisode.putIfAbsent(r.episodeKey(), r));
+        Map<String, Ranked> out = new LinkedHashMap<>();   // 접기 키 → 카드(처음 나온 자리)
+        Map<String, Double> score = new HashMap<>();
+        Map<String, java.util.LinkedHashSet<String>> matched = new HashMap<>();
+        for (Ranked r : ranked) {
+            String target = into.get(r.eventId());
+            String key = target != null && !target.equals(r.episodeKey()) && byEpisode.containsKey(target)
+                    ? target : r.episodeKey();
+            out.putIfAbsent(key, byEpisode.get(key) != null && key.equals(target) ? byEpisode.get(key) : r);
+            if (r.score() != null) {
+                score.merge(key, r.score(), Math::max);
+            }
+            matched.computeIfAbsent(key, k -> new java.util.LinkedHashSet<>()).addAll(r.matchedBy());
+        }
+        List<Ranked> folded = new ArrayList<>();
+        out.forEach((key, card) -> folded.add(new Ranked(card.eventId(), card.episodeKey(), score.get(key),
+                List.copyOf(matched.get(key)))));
+        return folded;
     }
 
     /** 표시 정보는 피드와 같은 경로·모양(EventFeedService) — 순위 순서 유지, 그 사이 사라진 이벤트는 빠진 뒤 상위 N. */

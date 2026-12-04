@@ -56,11 +56,14 @@ public class JdbcEventFeedStore implements EventFeedStore {
                    c.object_key, c.content_type, c.start_time, c.end_time, c.event_time, c.keyframe_key,
                    e.payload ->> 'phase' as phase, e.payload ->> 'dwell_sec' as dwell_sec,
                    u.snapshot_key,
-                   (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread
+                   (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread,
+                   arrived.via_id, arrived.via_time, folded.into_id
             from events e
             join users me on me.id = :owner
             %2$s
             %3$s
+            %5$s
+            %6$s
             left join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
                                  and e.type = 4 and u.snapshot_status = 'stored'
             where e.camera_id in (select camera_id from cameras where owner_id = :owner)
@@ -72,13 +75,21 @@ public class JdbcEventFeedStore implements EventFeedStore {
                     LocalIdResolution.localId("e.profile_id", "e.class_id"),
                     LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"),
                     ClipLinks.leftJoin("c", "e.event_id", "e.camera_id", "e.wall_time"),
-                    NOT_AN_ERASED_PERSON);
+                    NOT_AN_ERASED_PERSON,
+                    EventFolds.arrivedVia("e"),
+                    EventFolds.foldedInto("e"));
+
+    /**
+     * 피드·사람별 목록에서 접힌 SETTLED 를 뺀다({@link EventFolds}) — SQL 단계라 limit·커서 페이지가 일정하다. id 조회(byIds: 단건·검색
+     * 표시)에는 걸지 않는다: arrivedVia 링크로 SETTLED 를 열 수 있어야 하고, 검색은 자기 규칙으로 접는다.
+     */
+    private static final String NOT_FOLDED = " and " + EventFolds.notFolded("e") + " ";
 
     private final JdbcClient jdbc;
 
     @Override
     public List<FeedRow> recent(long ownerId, Cursor cursor, int limit) {
-        return rows(page("", cursor).param("owner", ownerId).param("limit", limit));
+        return rows(page(NOT_FOLDED, cursor).param("owner", ownerId).param("limit", limit));
     }
 
     /**
@@ -127,7 +138,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
 
     @Override
     public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Cursor cursor, int limit) {
-        return rows(page(WITH_PERSON, cursor).param("owner", ownerId)
+        return rows(page(WITH_PERSON + NOT_FOLDED, cursor).param("owner", ownerId)
                 .param("cameras", List.of(cameraId))
                 .param("pids", List.of(profileId))
                 .param("limit", limit));
@@ -176,7 +187,10 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("snapshot_key"),
                         rs.getBoolean("unread"),
                         rs.getString("phase"),
-                        dwellSec(rs.getString("dwell_sec"))))
+                        dwellSec(rs.getString("dwell_sec")),
+                        rs.getString("via_id"),
+                        instant(rs, "via_time"),
+                        rs.getString("into_id")))
                 .list();
     }
 
@@ -199,6 +213,32 @@ public class JdbcEventFeedStore implements EventFeedStore {
             """.formatted(
                     LocalIdResolution.localId("pp.profile_id", "pp.class_id"),
                     LocalIdResolution.join("who", "pp.camera_id", "pp.profile_id", "pp.class_id", "pp.wall_time"));
+
+    private static final String FOLDS = """
+            select s.event_id from events f join events s on %1$s
+            where f.event_id = :id and f.camera_id = :camera
+            order by %2$s, s.event_id
+            """;
+
+    private static final String FOLDED_INTO = """
+            select f.event_id from events s join events f on %1$s
+            where s.event_id = :id and s.camera_id = :camera
+            order by %2$s, f.event_id
+            limit 1
+            """;
+
+    private static String judged(String a) {
+        return "coalesce(%1$s.judged_wall_ms, (extract(epoch from %1$s.wall_time) * 1000)::bigint)".formatted(a);
+    }
+
+    @Override
+    public Folds foldsOf(String cameraId, String eventId) {
+        List<String> folds = jdbc.sql(FOLDS.formatted(EventFolds.pair("s", "f"), judged("s")))
+                .param("id", eventId).param("camera", cameraId).query(String.class).list();
+        String into = jdbc.sql(FOLDED_INTO.formatted(EventFolds.pair("s", "f"), judged("f")))
+                .param("id", eventId).param("camera", cameraId).query(String.class).optional().orElse(null);
+        return folds.isEmpty() && into == null ? Folds.NONE : new Folds(folds, into);
+    }
 
     @Override
     public Map<String, List<CompanionRow>> companions(long ownerId, Collection<String> eventIds) {
@@ -225,7 +265,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         where e.camera_id in (select camera_id from cameras where owner_id = :owner)
                           and (me.feed_seen_at is null or e.received_at > me.feed_seen_at)
                           and %s
-                        """.formatted(NOT_AN_ERASED_PERSON))
+                          and %s
+                        """.formatted(NOT_AN_ERASED_PERSON, EventFolds.notFolded("e")))
                 .param("owner", ownerId)
                 .query(Long.class)
                 .single();

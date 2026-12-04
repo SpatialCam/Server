@@ -81,6 +81,18 @@ public interface EventFeedStore {
     }
 
     /**
+     * 새 이벤트의 접기 관계(SSE event.created 에 싣는다). 같은 카메라 안에서만 본다.
+     *
+     * @param folds      이 STARTED 로 접힌 SETTLED 들(판정 순) — 화면은 그 카드를 지운다. 없으면 빈 목록
+     * @param foldedInto 이 SETTLED 를 접은 STARTED(늦게 도착한 SETTLED) — 화면은 그리지 않는다. 없으면 null
+     */
+    record Folds(java.util.List<String> folds, String foldedInto) {
+        public static final Folds NONE = new Folds(java.util.List.of(), null);
+    }
+
+    Folds foldsOf(String cameraId, String eventId);
+
+    /**
      * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
      *
      * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N). 주체가 사람 클래스가 아니면 null
@@ -88,11 +100,13 @@ public interface EventFeedStore {
      *                   모르면 null
      * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
      * @param unread     읽음 지점 이후에 서버가 받은 이벤트
+     * @param arrivedViaId   이 STARTED 로 접힌 SETTLED({@link EventFolds}) — 없으면 null. arrivedViaTime 은 그 발생 시각
+     * @param foldedInto     이 SETTLED 를 접은 STARTED — 없으면 null(피드·사람별 목록에는 접힌 행이 없으니 id 조회에서만 값이 있다)
      */
     record FeedRow(String eventId, String cameraId, int type, int classId, Instant occurredAt,
                    String localId, String personName,
                    String clipKey, String clipContentType, Instant clipStartTime, Instant clipEndTime,
                    Instant clipEventTime, String keyframeKey, String snapshotKey, boolean unread, String phase,
-                   Double dwellSec) {
+                   Double dwellSec, String arrivedViaId, Instant arrivedViaTime, String foldedInto) {
     }
 }
