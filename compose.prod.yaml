@@ -75,6 +75,11 @@ services:
       RAG_ENABLED: "true"
       EMBEDDING_URL: http://embedding:8000
       QDRANT_URL: http://qdrant:6333
+      # 검색어 해석기: rule(기본) | llm. llm 은 ANTHROPIC_API_KEY 가 있어야 켜진다(없으면 rule, WARN 1회). 켜면 검색어 원문과
+      # 등록 이름이 Anthropic API 로 나간다(app-net 으로 외부 HTTPS). 키는 .env 에만 — 레포·이미지·로그에 넣지 않는다.
+      # ANTHROPIC_LOG 는 두지 않는다(SDK 가 요청·응답 본문을 로그에 남긴다). env_file 로도 넘어가지만 기본값을 여기서 고정한다.
+      SEARCH_INTERPRETER: ${SEARCH_INTERPRETER:-rule}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:50051:50051"
