@@ -67,6 +67,8 @@ dependencies {
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 
 	implementation 'com.google.protobuf:protobuf-java-util'
+	// 검색어 해석(LLM, 사용자 결정 12-04): Claude API 공식 Java SDK. 기본은 규칙 해석 — spatialcam.search.interpreter=llm 일 때만 쓴다
+	implementation 'com.anthropic:anthropic-java:3.8.0'
 	compileOnly 'org.projectlombok:lombok'
     annotationProcessor 'org.projectlombok:lombok'
 }
