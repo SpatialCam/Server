@@ -35,8 +35,15 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(ConflictException.class)
     ResponseEntity<ProblemDetail> conflict(ConflictException e) {
-        return problem(HttpStatus.CONFLICT, e);
+        ResponseEntity<ProblemDetail> res = problem(HttpStatus.CONFLICT, e);
+        if (e.reason() != null) {
+            res.getBody().setType(URI.create(CONFLICT_TYPE_PREFIX + e.reason()));
+        }
+        return res;
     }
+
+    /** {@link ConflictException#reason()} 이 있으면 ProblemDetail type = 이 접두어 + reason (예: …:last-candidate). */
+    public static final String CONFLICT_TYPE_PREFIX = "urn:spatialcam:problem:";
 
     /**
      * 깨진 JSON·모양이 다른 본문(배열 자리에 객체 등) → 다른 400 과 같은 ProblemDetail 모양(6-3 D 재검토 N-3). 상세는 고정 문구 —

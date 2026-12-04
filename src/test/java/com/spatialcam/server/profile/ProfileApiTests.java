@@ -335,8 +335,9 @@ class ProfileApiTests {
         assertThat(post("/api/profiles", Map.of("name", "A", "unknownEventIds", List.of(a)))
                 .getStatusCode().value()).isEqualTo(201);
 
-        assertThat(post("/api/profiles", Map.of("name", "B", "unknownEventIds", List.of(a)))
-                .getStatusCode().value()).isEqualTo(409);
+        ResponseEntity<Map> taken = post("/api/profiles", Map.of("name", "B", "unknownEventIds", List.of(a)));
+        assertThat(taken.getStatusCode().value()).isEqualTo(409);
+        assertThat(taken.getBody()).doesNotContainKey("type");   // reason 없는 409 는 기존 모양 그대로(about:blank 는 생략)
     }
 
     @Test
@@ -474,7 +475,9 @@ class ProfileApiTests {
         String someoneElse = register("엄마", other);
         long before = version(profileById(id));
 
-        assertThat(detach(id, a).getStatusCode().value()).isEqualTo(409);              // 마지막 후보 — 삭제로
+        ResponseEntity<Map> last = detach(id, a);                                         // 마지막 후보 — 삭제로
+        assertThat(last.getStatusCode().value()).isEqualTo(409);
+        assertThat(last.getBody()).containsEntry("type", "urn:spatialcam:problem:last-candidate").containsKey("detail");
         assertThat(detach(id, other).getStatusCode().value()).isEqualTo(404);          // 다른 사람의 후보
         assertThat(detach(id, "no-such-event").getStatusCode().value()).isEqualTo(404);
         assertThat(detach("p-no-such", a).getStatusCode().value()).isEqualTo(404);
@@ -493,7 +496,9 @@ class ProfileApiTests {
                 .getBody().get("profileId");
         jdbc.sql("update unknowns set embedding = null where event_id = ?").param(a).update();
 
-        assertThat(detach(id, b).getStatusCode().value()).isEqualTo(409);
+        ResponseEntity<Map> res = detach(id, b);
+        assertThat(res.getStatusCode().value()).isEqualTo(409);
+        assertThat(res.getBody()).containsEntry("type", "urn:spatialcam:problem:invalid-vector");
         assertThat(jdbc.sql("select profile_id from unknowns where event_id = ?").param(b).query(String.class).single())
                 .isEqualTo(id);
     }

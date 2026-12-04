@@ -53,6 +53,10 @@ public class ProfileService {
     static final int MAX_UNKNOWNS_PER_REQUEST = 50;
     static final int MAX_CANDIDATE_LIMIT = 200;
 
+    /** 409 의 뜻(ProblemDetail type urn:spatialcam:problem:…) — 대시보드가 문구를 나눠 보인다. */
+    static final String LAST_CANDIDATE = "last-candidate";
+    static final String INVALID_VECTOR = "invalid-vector";
+
     private final ProfileStore store;
     private final ObjectStorage storage;
     /** 변경 알림. 트랜잭션 안에서 발행하고 구독자는 커밋 후에 받는다 — 서비스는 SSE(web)를 모른다. */
@@ -163,11 +167,12 @@ public class ProfileService {
         List<UnknownCandidate> remaining = store.unknownsOf(profileId).stream()
                 .filter(u -> !u.eventId().equals(eventId)).toList();
         if (remaining.isEmpty()) {
-            throw new ConflictException("last candidate of the profile — delete the profile instead");
+            throw new ConflictException("last candidate of the profile — delete the profile instead", LAST_CANDIDATE);
         }
         float[] embedding = Embeddings.meanDirection(remaining);
         if (!ProfileSyncGrpcService.usableEmbedding(embedding)) {
-            throw new ConflictException("the remaining candidates have no usable Re-ID vector — delete the profile instead");
+            throw new ConflictException("the remaining candidates have no usable Re-ID vector — delete the profile instead",
+                    INVALID_VECTOR);
         }
 
         long version = store.nextVersion(cameraId);
