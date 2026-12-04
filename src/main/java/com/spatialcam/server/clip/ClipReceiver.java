@@ -24,6 +24,7 @@ import lombok.extern.slf4j.Slf4j;
 public class ClipReceiver {
 
     private final ClipIngest ingest;
+    private final SegmentIngest segments;
     private final ClipProperties props;
 
     /**
@@ -41,7 +42,7 @@ public class ClipReceiver {
     }
 
     public StreamObserver<ClipChunk> open(StreamObserver<Ack> response) {
-        return new ClipUploadObserver(ingest, props.stagingDir(), props.maxSize().toBytes(), response);
+        return new ClipUploadObserver(ingest, segments, props.stagingDir(), props.maxSize().toBytes(), response);
     }
 
     private static void deleteQuietly(Path p) {

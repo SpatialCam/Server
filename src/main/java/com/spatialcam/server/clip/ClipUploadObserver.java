@@ -45,6 +45,7 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
     private static final Ack ACCEPTED = Ack.newBuilder().setAccepted(true).build();
 
     private final ClipIngest ingest;
+    private final SegmentIngest segments;
     private final Path stagingDir;
     private final long maxBytes;
     private final StreamObserver<Ack> response;
@@ -55,8 +56,10 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
     private long received;
     private boolean done;   // 응답을 이미 보냈거나 클라이언트가 끊음 → 이후 콜백 무시
 
-    ClipUploadObserver(ClipIngest ingest, Path stagingDir, long maxBytes, StreamObserver<Ack> response) {
+    ClipUploadObserver(ClipIngest ingest, SegmentIngest segments, Path stagingDir, long maxBytes,
+                       StreamObserver<Ack> response) {
         this.ingest = ingest;
+        this.segments = segments;
         this.stagingDir = stagingDir;
         this.maxBytes = maxBytes;
         this.response = response;
@@ -95,20 +98,27 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
         // event_id·extra_event_ids 도 "<인증된 camera_id>-" 접두어여야 한다(DeviceContext.checkEventId). extra 가 하나라도 남의 것이면
         // 클립 전체를 거부한다 — 정상 엣지는 만들 수 없는 헤더(모든 id 가 같은 cfg.camera_id 접두어)라 기기 결함·위조 신호이고,
         // 공백·중복처럼 무해한 결함을 걸러 내는 것(ClipIngest.extraEventIds)과 다르다. 본문 camera_id 불일치와 같은 분류.
+        // 조각(recording_run_id): run_id·episode_ids 도 같은 접두어 계약(Proto 85ac1eb). 조각의 extra_event_ids 는 버리므로 보지 않는다.
+        boolean segment = SegmentIngest.isSegment(h);
         Optional<Status> denied = DeviceContext.checkCamera(h.getCameraId())
                 .or(() -> DeviceContext.checkEventId(h.getEventId()))
-                .or(() -> h.getExtraEventIdsList().stream()
-                        .filter(id -> !id.isBlank())
-                        .map(DeviceContext::checkEventId)
-                        .flatMap(Optional::stream)
-                        .findFirst());
+                .or(() -> segment
+                        ? DeviceContext.checkEventId(h.getRecordingRunId())
+                                .or(() -> firstForeign(h.getEpisodeIdsList()))
+                        : firstForeign(h.getExtraEventIdsList()));
         if (denied.isPresent()) {
             log.warn("rejected clip (event_id={}): {} (authenticated camera='{}')", h.getEventId(),
                     denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));
             fail(denied.get());
             return;
         }
-        if (h.getExtraEventIdsCount() > MAX_EXTRA_EVENT_IDS) {
+        if (segment) {
+            Optional<String> invalid = SegmentIngest.invalid(h);
+            if (invalid.isPresent()) {
+                reject(invalid.get());
+                return;
+            }
+        } else if (h.getExtraEventIdsCount() > MAX_EXTRA_EVENT_IDS) {
             // 엣지 제한은 7개(proto 계약). 이보다 훨씬 많으면 엣지 결함 — 재전송해도 같다
             reject("extra_event_ids has " + h.getExtraEventIdsCount() + " entries, limit " + MAX_EXTRA_EVENT_IDS);
             return;
@@ -174,7 +184,9 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
         }
 
         try {
-            boolean first = ingest.commit(header, staged);   // 오브젝트 → 행 (반환 = 커밋 완료)
+            boolean first = SegmentIngest.isSegment(header)
+                    ? segments.commit(header, staged)          // 연속 녹화 조각(V21)
+                    : ingest.commit(header, staged);           // 오브젝트 → 행 (반환 = 커밋 완료)
             log.info("{} clip event_id={} camera={} {} bytes {}",
                     first ? "stored" : "replaced (retransmit)", header.getEventId(),
                     header.getCameraId(), received, header.getContentType());
@@ -201,6 +213,12 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
         } finally {
             cleanup();
         }
+    }
+
+    /** 공백이 아닌 id 중 "<인증된 camera_id>-" 접두어가 아닌 첫 것의 거부 상태. */
+    private static Optional<Status> firstForeign(java.util.List<String> ids) {
+        return ids.stream().filter(id -> !id.isBlank()).map(DeviceContext::checkEventId).flatMap(Optional::stream)
+                .findFirst();
     }
 
     /** 재전송해도 고쳐지지 않는 결함 → INVALID_ARGUMENT (엣지 dead-letter). */

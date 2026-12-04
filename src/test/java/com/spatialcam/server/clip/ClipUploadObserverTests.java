@@ -63,7 +63,7 @@ class ClipUploadObserverTests {
         when(ingest.commit(any(), any())).thenThrow(failure);
         Recorder response = new Recorder();
         byte[] video = new byte[1000];
-        ClipUploadObserver observer = new ClipUploadObserver(ingest, staging, 1 << 20, response);
+        ClipUploadObserver observer = new ClipUploadObserver(ingest, mock(SegmentIngest.class), staging, 1 << 20, response);
 
         // 콜백은 interceptor 가 붙인 기기 Context 안에서 불린다 — 같은 조건을 만든다
         DeviceTestCredentials.runAs(DeviceTestCredentials.CAMERA, () -> {
