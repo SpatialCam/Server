@@ -58,6 +58,7 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
     static final List<String> EXAMPLE_NAMES = List.of("아빠", "아들");
     /** 규칙 파서로 정답을 만드는 예시 — 시간대·시각 해석이 규칙과 같아지게(사용자 결정 12-04, 실측 b). */
     static final List<String> RULE_EXAMPLES = List.of("오늘 저녁 넘어진 영상", "어제 오후 5시쯤 아빠", "오후 3시쯤 넘어진 사람",
+            "오후 5시 아들",   // 날짜 없는 시각 = 시 목록(Haiku 가 오늘을 지어내던 것 — 실측 b)
             "밤에 침대 근처에 있던 사람", "어제 밤 1시 아들", "아빠랑 아들 함께 있는 장면", "최근 아들이 머문 장면");
 
     private final AnthropicClient client;

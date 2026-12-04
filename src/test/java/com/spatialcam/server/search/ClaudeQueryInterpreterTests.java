@@ -248,6 +248,7 @@ class ClaudeQueryInterpreterTests {
                     + json.writeValueAsString(ClaudeQueryInterpreter.answer(expected)));
         }
         assertThat(system).contains("\"hoursKst\":[18,19,20,21]");                  // 오늘 저녁 = 저녁 시간대 유지
+        assertThat(system).contains("query: 오후 5시 아들\nanswer: {\"from\":null,\"to\":null,\"hoursKst\":[16,17]");
         assertThat(system).contains("query: 어제 오후 5시쯤 아빠\nanswer: {\"from\":\"2026-11-24T16:00+09:00\",\"to\":\"2026-11-24T18:00+09:00\"");
     }
 
