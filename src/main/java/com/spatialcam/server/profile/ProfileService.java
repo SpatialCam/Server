@@ -137,6 +137,52 @@ public class ProfileService {
     }
 
     /**
+     * 합쳐진 후보 하나를 뺀다(R2, 사용자 결정 12-04): 그 후보는 다시 "후보" 목록에 나오고, 프로필의 대표 벡터·사진은 남은 후보로
+     * 다시 계산한다. 엣지 갤러리는 합친 벡터의 출처를 모르므로 뺀 후보의 벡터만 떼어 낼 수 없다 → {@code rebuild_version} 을
+     * 남겨 동기화가 Remove+Upsert 쌍으로 엣지에서 다시 만들게 한다({@link JdbcProfileSyncStore}).
+     * <ul>
+     *   <li>마지막 후보는 뺄 수 없다(409) — 사람을 지우려면 삭제. 뺀 뒤 남은 후보로 엣지가 쓸 수 있는 대표 벡터를 만들 수 없을 때도
+     *       409: 다시 만들기 Upsert 에 벡터가 없으면 엣지에는 Remove 만 남아 그 사람이 사라진다(proto ProfileUpsert 계약).</li>
+     *   <li>뺀 후보에는 어느 사람에서 뺐는지 남긴다(detached_from) — "혹시 이 사람?" 제안이 방금 뺀 그 사람을 다시 권하지 않게.</li>
+     *   <li>얼굴 데이터는 지우지 않는다(사람 삭제가 아님) — 후보로 돌아가 다른 사람에 붙이거나 새로 등록할 수 있어야 한다.</li>
+     * </ul>
+     * 잠금 순서는 다른 변경과 같다: 프로필 → 그 후보 → 카운터. 남은 후보 행은 잠그지 않는다 — 그 행을 바꾸는 경로(attach·detach·
+     * delete)는 모두 같은 프로필 잠금을 먼저 잡는다.
+     */
+    @Transactional
+    public ProfileResult detach(long ownerId, String profileId, String eventId) {
+        if (eventId == null || eventId.isBlank()) {
+            throw new InvalidRequestException("eventId is required");
+        }
+        String cameraId = store.lockProfileCamera(ownerId, profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        List<UnknownCandidate> target = store.lockUnknowns(ownerId, Set.of(eventId));
+        if (target.isEmpty() || !profileId.equals(target.get(0).profileId())) {
+            throw new NotFoundException("candidate not linked to this profile: " + eventId);
+        }
+        List<UnknownCandidate> remaining = store.unknownsOf(profileId).stream()
+                .filter(u -> !u.eventId().equals(eventId)).toList();
+        if (remaining.isEmpty()) {
+            throw new ConflictException("last candidate of the profile — delete the profile instead");
+        }
+        float[] embedding = Embeddings.meanDirection(remaining);
+        if (!ProfileSyncGrpcService.usableEmbedding(embedding)) {
+            throw new ConflictException("the remaining candidates have no usable Re-ID vector — delete the profile instead");
+        }
+
+        long version = store.nextVersion(cameraId);
+        if (store.detachUnknown(eventId, profileId) != 1) {
+            throw new ConflictException("candidate changed concurrently, retry");   // 잠금 아래서는 일어나지 않아야 한다
+        }
+        store.updateRepresentation(profileId, embedding, latestSnapshot(remaining), version);
+        store.markRebuild(profileId, version);
+
+        log.info("profile {} detached candidate {} v{} ({} left)", profileId, eventId, version, remaining.size());
+        events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.DETACHED));
+        return reload(profileId);
+    }
+
+    /**
      * 이름 변경. 정규화 뒤 지금 이름과 같으면 아무것도 바꾸지 않고 지금 상태를 돌려준다(중복 요청 계획 B2): version 을 올리면 엣지가
      * 변경분을 다시 받고, 카메라 profile version 이 바뀌어 그 카메라 이벤트 <b>전체</b>가 재렌더링 대상(6-3 C sweep)이 된다 — 연타
      * 한 번이 수천 건의 렌더링·비교를 부른다. 비교는 행 잠금 안에서 하므로 동시에 온 다른 이름 변경과 섞이지 않는다.
@@ -274,9 +320,17 @@ public class ProfileService {
                                               Map<ProfileStore.SuggestionRef, ProfileStore.SuggestionTarget> targets) {
         ProfileStore.SuggestionTarget target = hasSuggestion(u) ? targets.get(suggestionRef(u)) : null;
         CandidateResult.Suggestion suggestion = !hasSuggestion(u) || (target != null && target.deleted())
-                ? null : suggestionOf(u, target);
+                || detachedFromTarget(u, target) ? null : suggestionOf(u, target);
         return new CandidateResult(u.eventId(), u.cameraId(), u.localId(), u.detectedAt(),
                 linkOf(u.snapshotKey()), suggestion);
+    }
+
+    /**
+     * 사용자가 이 후보를 그 사람에서 뺐다(R2) → 같은 사람을 다시 권하지 않는다. 다른 후보·다른 사람을 가리키는 제안은 그대로.
+     * 제안이 통째로 null 인 이유는 삭제된 사람과 같다(점수만 남기면 대상 없는 "비슷함").
+     */
+    private static boolean detachedFromTarget(UnknownCandidate u, ProfileStore.SuggestionTarget target) {
+        return u.detachedFrom() != null && target != null && u.detachedFrom().equals(target.profileId());
     }
 
     /** 엣지가 비교 후보를 보냈는가 (점수 없음 = -1 은 "비교할 갤러리가 비어 있었음"). */

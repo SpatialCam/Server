@@ -9,6 +9,8 @@ package com.spatialcam.server.profile;
 public record ProfileChanged(String profileId, String cameraId, long version, Kind kind) {
 
     public enum Kind {
-        REGISTERED, RENAMED, ATTACHED, DELETED
+        REGISTERED, RENAMED, ATTACHED, DELETED,
+        /** 합쳐진 후보 하나를 뺐다(R2) — 그 후보는 다시 후보 목록에 나온다. */
+        DETACHED
     }
 }

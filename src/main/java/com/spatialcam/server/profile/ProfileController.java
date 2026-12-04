@@ -30,6 +30,7 @@ import lombok.RequiredArgsConstructor;
  *   POST   /api/profiles                      이름 등록 {name, unknownEventIds}      → 201
  *   PATCH  /api/profiles/{id}                 이름 변경 {name}
  *   POST   /api/profiles/{id}/unknowns        기존 사람에 Unknown 추가 {unknownEventIds}
+ *   DELETE /api/profiles/{id}/unknowns/{eventId}  합쳐진 후보 하나 빼기 → 다시 후보로 (마지막 하나·남은 벡터 없음 409)
  *   DELETE /api/profiles/{id}                 삭제(tombstone)                        → 204
  * </pre>
  */
@@ -82,6 +83,11 @@ public class ProfileController {
     @PostMapping("/{id}/unknowns")
     public ProfileView attach(Authentication auth, @PathVariable String id, @RequestBody AttachRequest req) {
         return ProfileView.from(profiles.attach(CurrentUser.id(auth), id, body(req).unknownEventIds()));
+    }
+
+    @DeleteMapping("/{id}/unknowns/{eventId}")
+    public ProfileView detach(Authentication auth, @PathVariable String id, @PathVariable String eventId) {
+        return ProfileView.from(profiles.detach(CurrentUser.id(auth), id, eventId));
     }
 
     @DeleteMapping("/{id}")

@@ -44,7 +44,7 @@ public class JdbcProfileStore implements ProfileStore {
     public List<UnknownCandidate> listUnassignedUnknowns(long ownerId, int limit) {
         return jdbc.sql("""
                         select event_id, camera_id, local_id, detected_at, snapshot_key,
-                               best_score, best_profile_id, profile_id
+                               best_score, best_profile_id, profile_id, detached_from
                         from unknowns
                         where profile_id is null and camera_id in %s
                         order by detected_at desc
@@ -64,7 +64,7 @@ public class JdbcProfileStore implements ProfileStore {
         // 소유 조건은 같은 문장의 서브쿼리 — 남의 Unknown 은 잠기지도 않고 결과에서 빠진다(서비스가 404).
         return jdbc.sql("""
                         select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
-                               best_score, best_profile_id, profile_id
+                               best_score, best_profile_id, profile_id, detached_from
                         from unknowns
                         where event_id in (:ids) and camera_id in %s
                         order by event_id
@@ -120,7 +120,7 @@ public class JdbcProfileStore implements ProfileStore {
     @Override
     public int assignUnknowns(Collection<String> eventIds, String profileId) {
         return jdbc.sql("""
-                        update unknowns set profile_id = :profile
+                        update unknowns set profile_id = :profile, detached_from = null
                         where event_id in (:ids) and profile_id is null
                         """)
                 .param("profile", profileId)
@@ -132,7 +132,7 @@ public class JdbcProfileStore implements ProfileStore {
     public List<UnknownCandidate> unknownsOf(String profileId) {
         return jdbc.sql("""
                         select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
-                               best_score, best_profile_id, profile_id
+                               best_score, best_profile_id, profile_id, detached_from
                         from unknowns
                         where profile_id = :profile
                         order by detected_at desc
@@ -140,6 +140,25 @@ public class JdbcProfileStore implements ProfileStore {
                 .param("profile", profileId)
                 .query((rs, n) -> candidate(rs, readReal(rs.getArray("embedding"))))
                 .list();
+    }
+
+    @Override
+    public int detachUnknown(String eventId, String profileId) {
+        return jdbc.sql("""
+                        update unknowns set profile_id = null, detached_from = :profile
+                        where event_id = :id and profile_id = :profile
+                        """)
+                .param("id", eventId)
+                .param("profile", profileId)
+                .update();
+    }
+
+    @Override
+    public void markRebuild(String profileId, long version) {
+        jdbc.sql("update profiles set rebuild_version = :version where profile_id = :id")
+                .param("version", version)
+                .param("id", profileId)
+                .update();
     }
 
     @Override
@@ -347,7 +366,8 @@ public class JdbcProfileStore implements ProfileStore {
                 embedding,
                 bestMissing ? -1f : best,
                 rs.getString("best_profile_id"),
-                rs.getString("profile_id"));
+                rs.getString("profile_id"),
+                rs.getString("detached_from"));
     }
 
     private static Profile profile(ResultSet rs) throws SQLException {

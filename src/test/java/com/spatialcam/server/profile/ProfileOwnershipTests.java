@@ -85,7 +85,8 @@ class ProfileOwnershipTests {
 
     @Test
     void othersProfileBehavesAsNonexistent() {
-        String profileA = register(alice, "엄마", seed(cameraA, "unknown-2"));
+        String alicesUnknown = seed(cameraA, "unknown-2");
+        String profileA = register(alice, "엄마", alicesUnknown);
         String bobsUnknown = seed(cameraB, "unknown-2");
 
         int rename = http.patch().uri("/api/profiles/" + profileA).header(HttpHeaders.AUTHORIZATION, "Bearer " + bob)
@@ -96,7 +97,10 @@ class ProfileOwnershipTests {
         int delete = http.delete().uri("/api/profiles/" + profileA).header(HttpHeaders.AUTHORIZATION, "Bearer " + bob)
                 .retrieve().toBodilessEntity().getStatusCode().value();
 
-        assertThat(List.of(rename, attach, delete)).containsOnly(404);
+        int detach = http.delete().uri("/api/profiles/" + profileA + "/unknowns/" + alicesUnknown)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + bob).retrieve().toBodilessEntity().getStatusCode().value();
+
+        assertThat(List.of(rename, attach, delete, detach)).containsOnly(404);
         // 아무것도 바뀌지 않았다: 이름·version 그대로, bob 의 Unknown 도 여전히 후보
         Map<String, Object> row = jdbc.sql("select name, version, deleted from profiles where profile_id = ?")
                 .param(profileA).query().singleRow();

@@ -37,11 +37,20 @@ public interface ProfileStore {
     void insertProfile(String profileId, String cameraId, String name,
                        float[] embedding, String snapshotKey, long version);
 
-    /** profile_id 가 비어 있는 것만 연결. @return 연결된 행 수 */
+    /** profile_id 가 비어 있는 것만 연결(전에 빼낸 표시 detached_from 은 지운다). @return 연결된 행 수 */
     int assignUnknowns(Collection<String> eventIds, String profileId);
 
     /** 프로필에 묶인 Unknown 들 (임베딩 포함, 최근 감지부터). */
     List<UnknownCandidate> unknownsOf(String profileId);
+
+    /**
+     * 합쳐진 후보 하나를 프로필에서 뺀다(R2): profile_id = null, detached_from = 그 프로필. 이 프로필에 묶여 있을 때만.
+     * @return 바뀐 행 수 (0 또는 1)
+     */
+    int detachUnknown(String eventId, String profileId);
+
+    /** 엣지가 이 프로필을 지웠다가 다시 만들어야 한다(동기화 Remove+Upsert 쌍, V19 rebuild_version). version 은 같은 변경의 것. */
+    void markRebuild(String profileId, long version);
 
     void updateName(String profileId, String name, long version);
 

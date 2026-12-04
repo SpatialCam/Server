@@ -431,6 +431,95 @@ class ProfileApiTests {
                 .body(Map.of("name", "x")).retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(404);
     }
 
+    // ---------------------------------------------------------------- 합쳐진 후보 빼기 (R2)
+
+    /**
+     * 뺀 후보는 다시 후보 목록에 나오고, 프로필은 남은 후보로 대표 벡터·사진을 다시 계산한다. version +1, 그 version 이 다시 만들기
+     * 표시(rebuild_version)가 된다 — 동기화가 엣지에 Remove+Upsert 쌍을 낸다. 얼굴 데이터는 지우지 않는다.
+     */
+    @Test
+    void detachingACandidateReturnsItToTheCandidateList() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String b = seedUnknown("unknown-9", randomBytes(200));
+        ResponseEntity<Map> created = post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, b)));
+        String id = (String) created.getBody().get("profileId");
+        float[] onlyA = unitEmbeddingOfUnknown(a);
+
+        ResponseEntity<Map> res = detach(id, b);
+
+        assertThat(res.getStatusCode().value()).as("%s", res.getBody()).isEqualTo(200);
+        assertThat((List<String>) res.getBody().get("localIds")).containsExactly("unknown-5");
+        assertThat(version(res)).isEqualTo(version(created) + 1);
+        assertThat(unknowns()).extracting(u -> u.get("eventId")).contains(b).doesNotContain(a);
+        float[] now = embeddingOf(id);
+        for (int i = 0; i < now.length; i++) {
+            assertThat(now[i]).isCloseTo(onlyA[i], within(1e-5f));
+        }
+        Map<String, Object> row = jdbc.sql("""
+                        select p.rebuild_version, p.snapshot_key, u.detached_from, u.embedding is not null as kept,
+                               u.snapshot_status
+                        from profiles p, unknowns u where p.profile_id = ? and u.event_id = ?""")
+                .param(id).param(b).query().singleRow();
+        assertThat(row).containsEntry("rebuild_version", version(res))
+                .containsEntry("snapshot_key", "snapshots/" + a + ".jpg")
+                .containsEntry("detached_from", id).containsEntry("kept", true)
+                .containsEntry("snapshot_status", "stored");
+    }
+
+    @Test
+    void detachRefusesTheLastCandidateAndUnlinkedOnes() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String other = seedUnknown("unknown-6", randomBytes(100));
+        String id = register("아빠", a);
+        String someoneElse = register("엄마", other);
+        long before = version(profileById(id));
+
+        assertThat(detach(id, a).getStatusCode().value()).isEqualTo(409);              // 마지막 후보 — 삭제로
+        assertThat(detach(id, other).getStatusCode().value()).isEqualTo(404);          // 다른 사람의 후보
+        assertThat(detach(id, "no-such-event").getStatusCode().value()).isEqualTo(404);
+        assertThat(detach("p-no-such", a).getStatusCode().value()).isEqualTo(404);
+        assertThat(version(profileById(id))).isEqualTo(before);                         // 아무것도 바뀌지 않음
+        assertThat(version(profileById(someoneElse))).isEqualTo(before + 1);
+        http.delete().uri("/api/profiles/" + id).retrieve().toBodilessEntity();
+        assertThat(detach(id, a).getStatusCode().value()).isEqualTo(404);               // 지워진 사람
+    }
+
+    /** 남은 후보로 엣지가 쓸 벡터를 못 만들면 409 — 다시 만들기 Upsert 에 벡터가 없으면 엣지에서 그 사람이 사라진다. */
+    @Test
+    void detachRefusesWhenTheRestHaveNoUsableVector() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String b = seedUnknown("unknown-9", randomBytes(100));
+        String id = (String) post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, b)))
+                .getBody().get("profileId");
+        jdbc.sql("update unknowns set embedding = null where event_id = ?").param(a).update();
+
+        assertThat(detach(id, b).getStatusCode().value()).isEqualTo(409);
+        assertThat(jdbc.sql("select profile_id from unknowns where event_id = ?").param(b).query(String.class).single())
+                .isEqualTo(id);
+    }
+
+    /**
+     * 뺀 후보에게는 방금 뺀 그 사람을 "혹시 이 사람?" 으로 다시 권하지 않는다. 같은 제안을 가진 다른 후보는 그대로 그 사람.
+     * 다른 사람에 붙였다가 빼도 그 표시는 마지막 사람 기준이다(붙일 때 지워진다).
+     */
+    @Test
+    void aDetachedCandidateIsNotSuggestedBackToThatPerson() {
+        String momsDetection = seedUnknown("unknown-3", randomBytes(100));
+        String mom = register("엄마", momsDetection);
+        String detached = seedCandidate(camera, "unknown-8", Instant.now(), "unknown-3", 0.71f);
+        String untouched = seedCandidate(camera, "unknown-9", Instant.now(), "unknown-3", 0.70f);
+        post("/api/profiles/" + mom + "/unknowns", Map.of("unknownEventIds", List.of(detached)));
+
+        assertThat(detach(mom, detached).getStatusCode().value()).isEqualTo(200);
+
+        assertThat(suggestionOrNull(detached)).isNull();
+        assertThat(suggestionOf(untouched)).containsEntry("profileId", mom);
+
+        register("아빠", detached);
+        assertThat(jdbc.sql("select detached_from is null from unknowns where event_id = ?").param(detached)
+                .query(Boolean.class).single()).isTrue();
+    }
+
     /** 6-3 A 검토 M1: 유니코드 공백(NBSP·U+2007·U+202F)뿐인 이름은 빈 이름 — 만들기·이름 변경 모두 400. */
     @Test
     void namesMadeOfUnicodeSpacesAreRejected() {
@@ -547,6 +636,32 @@ class ProfileApiTests {
                 .isNotNull()
                 .containsKey("version");
         return ((Number) res.getBody().get("version")).longValue();
+    }
+
+    private ResponseEntity<Map> detach(String profileId, String eventId) {
+        return http.delete().uri("/api/profiles/" + profileId + "/unknowns/" + eventId).retrieve().toEntity(Map.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Map> profileById(String profileId) {
+        Map<String, Object> p = profiles().stream().filter(x -> profileId.equals(x.get("profileId"))).findFirst()
+                .orElseThrow();
+        return ResponseEntity.ok(p);
+    }
+
+    /** 감지 하나의 임베딩을 단위벡터로 — 후보 하나만 남은 프로필의 대표 벡터(평균 방향)와 같아야 한다. */
+    private float[] unitEmbeddingOfUnknown(String eventId) {
+        Float[] boxed = jdbc.sql("select embedding from unknowns where event_id = ?").param(eventId)
+                .query((rs, n) -> (Float[]) rs.getArray(1).getArray()).single();
+        double sq = 0;
+        for (Float x : boxed) {
+            sq += (double) x * x;
+        }
+        float[] unit = new float[boxed.length];
+        for (int i = 0; i < boxed.length; i++) {
+            unit[i] = (float) (boxed[i] / Math.sqrt(sq));
+        }
+        return unit;
     }
 
     private float[] embeddingOf(String profileId) {

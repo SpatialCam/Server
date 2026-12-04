@@ -42,6 +42,6 @@ class EmbeddingsTests {
     }
 
     private static UnknownCandidate u(float... embedding) {
-        return new UnknownCandidate("e", "cam", "unknown-0", Instant.EPOCH, null, embedding, -1f, null, null);
+        return new UnknownCandidate("e", "cam", "unknown-0", Instant.EPOCH, null, embedding, -1f, null, null, null);
     }
 }
