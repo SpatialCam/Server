@@ -1,6 +1,7 @@
 package com.spatialcam.server.search;
 
 import java.io.InterruptedIOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -9,7 +10,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.core.JsonValue;
@@ -19,6 +26,7 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.OutputConfig;
 import com.anthropic.models.messages.StopReason;
 import com.anthropic.models.messages.TextBlock;
+import com.anthropic.models.messages.ThinkingConfigBetweenTools;
 import com.anthropic.models.messages.ThinkingConfigDisabled;
 
 import tools.jackson.databind.JsonNode;
@@ -33,59 +41,119 @@ import tools.jackson.databind.json.JsonMapper;
  *       영상·사진·얼굴·임베딩·이벤트 내용·카메라 id 는 보내지 않는다.</li>
  *   <li><b>받는 것</b>: 구조화 출력(output_config.format, JSON schema) — {@link ParsedQuery} 와 같은 모양 + peopleMode.
  *       검증(V1–V6)은 감싸는 Fallback 이 한다.</li>
- *   <li><b>실패</b>: SDK 재시도 0(클라이언트 설정), 요청 timeout 은 클라이언트에 건다. timeout 은 원인 사슬에 {@link TimeoutException}
- *       을 남겨 던진다(Fallback 이 TIMEOUT 으로 분류). 거절(refusal)·잘림(max_tokens)·JSON 아님 → 예외(ERROR).</li>
+ *   <li><b>실패</b>: SDK 재시도 0(클라이언트 설정). 전체 상한은 비동기 호출의 get(timeout) — 구간별 OkHttp timeout 만으로는 첫 연결
+ *       + 응답이 상한을 넘었다(실측 2.5 s / 1.5 s). timeout 은 원인 사슬에 {@link TimeoutException} 을 남겨 던진다(Fallback 이 TIMEOUT). 거절(refusal)·잘림(max_tokens)·JSON 아님 → 예외(ERROR).</li>
  *   <li>로그·예외 메시지에 질의·이름·응답 본문을 넣지 않는다(12절).</li>
  * </ul>
  */
 public class ClaudeQueryInterpreter implements QueryInterpreter {
 
+    private static final Logger log = LoggerFactory.getLogger(ClaudeQueryInterpreter.class);
+
     static final ZoneId KST = QueryParser.KST;
     static final long MAX_TOKENS = 2048;
 
-    /** 고정 지침(요청마다 같다 — 바뀌는 값은 사용자 메시지에). */
-    static final String SYSTEM = """
-            You turn one Korean home-camera search query into search conditions. Reply only with the JSON object the schema
-            describes.
-            - from/to: the date or time range the query names, as ISO-8601 with offset +09:00 (Korea time). from is inclusive,
-              to is exclusive. Relative words ("어제", "지난주", "최근") are relative to the given reference time. "최근" means
-              the last 7 days up to the reference time. null for both when the query names no date range.
-            - hoursKst: hours of the day (0-23, Korea time) the query names without a date ("밤", "아침", "3시쯤"), or null.
-              If both a single day and a single clock time are named, put the window into from/to instead and use null here.
-            - people: registered names the query mentions, copied exactly as they appear in the given list, in query order.
-              Match spelling variants and particles ("아들이랑" -> the listed name for 아들), but never return a name that is not
-              in the list. Empty list when none.
-            - peopleMode: "ALL" only when two or more people are named and the query asks for them together (함께, 같이, 둘이),
-              otherwise "ANY".
-            - text: what remains of the query after removing the time expressions, the names and their particles, and the
-              together words - the description of what happened, in Korean, unchanged in wording. Empty string when nothing
-              remains.
-            """;
+    /** few-shot 기준 시각·이름(예시 전용 — 실제 요청은 사용자 메시지의 값을 쓴다). */
+    static final Instant EXAMPLE_REFERENCE = Instant.parse("2026-11-25T12:00:00Z");   // 수 21:00 KST
+    static final List<String> EXAMPLE_NAMES = List.of("아빠", "아들");
+    /** 규칙 파서로 정답을 만드는 예시 — 시간대·시각 해석이 규칙과 같아지게(사용자 결정 12-04, 실측 b). */
+    static final List<String> RULE_EXAMPLES = List.of("오늘 저녁 넘어진 영상", "어제 오후 5시쯤 아빠", "오후 3시쯤 넘어진 사람",
+            "밤에 침대 근처에 있던 사람", "어제 밤 1시 아들", "아빠랑 아들 함께 있는 장면", "최근 아들이 머문 장면");
 
     private final AnthropicClient client;
     private final String model;
     private final OutputConfig.Effort effort;
+    private final Duration timeout;
+    private final String system;
     private final JsonMapper json = JsonMapper.builder().build();
 
-    public ClaudeQueryInterpreter(AnthropicClient client, String model, String effort) {
+    public ClaudeQueryInterpreter(AnthropicClient client, String model, String effort, Duration timeout,
+                                  QueryParser parser) {
         this.client = client;
         this.model = model;
         this.effort = OutputConfig.Effort.of(effort);
+        this.timeout = timeout;
+        this.system = system(parser);
+    }
+
+    /**
+     * 고정 지침(프로세스 동안 같다 — 바뀌는 값은 사용자 메시지에). 시간대 정의는 {@link QueryParser#PERIODS}, 예시의 정답은 규칙 파서의
+     * 실제 출력이라 규칙이 바뀌면 지침도 같이 바뀐다. 규칙이 못 읽는 표현(호칭 변형·"N분 전")만 손으로 쓴 예시.
+     */
+    String system(QueryParser parser) {
+        StringBuilder periods = new StringBuilder();
+        for (QueryParser.Period p : QueryParser.PERIODS) {
+            periods.append(periods.isEmpty() ? "" : ", ").append(p.word()).append(" = hours ").append(p.startHour())
+                    .append("-").append(p.endHour() - 1);
+        }
+        StringBuilder examples = new StringBuilder();
+        for (String q : RULE_EXAMPLES) {
+            example(examples, q, parser.parse(q, EXAMPLE_REFERENCE, EXAMPLE_NAMES));
+        }
+        example(examples, "아들내미 이동", new ParsedQuery(null, null, null, "이동", List.of("아들")));
+        example(examples, "10분 전 넘어진 사람", new ParsedQuery(EXAMPLE_REFERENCE.minusSeconds(600), EXAMPLE_REFERENCE,
+                null, "넘어진 사람", List.of()));
+        return """
+                You turn one Korean home-camera search query into search conditions. Reply only with the JSON object the schema
+                describes. Follow the examples exactly; they show the house rules.
+                - from/to: the date or time range the query names, as ISO-8601 with offset +09:00 (Korea time). from is inclusive,
+                  to is exclusive. Relative words ("어제", "지난주", "최근", "N분 전") are relative to the given reference time.
+                  "최근" means the last 7 days up to the reference time. null for both when the query names no date range.
+                - hoursKst: hours of the day (0-23, Korea time). Day-part words mean exactly: %s.
+                  A clock time "N시" or "N시쯤" means a two-hour window from N-1:00 to N+1:00; 오후/저녁/밤 before it mean PM
+                  ("밤 1시" is 1 AM of the next day). If the query names a single day and a single clock time, put that window into
+                  from/to and use null here; otherwise list the hours. Keep a day-part word as hoursKst even when a day is named
+                  ("오늘 저녁" = today's date range plus the 저녁 hours). null when the query names no hours.
+                - people: registered names the query mentions, copied exactly as they appear in the given list, in query order.
+                  Match spelling variants, nicknames and particles of a listed name ("아들내미", "아들이랑" -> 아들), but never return a
+                  name that is not in the list (a different word such as "아버지" for a listed "아빠" is not a match). Empty list
+                  when none.
+                - peopleMode: "ALL" only when two or more people are named and the query asks for them together (함께, 같이, 둘이),
+                  otherwise "ANY".
+                - text: what remains after removing the time expressions (including 쯤, 경, 반 and particles attached to them), the
+                  names with their particles, and the together words - the description of what happened, in Korean, wording
+                  unchanged. Empty string when nothing remains.
+
+                Examples (reference time %s, registered names %s):
+                %s""".formatted(periods, EXAMPLE_REFERENCE.atZone(KST).toOffsetDateTime(), EXAMPLE_NAMES, examples);
+    }
+
+    private void example(StringBuilder out, String query, ParsedQuery p) {
+        out.append("query: ").append(query).append("\nanswer: ").append(json.writeValueAsString(answer(p))).append("\n");
+    }
+
+    /** ParsedQuery → 스키마 모양(예시·시험용). */
+    static Map<String, Object> answer(ParsedQuery p) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("from", p.from() == null ? null : p.from().atZone(KST).toOffsetDateTime().toString());
+        m.put("to", p.to() == null ? null : p.to().atZone(KST).toOffsetDateTime().toString());
+        m.put("hoursKst", p.hoursKst() == null ? null : List.copyOf(p.hoursKst()));
+        m.put("people", p.people());
+        m.put("peopleMode", p.peopleMode().name());
+        m.put("text", p.text());
+        return m;
     }
 
     @Override
     public Interpretation interpret(QueryContext ctx) {
+        // 전체 상한은 여기서 건다: OkHttp 의 connect/read/write 는 구간마다라 첫 연결(TLS)+응답이 합쳐 timeout 을 넘을 수 있다(실측 2.5 s).
+        CompletableFuture<Message> call = client.async().messages().create(params(ctx));
         Message response;
         try {
-            response = client.messages().create(params(ctx));
-        } catch (RuntimeException e) {
-            if (Thread.currentThread().isInterrupted()) {
-                throw e;   // 요청 스레드 종료 신호 — 플래그는 그대로 둔다
-            }
-            if (timedOut(e)) {
+            response = call.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            call.cancel(true);
+            throw new IllegalStateException("query interpretation timed out", e);
+        } catch (InterruptedException e) {
+            call.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("query interpretation interrupted", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (timedOut(cause)) {
                 throw new IllegalStateException("query interpretation timed out", new TimeoutException());
             }
-            throw e;
+            throw cause instanceof RuntimeException r ? r : new IllegalStateException(cause.getClass().getSimpleName());
         }
         StopReason stop = response.stopReason().orElse(null);
         if (StopReason.REFUSAL.equals(stop) || StopReason.MAX_TOKENS.equals(stop)) {
@@ -98,24 +166,47 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
         return new Interpretation(parse(text), Interpretation.Source.LLM, null);
     }
 
+    /** 기동 직후 연결을 미리 연다(모델 목록 — 토큰 비용 없음). 실패는 무시한다(검색 경로와 무관). */
+    void warmUp() {
+        try {
+            client.async().models().list().whenComplete((page, error) -> log.info("search interpreter warm-up: {}",
+                    error == null ? "ok" : error.getClass().getSimpleName()));
+        } catch (RuntimeException e) {
+            log.info("search interpreter warm-up: {}", e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 모델별 thinking 끄기(검토 S-4, 실측 b): Haiku 5.5 는 disabled, Sonnet 5.5 는 disabled 가 400 이라 between_tools(effort ≤ high),
+     * Opus·Fable·Mythos 는 끌 수 없어 보내지 않는다(effort 로만 조절).
+     */
+    static void thinking(MessageCreateParams.Builder b, String model) {
+        if (model.startsWith("claude-opus") || model.startsWith("claude-fable") || model.startsWith("claude-mythos")) {
+            return;
+        }
+        if (model.startsWith("claude-sonnet-5-5")) {
+            b.thinking(ThinkingConfigBetweenTools.builder().build());
+            return;
+        }
+        b.thinking(ThinkingConfigDisabled.builder().build());
+    }
+
     MessageCreateParams params(QueryContext ctx) {
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("query", ctx.query());
         input.put("referenceTime", ctx.reference().atZone(KST).toOffsetDateTime().toString());
         input.put("registeredNames", ctx.names());
-        return MessageCreateParams.builder()
+        MessageCreateParams.Builder b = MessageCreateParams.builder()
                 .model(model)
                 .maxTokens(MAX_TOKENS)
-                .system(SYSTEM)
-                // Haiku 5.5 는 thinking 을 생략하면 adaptive — 생각 토큰이 1.5 s·max_tokens 를 먹는다. 짧은 추출이라 끈다(검토 S-4,
-                // effort ≤ high 에서 허용 — 설정 검증이 막지 않는 xhigh·max 와 함께 쓰면 API 가 400 → 규칙으로)
-                .thinking(ThinkingConfigDisabled.builder().build())
+                .system(system)
                 .outputConfig(OutputConfig.builder()
                         .effort(effort)
                         .format(JsonOutputFormat.builder().schema(schema()).build())
                         .build())
-                .addUserMessage(json.writeValueAsString(input))
-                .build();
+                .addUserMessage(json.writeValueAsString(input));
+        thinking(b, model);   // 짧은 추출이라 생각 토큰이 지연·max_tokens 를 먹지 않게
+        return b.build();
     }
 
     static JsonOutputFormat.Schema schema() {

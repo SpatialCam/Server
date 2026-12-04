@@ -15,6 +15,7 @@ import org.springframework.context.annotation.Primary;
 
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.client.okhttp.AnthropicOkHttpClient;
+import com.anthropic.core.Timeout;
 
 /**
  * 검색어 해석기 조립. 기본은 규칙 해석({@link RuleBasedQueryInterpreter}, 빈 하나 — 이 설정은 아무것도 만들지 않는다).
@@ -40,17 +41,22 @@ public class QueryInterpreterConfig {
     @Bean
     @Primary
     @ConditionalOnProperty(name = "spatialcam.search.interpreter", havingValue = "llm")
-    QueryInterpreter llmQueryInterpreter(RuleBasedQueryInterpreter rule,
+    QueryInterpreter llmQueryInterpreter(RuleBasedQueryInterpreter rule, QueryParser parser,
                                          @Value("${spatialcam.search.llm.api-key:}") String apiKey,
                                          @Value("${spatialcam.search.llm.base-url:}") String baseUrl,
                                          @Value("${spatialcam.search.llm.model:claude-haiku-5-5}") String model,
                                          @Value("${spatialcam.search.llm.effort:low}") String effort,
-                                         @Value("${spatialcam.search.llm.timeout:1500ms}") String timeout,
+                                         @Value("${spatialcam.search.llm.timeout:2000ms}") String timeout,
                                          @Value("${spatialcam.search.llm.max-concurrent:4}") int maxConcurrent,
-                                         @Value("${spatialcam.search.llm.per-user-per-minute:20}") int perUserPerMinute) {
+                                         @Value("${spatialcam.search.llm.per-user-per-minute:20}") int perUserPerMinute,
+                                         @Value("${spatialcam.search.llm.warm-up:true}") boolean warmUp) {
         // 문자열로 받아 직접 읽는다: "1500ms"·"2s"·"PT1.5S" — 변환 서비스가 없는 컨텍스트에서도 같게
-        return build(rule, apiKey, baseUrl, model, effort, DurationStyle.detectAndParse(timeout), maxConcurrent,
-                perUserPerMinute);
+        QueryInterpreter built = build(rule, parser, apiKey, baseUrl, model, effort, DurationStyle.detectAndParse(timeout),
+                maxConcurrent, perUserPerMinute);
+        if (warmUp && built instanceof FallbackQueryInterpreter f && f.primary() instanceof ClaudeQueryInterpreter c) {
+            c.warmUp();
+        }
+        return built;
     }
 
     static final Duration MAX_TIMEOUT = Duration.ofSeconds(5);
@@ -58,11 +64,11 @@ public class QueryInterpreterConfig {
 
     static QueryInterpreter build(RuleBasedQueryInterpreter rule, String apiKey, String baseUrl, String model,
                                   String effort, Duration timeout) {
-        return build(rule, apiKey, baseUrl, model, effort, timeout, 4, 20);
+        return build(rule, new QueryParser(), apiKey, baseUrl, model, effort, timeout, 4, 20);
     }
 
-    static QueryInterpreter build(RuleBasedQueryInterpreter rule, String apiKey, String baseUrl, String model,
-                                  String effort, Duration timeout, int maxConcurrent, int perUserPerMinute) {
+    static QueryInterpreter build(RuleBasedQueryInterpreter rule, QueryParser parser, String apiKey, String baseUrl,
+                                  String model, String effort, Duration timeout, int maxConcurrent, int perUserPerMinute) {
         if (timeout == null || timeout.isZero() || timeout.isNegative() || timeout.compareTo(MAX_TIMEOUT) > 0) {
             throw new IllegalArgumentException("spatialcam.search.llm.timeout must be > 0 and <= 5s: " + timeout);
         }
@@ -83,7 +89,8 @@ public class QueryInterpreterConfig {
         AnthropicOkHttpClient.Builder client = AnthropicOkHttpClient.builder()
                 .apiKey(apiKey)
                 .putHeader("x-api-key", apiKey)
-                .timeout(timeout)
+                // 구간별(connect/read/write)과 OkHttp callTimeout 을 모두 상한으로 — 전체 상한은 해석기의 get(timeout) 이 지킨다
+                .timeout(Timeout.builder().connect(timeout).read(timeout).write(timeout).request(timeout).build())
                 .maxRetries(0);
         if (baseUrl != null && !baseUrl.isBlank()) {
             client.baseUrl(baseUrl);   // 시험용 mock 서버
@@ -91,7 +98,7 @@ public class QueryInterpreterConfig {
         AnthropicClient built = client.build();
         log.info("search interpreter: llm (model={}, effort={}, timeout={}ms, concurrent={}, perUserPerMinute={}) with rule-based fallback",
                 model, effort, timeout.toMillis(), maxConcurrent, perUserPerMinute);
-        return new FallbackQueryInterpreter(new ClaudeQueryInterpreter(built, model, effort), rule,
+        return new FallbackQueryInterpreter(new ClaudeQueryInterpreter(built, model, effort, timeout, parser), rule,
                 new InterpretationValidator(), limiter);
     }
 }

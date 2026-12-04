@@ -158,13 +158,13 @@ public class QueryParser {
         rule("자정", (m, today) -> clock(24));   // = 밤 12시 (그날이 끝나는 0시)
         // ---- 시간대
         rule("한밤중", (m, today) -> Optional.of(new Hit.Hours(range(0, 3), 24, 27)));   // 날짜와 함께면 다음날 0–3시
-        rule("새벽", (m, today) -> hours(0, 6));
-        rule("아침" + NOT_A_MEAL, (m, today) -> hours(6, 10));
-        rule("오전", (m, today) -> hours(0, 12));
-        rule("점심" + NOT_A_MEAL, (m, today) -> hours(11, 14));
-        rule("오후", (m, today) -> hours(12, 18));
-        rule("저녁" + NOT_A_MEAL, (m, today) -> hours(18, 22));
-        rule("밤(?![색나송톨])", (m, today) -> hours(20, 24));   // 밤색·밤나무·밤송이·밤톨은 시간이 아니다
+        rule("새벽", (m, today) -> hours(period("새벽")));
+        rule("아침" + NOT_A_MEAL, (m, today) -> hours(period("아침")));
+        rule("오전", (m, today) -> hours(period("오전")));
+        rule("점심" + NOT_A_MEAL, (m, today) -> hours(period("점심")));
+        rule("오후", (m, today) -> hours(period("오후")));
+        rule("저녁" + NOT_A_MEAL, (m, today) -> hours(period("저녁")));
+        rule("밤(?![색나송톨])", (m, today) -> hours(period("밤")));   // 밤색·밤나무·밤송이·밤톨은 시간이 아니다
     }
 
     /** 운영 경로: 주입된 시계(현재 시각) 기준. */
@@ -435,6 +435,25 @@ public class QueryParser {
     /** [startHour, endHour) 의 시 목록 — 날짜와 함께여도 목록(곱)으로 쓴다. */
     private static Optional<Hit> hours(int startHour, int endHour) {
         return Optional.of(new Hit.Hours(range(startHour, endHour), null, null));
+    }
+
+    private static Optional<Hit> hours(Period p) {
+        return hours(p.startHour(), p.endHour());
+    }
+
+    /**
+     * 시간대 단어의 시 범위 [startHour, endHour) — 규칙과 LLM 지침({@link ClaudeQueryInterpreter})이 같은 표를 쓴다(두 경로가 어긋나지
+     * 않게, 사용자 결정 12-04). 한밤중(날짜와 함께면 다음날 0–3시)은 창이 따로 있어 여기 없다.
+     */
+    public record Period(String word, int startHour, int endHour) {
+    }
+
+    public static final List<Period> PERIODS = List.of(new Period("새벽", 0, 6), new Period("아침", 6, 10),
+            new Period("오전", 0, 12), new Period("점심", 11, 14), new Period("오후", 12, 18), new Period("저녁", 18, 22),
+            new Period("밤", 20, 24));
+
+    static Period period(String word) {
+        return PERIODS.stream().filter(p -> p.word().equals(word)).findFirst().orElseThrow();
     }
 
     /** 정해진 시각 하나. c 는 그날 0시 기준 시(24 이상 = 다음날 — 밤 12시는 24, 밤 1시는 25). */

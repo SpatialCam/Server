@@ -38,6 +38,8 @@ class ClaudeQueryInterpreterTests {
     private volatile int status = 200;
     private volatile String reply;
     private volatile long delayMs;
+    /** > 0 이면 헤더를 바로 보내고 본문을 이 간격(ms)으로 한 바이트씩 — 구간별 read timeout 은 안 걸리고 전체 상한만 걸린다. */
+    private volatile long trickleMs;
     private HttpServer server;
 
     @BeforeEach
@@ -56,12 +58,24 @@ class ClaudeQueryInterpreterTests {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            byte[] body = reply.getBytes(StandardCharsets.UTF_8);
+            byte[] body = (ex.getRequestURI().getPath().startsWith("/v1/models")
+                    ? "{\"data\":[],\"has_more\":false,\"first_id\":null,\"last_id\":null}" : reply)
+                    .getBytes(StandardCharsets.UTF_8);
             ex.getResponseHeaders().add("content-type", "application/json");
             try {
                 ex.sendResponseHeaders(status, body.length);
                 try (OutputStream out = ex.getResponseBody()) {
-                    out.write(body);
+                    if (trickleMs > 0) {
+                        for (byte x : body) {
+                            out.write(x);
+                            out.flush();
+                            Thread.sleep(trickleMs);
+                        }
+                    } else {
+                        out.write(body);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
             } catch (IOException ignored) {
                 // 클라이언트가 timeout 으로 끊음
@@ -198,6 +212,72 @@ class ClaudeQueryInterpreterTests {
         Interpretation result = interpreter().interpret(ctx("할머니가 넘어진 영상"));
 
         assertThat(result.label()).isEqualTo("fallback(invalid)");
+    }
+
+    /**
+     * 전체 상한(실측 b: 첫 요청 2.5 s 가 1.5 s 에서 안 잘림): 헤더는 바로 오고 본문이 조금씩 오면 구간별 read timeout 은 걸리지 않는다
+     * — 해석기의 전체 상한이 자른다.
+     */
+    @Test
+    void theOverallDeadlineHoldsEvenWhenBytesKeepArriving() {
+        answer("{\"from\":null,\"to\":null,\"hoursKst\":null,\"people\":[],\"peopleMode\":\"ANY\",\"text\":\"x\"}");
+        trickleMs = 20;   // 본문 수백 바이트 → 수 초
+
+        long started = System.nanoTime();
+        Interpretation result = interpreter(Duration.ofMillis(400)).interpret(ctx("엄마"));
+        long tookMs = (System.nanoTime() - started) / 1_000_000;
+
+        assertThat(result.label()).isEqualTo("fallback(timeout)");
+        assertThat(tookMs).isLessThan(1500);
+    }
+
+    /** 지침의 시간대 정의·예시는 규칙 파서에서 온다 — 두 경로가 같은 "저녁"·"밤"·"N시쯤" 을 쓴다. */
+    @Test
+    void theInstructionsCarryTheRuleParsersDayPartsAndExamples() {
+        answer("{\"from\":null,\"to\":null,\"hoursKst\":null,\"people\":[],\"peopleMode\":\"ANY\",\"text\":\"x\"}");
+        interpreter().interpret(ctx("엄마"));
+        String system = json.readTree(requests.get(0).split(" ", 3)[2]).get("system").asString();
+
+        for (QueryParser.Period p : QueryParser.PERIODS) {
+            assertThat(system).contains(p.word() + " = hours " + p.startHour() + "-" + (p.endHour() - 1));
+        }
+        QueryParser parser = new QueryParser();
+        for (String q : ClaudeQueryInterpreter.RULE_EXAMPLES) {
+            ParsedQuery expected = parser.parse(q, ClaudeQueryInterpreter.EXAMPLE_REFERENCE, ClaudeQueryInterpreter.EXAMPLE_NAMES);
+            assertThat(system).contains("query: " + q + "\nanswer: "
+                    + json.writeValueAsString(ClaudeQueryInterpreter.answer(expected)));
+        }
+        assertThat(system).contains("\"hoursKst\":[18,19,20,21]");                  // 오늘 저녁 = 저녁 시간대 유지
+        assertThat(system).contains("query: 어제 오후 5시쯤 아빠\nanswer: {\"from\":\"2026-11-24T16:00+09:00\",\"to\":\"2026-11-24T18:00+09:00\"");
+    }
+
+    /** 모델별 thinking 끄기: Haiku disabled, Sonnet 5.5 between_tools(disabled 는 400), Opus 는 보내지 않음. */
+    @Test
+    void thinkingIsTurnedOffTheWayEachModelAccepts() {
+        answer("{\"from\":null,\"to\":null,\"hoursKst\":null,\"people\":[],\"peopleMode\":\"ANY\",\"text\":\"x\"}");
+        for (String model : List.of("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")) {
+            QueryInterpreterConfig.build(rule, FAKE_KEY, "http://127.0.0.1:" + server.getAddress().getPort(), model, "low",
+                    Duration.ofSeconds(5)).interpret(ctx("엄마"));
+        }
+        List<JsonNode> bodies = requests.stream().map(r -> json.readTree(r.split(" ", 3)[2])).toList();
+        assertThat(bodies.get(0).get("thinking").get("type").asString()).isEqualTo("disabled");
+        assertThat(bodies.get(1).get("thinking").get("type").asString()).isEqualTo("between_tools");
+        assertThat(bodies.get(2).has("thinking")).isFalse();
+        assertThat(bodies).allSatisfy(b -> assertThat(b.get("output_config").get("effort").asString()).isEqualTo("low"));
+    }
+
+    /** warm-up: 모델 목록 GET 1회(토큰 비용 없음), 실패해도 예외 없음. */
+    @Test
+    void warmUpOpensTheConnectionWithAModelListAndIgnoresFailure() throws Exception {
+        FallbackQueryInterpreter f = (FallbackQueryInterpreter) interpreter();
+        ((ClaudeQueryInterpreter) f.primary()).warmUp();
+        for (int i = 0; i < 50 && requests.isEmpty(); i++) {
+            Thread.sleep(20);
+        }
+        assertThat(requests).anySatisfy(r -> assertThat(r).startsWith("/v1/models "));
+
+        server.stop(0);
+        ((ClaudeQueryInterpreter) f.primary()).warmUp();   // 서버 없음 — 던지지 않는다
     }
 
     @Test

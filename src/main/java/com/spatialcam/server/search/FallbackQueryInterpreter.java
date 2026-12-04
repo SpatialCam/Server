@@ -164,6 +164,10 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
         return false;
     }
 
+    QueryInterpreter primary() {
+        return primary;
+    }
+
     /** 연속 fallback 수(테스트·관찰용). */
     int consecutiveFallbacks() {
         return failures.get();
