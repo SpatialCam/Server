@@ -3,6 +3,7 @@ package com.spatialcam.server.profile;
 import java.sql.Array;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -30,6 +31,13 @@ import lombok.RequiredArgsConstructor;
  * 전체 모드의 둘째 페이지부터는 엣지가 받은 version 으로 묻는다 → 변경분 모드가 이어 준다. 그 사이 바뀐 프로필은 새 version 을
  * 받으므로 둘째 페이지 이후에 나오고, 지워진 프로필은 Remove 로 나온다 — 빠지는 행이 없다.
  *
+ * <p><b>다시 만들기 쌍</b>(R2 — 사용자가 합쳐진 후보를 뺌, V19 {@code rebuild_version}): 변경분 모드에서 {@code rebuild_version > since}
+ * 인 살아 있는 프로필은 같은 version 으로 Remove 다음 Upsert 두 건을 낸다. 엣지 갤러리는 합칠 때 후보 벡터를 프로필 안으로 옮겨
+ * 출처를 모르므로 뺀 후보의 벡터만 떼어 낼 수 없고, 같은 id 에 Upsert 만 보내면 이름만 바꾼다(엣지 profile_sync_apply 적용 순서 1)
+ * → 지우고 남은 후보로 새로 만들게 한다. 엣지는 한 응답의 변경을 순서대로 적용하고, 배치 뒤 지운 id 로 인식 중이던 트랙을 다시
+ * 해석한다. 전체 모드(since = 0·reset)에서는 내지 않는다: 처음 받는 엣지에는 지울 것이 없고, reset 은 서버 DB 초기화라 이 기록도
+ * 함께 없다. 둘이 같은 version 이라 아래 페이지 경계 규칙이 한 페이지에 함께 싣는다(상한을 한 건 넘을 수 있다).
+ *
  * <p>페이지 경계: version 은 카메라 안에서 변경마다 하나라 행끼리 겹치지 않지만, 겹치더라도 같은 version 의 행을 두 페이지로 가르지
  * 않는다(가르면 다음 페이지가 "version 초과" 로 묻기 때문에 남은 행이 영영 빠진다). 경계 version 의 행은 상한을 넘겨도 모두 싣는다.
  */
@@ -53,7 +61,7 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
 
     /** 대상 행(모드별 조건 %s) — 경계 version(:cutoff) 이하 전부. */
     private static final String ROWS = """
-            select p.profile_id, p.version, p.deleted, p.name, p.embedding,
+            select p.profile_id, p.version, p.deleted, p.name, p.embedding, p.rebuild_version,
                    case when p.deleted then '{}'::text[] else %s end as merged_from
             from profiles p
             where p.camera_id = :camera and p.version > :since and p.version <= :cutoff
@@ -98,12 +106,19 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
                 .query(Long.class)
                 .optional()
                 .orElse(Long.MAX_VALUE);
-        List<Change> rows = jdbc.sql(ROWS.formatted(filter))
+        List<Change> rows = new ArrayList<>();
+        jdbc.sql(ROWS.formatted(filter))
                 .param("camera", cameraId)
                 .param("since", from)
                 .param("cutoff", cutoff)
-                .query((rs, n) -> change(rs))
-                .list();
+                .query(rs -> {
+                    Change c = change(rs);
+                    long rebuild = rs.getLong("rebuild_version");
+                    if (!full && !c.deleted() && !rs.wasNull() && rebuild > since) {
+                        rows.add(rebuildRemove(c));   // 다시 만들기 쌍(클래스 설명) — 같은 version, Remove 먼저
+                    }
+                    rows.add(c);
+                });
         boolean hasMore = cutoff != Long.MAX_VALUE && jdbc.sql(MORE.formatted(filter))
                 .param("camera", cameraId)
                 .param("cutoff", cutoff)
@@ -120,6 +135,11 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
             version = Math.max(since, last);         // 변경이 없으면 since 그대로 (proto 계약)
         }
         return new Page(rows, version, hasMore, reset);
+    }
+
+    /** 다시 만들기 쌍의 앞쪽: 같은 프로필·같은 version 의 Remove. 엣지는 응답 순서대로 적용한다. */
+    private static Change rebuildRemove(Change upsert) {
+        return new Change(upsert.version(), upsert.profileId(), true, null, List.of(), new float[0]);
     }
 
     private static Change change(ResultSet rs) throws SQLException {

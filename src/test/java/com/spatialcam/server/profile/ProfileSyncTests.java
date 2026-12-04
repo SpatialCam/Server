@@ -228,6 +228,88 @@ class ProfileSyncTests {
         assertThat(upserted(drain(0, 1))).containsExactlyInAnyOrder(a, b, c);
     }
 
+    // ---------------------------------------------------------------- 다시 만들기 쌍 (R2, V19 rebuild_version)
+
+    /**
+     * 후보를 뺀 프로필(rebuild_version 이 since 보다 큼)은 같은 version 으로 Remove 다음 Upsert — 엣지가 지우고 남은 후보로 새로 만든다.
+     * 뺀 뒤에 이름이 또 바뀌어(version 이 더 커져도) 아직 다시 만들지 않은 엣지에는 쌍이 간다.
+     */
+    @Test
+    void aRebuiltProfileComesAsRemoveThenUpsertAtOneVersion() {
+        String plain = profile("엄마", 2, false, unit(1));
+        String rebuilt = profile("아빠", 4, false, unit(2));
+        rebuild(rebuilt, 3);
+        version(4);
+
+        ProfileChangesResponse r = ask(1, 0);
+
+        assertThat(r.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(2L, 4L, 4L);
+        assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(plain);
+        assertThat(r.getChanges(1).hasRemove()).isTrue();
+        assertThat(r.getChanges(1).getRemove().getProfileId()).isEqualTo(rebuilt);
+        assertThat(r.getChanges(2).getUpsert().getProfileId()).isEqualTo(rebuilt);
+        assertThat(r.getChanges(2).getUpsert().getEmbeddingCount()).isEqualTo(512);
+        assertThat(applied(List.of(r))).containsExactly(plain, rebuilt);
+        assertThat(r.getVersion()).isEqualTo(4);
+    }
+
+    /** 이미 다시 만든 엣지(since ≥ rebuild_version)에는 평소처럼 Upsert 만 — 다시 만들 때마다 엣지가 쌓은 관측을 잃으므로. */
+    @Test
+    void anEdgePastTheRebuildGetsOnlyTheUpsert() {
+        String rebuilt = profile("아빠", 5, false, unit(2));
+        rebuild(rebuilt, 3);
+        version(5);
+
+        ProfileChangesResponse r = ask(3, 0);
+
+        assertThat(r.getChangesList()).hasSize(1);
+        assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(rebuilt);
+    }
+
+    /** 전체 모드(since = 0, reset)에서는 쌍을 내지 않는다: 처음 받는 엣지에는 지울 것이 없고, reset 은 이 기록도 없는 서버 DB 초기화다. */
+    @Test
+    void theWholeStateNeverCarriesRebuildPairs() {
+        String rebuilt = profile("아빠", 4, false, unit(2));
+        rebuild(rebuilt, 3);
+        version(4);
+
+        assertThat(ask(0, 0).getChangesList()).hasSize(1).allMatch(ProfileChange::hasUpsert);
+        ProfileChangesResponse reset = ask(9, 0);
+        assertThat(reset.getReset()).isTrue();
+        assertThat(reset.getChangesList()).hasSize(1).allMatch(ProfileChange::hasUpsert);
+    }
+
+    /** 지워진 프로필은 rebuild_version 이 남아 있어도 Remove 하나뿐. */
+    @Test
+    void aDeletedProfileIsASingleRemoveEvenAfterARebuild() {
+        String gone = profile("아빠", 4, false, unit(2));
+        rebuild(gone, 3);
+        update(gone, null, 5, true);
+        version(5);
+
+        ProfileChangesResponse r = ask(1, 0);
+
+        assertThat(r.getChangesList()).hasSize(1);
+        assertThat(r.getChanges(0).getRemove().getProfileId()).isEqualTo(gone);
+    }
+
+    /** 쌍은 같은 version 이라 페이지 경계에서 갈리지 않는다 — 상한 1 이어도 두 건이 함께, 다음 페이지가 이어진다. */
+    @Test
+    void aRebuildPairIsNeverSplitAcrossPages() {
+        String rebuilt = profile("아빠", 2, false, unit(2));
+        rebuild(rebuilt, 2);
+        String later = profile("엄마", 3, false, unit(1));
+        version(3);
+
+        ProfileChangesResponse first = ask(1, 1);
+        assertThat(first.getChangesList()).hasSize(2);
+        assertThat(first.getChanges(0).hasRemove()).isTrue();
+        assertThat(first.getChanges(1).getUpsert().getProfileId()).isEqualTo(rebuilt);
+        assertThat(first.getHasMore()).isTrue();
+        assertThat(first.getVersion()).isEqualTo(2);
+        assertThat(applied(drain(1, 1))).containsExactly(rebuilt, later);
+    }
+
     // ---------------------------------------------------------------- 내용
 
     /**
@@ -387,6 +469,11 @@ class ProfileSyncTests {
         jdbc.sql("update profiles set name = :name, version = :version, deleted = :deleted where profile_id = :id")
                 .param("name", name, Types.VARCHAR).param("version", version).param("deleted", deleted)
                 .param("id", profileId).update();
+    }
+
+    private void rebuild(String profileId, long rebuildVersion) {
+        jdbc.sql("update profiles set rebuild_version = :v where profile_id = :id")
+                .param("v", rebuildVersion).param("id", profileId).update();
     }
 
     private void version(long v) {
