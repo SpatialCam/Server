@@ -92,6 +92,7 @@ public interface EventFeedStore {
     record FeedRow(String eventId, String cameraId, int type, int classId, Instant occurredAt,
                    String localId, String personName,
                    String clipKey, String clipContentType, Instant clipStartTime, Instant clipEndTime,
-                   Instant clipEventTime, String keyframeKey, String snapshotKey, boolean unread, String phase) {
+                   Instant clipEventTime, String keyframeKey, String snapshotKey, boolean unread, String phase,
+                   Double dwellSec) {
     }
 }

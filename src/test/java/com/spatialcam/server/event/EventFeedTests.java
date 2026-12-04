@@ -390,6 +390,34 @@ class EventFeedTests {
                 .containsEntry("playFromSec", null);       // 35 s ≥ 클립 30 s
     }
 
+    /**
+     * 체류 단계·머문 시간(12-04, 대시보드 "자리 떠남 · N분 머묾"): LOITERING 만 phase(STARTED/ENDED — 숫자 저장·UNSPECIFIED·없음은
+     * 렌더러와 같은 해석)와 dwellSec(payload dwell_sec). 다른 종류는 둘 다 null.
+     */
+    @Test
+    void loiteringCarriesPhaseAndDwellOthersNull() {
+        String ended = event(cameraA, LOITERING, base, "배회 끝", null);
+        String endedNumeric = event(cameraA, LOITERING, base.minusSeconds(1), "배회 끝", null);
+        String started = event(cameraA, LOITERING, base.minusSeconds(2), "배회", null);
+        String unknownPhase = event(cameraA, LOITERING, base.minusSeconds(3), "배회", null);
+        String fall = event(cameraA, FALL, base.minusSeconds(4), "넘어짐", null);
+        payload(ended, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"dwell_sec\":192.5}");
+        payload(endedNumeric, "{\"phase\":2,\"dwell_sec\":30}");
+        payload(started, "{\"phase\":\"LOITERING_PHASE_STARTED\",\"dwell_sec\":3}");
+        payload(unknownPhase, "{\"phase\":\"LOITERING_PHASE_UNSPECIFIED\"}");
+        payload(fall, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"dwell_sec\":9}");
+
+        assertThat(itemOf(alice, ended)).containsEntry("phase", "ENDED").containsEntry("dwellSec", 192.5);
+        assertThat(itemOf(alice, endedNumeric)).containsEntry("phase", "ENDED").containsEntry("dwellSec", 30.0);
+        assertThat(itemOf(alice, started)).containsEntry("phase", "STARTED").containsEntry("dwellSec", 3.0);
+        assertThat(itemOf(alice, unknownPhase)).containsEntry("phase", "STARTED").containsEntry("dwellSec", null);
+        assertThat(itemOf(alice, fall)).containsEntry("phase", null).containsEntry("dwellSec", null);
+    }
+
+    private void payload(String eventId, String json) {
+        jdbc.sql("update events set payload = cast(? as jsonb) where event_id = ?").params(json, eventId).update();
+    }
+
     @SuppressWarnings("unchecked")
     private double playFrom(String eventId) {
         return ((Number) ((Map<String, Object>) itemOf(alice, eventId).get("clip")).get("playFromSec")).doubleValue();

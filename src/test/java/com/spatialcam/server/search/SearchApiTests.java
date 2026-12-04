@@ -534,6 +534,8 @@ class SearchApiTests {
         Map<String, Object> body = search(alice, Map.of("query", "엄마")).getBody();
         assertThat(body).containsEntry("noMatch", false);
         assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactly(newer, older);
+        assertThat((List<Map<String, Object>>) body.get("items")).allSatisfy(i ->          // EventView 필드 그대로(12-04)
+                assertThat(i).containsEntry("phase", null).containsEntry("dwellSec", null));
 
         List<Map<String, Object>> yesterday = (List<Map<String, Object>>) search(alice,
                 Map.of("query", "어제 저녁 엄마", "referenceTime", REF)).getBody().get("items");

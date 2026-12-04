@@ -54,7 +54,7 @@ class EventFeedDescriptionTests {
         EventFeedStore store = mock(EventFeedStore.class);
         when(store.recent(anyLong(), any(), anyInt())).thenReturn(List.of(new EventFeedStore.FeedRow("clip", "cam-1", 2, 0,
                 at, null, null, "clips/clip.mp4", "video/mp4", at.minusSeconds(5), null, at, "keyframes/clip.jpg",
-                "snap/clip.jpg", false, null)));
+                "snap/clip.jpg", false, null, null)));
         when(store.companions(anyLong(), any())).thenReturn(Map.of());
         RenderInputStore inputs = mock(RenderInputStore.class);
         when(inputs.loadAll(any())).thenReturn(Map.of("clip", input("clip")));
@@ -75,7 +75,7 @@ class EventFeedDescriptionTests {
     }
 
     private static EventFeedStore.FeedRow row(String id, Instant at) {
-        return new EventFeedStore.FeedRow(id, "cam-1", 2, 0, at, null, null, null, null, null, null, null, null, null, false, null);
+        return new EventFeedStore.FeedRow(id, "cam-1", 2, 0, at, null, null, null, null, null, null, null, null, null, false, null, null);
     }
 
     private static RenderInput input(String id) {

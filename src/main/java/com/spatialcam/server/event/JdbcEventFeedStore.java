@@ -54,7 +54,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
                    %1$s as local_id,
                    who.name as person_name,
                    c.object_key, c.content_type, c.start_time, c.end_time, c.event_time, c.keyframe_key,
-                   e.payload ->> 'phase' as phase,
+                   e.payload ->> 'phase' as phase, e.payload ->> 'dwell_sec' as dwell_sec,
                    u.snapshot_key,
                    (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread
             from events e
@@ -145,6 +145,19 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 .param("limit", eventIds.size()));
     }
 
+    /** payload dwell_sec(JSON 숫자 → 문자열). 없거나 숫자가 아니면 null. */
+    static Double dwellSec(String value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            double d = Double.parseDouble(value);
+            return Double.isFinite(d) ? d : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     private List<FeedRow> rows(JdbcClient.StatementSpec sql) {
         return sql.query((rs, n) -> new FeedRow(
                         rs.getString("event_id"),
@@ -162,7 +175,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("keyframe_key"),
                         rs.getString("snapshot_key"),
                         rs.getBoolean("unread"),
-                        rs.getString("phase")))
+                        rs.getString("phase"),
+                        dwellSec(rs.getString("dwell_sec"))))
                 .list();
     }
 

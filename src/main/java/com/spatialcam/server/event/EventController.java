@@ -64,10 +64,12 @@ public class EventController {
      * @param snapshotUrl UNKNOWN_DETECTED 의 사람 사진 링크(시간 제한 — 만료되면 목록을 다시 받는다). 업로드 전·없음·다른 종류면 null
      * @param unread     아직 확인하지 않은 이벤트
      * @param companions 장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없거나 구 엣지면 빈 배열 — null 은 아니다
+     * @param phase      LOITERING 만 "STARTED" | "ENDED"(UNSPECIFIED·모르는 값은 STARTED), 다른 종류 null. 필드 추가만(12-04)
+     * @param dwellSec   LOITERING 의 머문 시간(초, 엣지 dwell_sec), 없거나 다른 종류 null — 체류 끝의 "N분 머묾" 표시용
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, int classId, Instant occurredAt,
                             String description, String localId, String personName, ClipView clip, String snapshotUrl,
-                            boolean unread, List<CompanionView> companions) {
+                            boolean unread, List<CompanionView> companions, String phase, Double dwellSec) {
 
         public static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
@@ -77,7 +79,8 @@ public class EventController {
                             c.playFromSec()),
                     e.snapshotUrl(), e.unread(),
                     e.companions().stream().map(m -> new CompanionView(m.classId(), m.localId(), m.profileId(),
-                            m.personName())).toList());
+                            m.personName())).toList(),
+                    e.phase(), e.dwellSec());
         }
     }
 

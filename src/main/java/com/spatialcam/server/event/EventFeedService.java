@@ -199,7 +199,13 @@ public class EventFeedService {
                 description, r.localId(), r.personName(), clip,
                 link(r.snapshotKey()), r.unread(),
                 companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
-                        c.personName())).toList());
+                        c.personName())).toList(),
+                loitering(r.type()) ? com.spatialcam.server.search.JdbcRenderInputStore.phase(r.phase()).name() : null,
+                loitering(r.type()) ? r.dwellSec() : null);
+    }
+
+    private static boolean loitering(int type) {
+        return type == EventType.EVENT_TYPE_LOITERING.getNumber();
     }
 
     /**
@@ -241,10 +247,13 @@ public class EventFeedService {
      *                    프로필을 지우면 그 사람의 감지 사진은 지워지고(DetectionEraser) 그 사람의 UNKNOWN_DETECTED 항목도 피드에서 빠진다
      * @param unread      읽음 지점 이후에 서버가 받은 이벤트
      * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
+     * @param phase       LOITERING 만 "STARTED" / "ENDED"(문장 렌더러와 같은 해석 — 모르는 값·UNSPECIFIED 는 STARTED), 다른 종류 null
+     * @param dwellSec    LOITERING 의 머문 시간(payload dwell_sec, 초), 없거나 다른 종류면 null
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, int classId,
                               Instant occurredAt, String description, String localId, String personName, Clip clip,
-                              String snapshotUrl, boolean unread, List<Companion> companions) {
+                              String snapshotUrl, boolean unread, List<Companion> companions, String phase,
+                              Double dwellSec) {
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
         /** @param playFromSec 재생 시작 위치(클립 시작으로부터 초, {@link ClipPlayStart}). 클립 길이 이상이면 null */
