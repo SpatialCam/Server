@@ -281,6 +281,28 @@ class ClaudeQueryInterpreterTests {
         ((ClaudeQueryInterpreter) f.primary()).warmUp();   // 서버 없음 — 던지지 않는다
     }
 
+    /** keep-alive: 주기마다 모델 목록 GET, 닫으면 멈춘다(주기는 시험용으로 짧게 — 운영 범위 검사는 설정 시험). */
+    @Test
+    void keepAlivePingsTheModelListUntilClosed() throws Exception {
+        FallbackQueryInterpreter f = (FallbackQueryInterpreter) interpreter();
+        InterpreterKeepAlive keepAlive = new InterpreterKeepAlive((ClaudeQueryInterpreter) f.primary(), Duration.ofMillis(50));
+        for (int i = 0; i < 100 && models() < 3; i++) {
+            Thread.sleep(20);
+        }
+        keepAlive.close();
+        Thread.sleep(150);
+        long after = models();
+        Thread.sleep(300);
+
+        assertThat(after).isGreaterThanOrEqualTo(3);
+        assertThat(models()).isEqualTo(after);   // 닫은 뒤 더 없음
+        assertThat(requests).noneMatch(r -> r.startsWith("/v1/messages"));   // 토큰 드는 호출 없음
+    }
+
+    private long models() {
+        return requests.stream().filter(r -> r.startsWith("/v1/models")).count();
+    }
+
     @Test
     void withoutAnApiKeyTheRuleInterpreterIsUsedAndNothingIsSent() {
         QueryInterpreter built = QueryInterpreterConfig.build(rule, " ", "http://127.0.0.1:"

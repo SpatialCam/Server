@@ -59,6 +59,20 @@ public class QueryInterpreterConfig {
         return built;
     }
 
+    /** 연결 유지(키가 있어 Claude 해석기가 조립됐고 주기가 0 이 아닐 때만). 범위가 틀리면 기동 실패. */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(name = "spatialcam.search.interpreter", havingValue = "llm")
+    Object llmKeepAlive(QueryInterpreter interpreter,
+                        @Value("${spatialcam.search.llm.keep-alive:4m}") String every) {
+        Duration d = InterpreterKeepAlive.checked(DurationStyle.detectAndParse(every));
+        if (!d.isZero() && interpreter instanceof FallbackQueryInterpreter f
+                && f.primary() instanceof ClaudeQueryInterpreter c) {
+            log.info("search interpreter keep-alive every {}s", d.toSeconds());
+            return new InterpreterKeepAlive(c, d);
+        }
+        return (AutoCloseable) () -> { };   // 꺼짐·키 없음 — 정리할 것 없음
+    }
+
     static final Duration MAX_TIMEOUT = Duration.ofSeconds(5);
     static final Set<String> EFFORTS = Set.of("low", "medium", "high");
 

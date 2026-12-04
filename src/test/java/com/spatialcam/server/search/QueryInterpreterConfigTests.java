@@ -38,8 +38,27 @@ class QueryInterpreterConfigTests {
             runner.withPropertyValues("spatialcam.search.interpreter=llm", "spatialcam.search.llm.api-key=", bad)
                     .run(ctx -> assertThat(ctx).as(bad).hasFailed());
         }
+        for (String bad : List.of("spatialcam.search.llm.keep-alive=10s", "spatialcam.search.llm.keep-alive=5m",
+                "spatialcam.search.llm.keep-alive=-1m")) {
+            runner.withPropertyValues("spatialcam.search.interpreter=llm", "spatialcam.search.llm.api-key=", bad)
+                    .run(ctx -> assertThat(ctx).as(bad).hasFailed());
+        }
         runner.withPropertyValues("spatialcam.search.interpreter=rule", "spatialcam.search.llm.timeout=0ms")
                 .run(ctx -> assertThat(ctx).hasNotFailed());                    // rule 이면 보지 않는다
+    }
+
+    /** keep-alive 는 llm + 키일 때만 돈다(기본 4m), 0 이면 끔, 키가 없으면 만들지 않음. 종료 시 닫힌다. */
+    @Test
+    void keepAliveRunsOnlyWithAKeyAndCanBeTurnedOff() {
+        String[] llm = {"spatialcam.search.interpreter=llm", "spatialcam.search.llm.api-key=test-key-not-real",
+                "spatialcam.search.llm.base-url=http://127.0.0.1:9", "spatialcam.search.llm.warm-up=false"};
+        runner.withPropertyValues(llm)
+                .run(ctx -> assertThat(ctx.getBean("llmKeepAlive")).isInstanceOf(InterpreterKeepAlive.class));
+        runner.withPropertyValues(llm).withPropertyValues("spatialcam.search.llm.keep-alive=0")
+                .run(ctx -> assertThat(ctx.getBean("llmKeepAlive")).isNotInstanceOf(InterpreterKeepAlive.class));
+        runner.withPropertyValues("spatialcam.search.interpreter=llm", "spatialcam.search.llm.api-key=")
+                .run(ctx -> assertThat(ctx.getBean("llmKeepAlive")).isNotInstanceOf(InterpreterKeepAlive.class));
+        runner.run(ctx -> assertThat(ctx).doesNotHaveBean("llmKeepAlive"));   // rule
     }
 
     @Test

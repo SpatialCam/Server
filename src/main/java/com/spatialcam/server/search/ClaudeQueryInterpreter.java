@@ -173,11 +173,30 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
 
     /** 기동 직후 연결을 미리 연다(모델 목록 — 토큰 비용 없음). 실패는 무시한다(검색 경로와 무관). */
     void warmUp() {
+        ping(false);
+    }
+
+    /** keep-alive(사용자 결정 12-04): 같은 호출을 주기적으로 — 연결이 쉬어 닫히지 않게. 결과는 DEBUG 로만. */
+    void keepAlive() {
+        ping(true);
+    }
+
+    private void ping(boolean quiet) {
         try {
-            client.async().models().list().whenComplete((page, error) -> log.info("search interpreter warm-up: {}",
-                    error == null ? "ok" : error.getClass().getSimpleName()));
+            client.async().models().list().whenComplete((page, error) -> {
+                String outcome = error == null ? "ok" : error.getClass().getSimpleName();
+                if (quiet) {
+                    log.debug("search interpreter keep-alive: {}", outcome);
+                } else {
+                    log.info("search interpreter warm-up: {}", outcome);
+                }
+            });
         } catch (RuntimeException e) {
-            log.info("search interpreter warm-up: {}", e.getClass().getSimpleName());
+            if (quiet) {
+                log.debug("search interpreter keep-alive: {}", e.getClass().getSimpleName());
+            } else {
+                log.info("search interpreter warm-up: {}", e.getClass().getSimpleName());
+            }
         }
     }
 
