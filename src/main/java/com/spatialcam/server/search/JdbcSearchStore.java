@@ -41,8 +41,9 @@ public class JdbcSearchStore implements SearchStore {
             select distinct on (s.event_id) s.event_id, %1$s as episode_key
             from events s join events e on %2$s
             where s.camera_id in (:cameras) and s.event_id in (:ids)
-            order by s.event_id, coalesce(e.judged_wall_ms, (extract(epoch from e.wall_time) * 1000)::bigint), e.event_id
-            """.formatted(JdbcEventIndexStore.EPISODE_KEY, com.spatialcam.server.event.EventFolds.pair("s", "e"));
+            order by s.event_id, %3$s, e.event_id
+            """.formatted(JdbcEventIndexStore.EPISODE_KEY, com.spatialcam.server.event.EventFolds.pair("s", "e"),
+                    com.spatialcam.server.event.EventFolds.judgedMs("e"));
 
     @Override
     public java.util.Map<String, String> arrivalEpisodes(Set<String> cameraIds, java.util.Collection<String> eventIds) {

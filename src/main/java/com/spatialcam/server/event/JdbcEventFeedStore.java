@@ -123,6 +123,10 @@ public class JdbcEventFeedStore implements EventFeedStore {
             and exists (select 1 %s and pp.event_id = e.event_id)
             """.formatted(LocalIdResolution.personRows());
 
+    /** 사람별 목록의 접기: 접는 STARTED 도 같은 사람 조건을 만족할 때만(검토 S-1) — 아니면 SETTLED 를 그 사람 목록에 남긴다. */
+    private static final String NOT_FOLDED_FOR_PERSON = " and " + EventFolds.notFolded("e",
+            "and exists (select 1 %s and pp.event_id = fold_into.event_id)".formatted(LocalIdResolution.personRows())) + " ";
+
     @Override
     public Optional<String> liveProfileCamera(long ownerId, String profileId) {
         return jdbc.sql("""
@@ -138,7 +142,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
 
     @Override
     public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Cursor cursor, int limit) {
-        return rows(page(WITH_PERSON + NOT_FOLDED, cursor).param("owner", ownerId)
+        return rows(page(WITH_PERSON + NOT_FOLDED_FOR_PERSON, cursor).param("owner", ownerId)
                 .param("cameras", List.of(cameraId))
                 .param("pids", List.of(profileId))
                 .param("limit", limit));
@@ -227,15 +231,11 @@ public class JdbcEventFeedStore implements EventFeedStore {
             limit 1
             """;
 
-    private static String judged(String a) {
-        return "coalesce(%1$s.judged_wall_ms, (extract(epoch from %1$s.wall_time) * 1000)::bigint)".formatted(a);
-    }
-
     @Override
     public Folds foldsOf(String cameraId, String eventId) {
-        List<String> folds = jdbc.sql(FOLDS.formatted(EventFolds.pair("s", "f"), judged("s")))
+        List<String> folds = jdbc.sql(FOLDS.formatted(EventFolds.pair("s", "f"), EventFolds.judgedMs("s")))
                 .param("id", eventId).param("camera", cameraId).query(String.class).list();
-        String into = jdbc.sql(FOLDED_INTO.formatted(EventFolds.pair("s", "f"), judged("f")))
+        String into = jdbc.sql(FOLDED_INTO.formatted(EventFolds.pair("s", "f"), EventFolds.judgedMs("f")))
                 .param("id", eventId).param("camera", cameraId).query(String.class).optional().orElse(null);
         return folds.isEmpty() && into == null ? Folds.NONE : new Folds(folds, into);
     }

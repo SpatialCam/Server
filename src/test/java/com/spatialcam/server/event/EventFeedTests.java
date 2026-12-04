@@ -943,6 +943,61 @@ class EventFeedTests {
                 .containsExactly(older);                                        // 이전 계약: tiedDesc[2] 건너뜀
     }
 
+    /**
+     * 같은 도착 접기의 사람별 목록(검토 S-1): 접는 STARTED 도 그 사람 목록에 있을 때만 SETTLED 를 숨긴다. 재식별 차이로 STARTED 가
+     * 다른 사람(여기선 미등록 unknown-71)이면 엄마 목록에 SETTLED 가 남는다(전체 피드에서는 그대로 접힌다).
+     */
+    @Test
+    void personListFoldsOnlyWhenTheStartedIsTheirsToo() {
+        String mom = register(alice, "엄마", detection(cameraA, "unknown-70", base.minusSeconds(100)));
+        String process = cameraA + "-" + base.toEpochMilli();
+        long j = base.toEpochMilli();
+        String settledSame = edgeEvent(process + "-0", TRANSIT, 4, base.minusSeconds(40), j - 40_000,
+                "{\"end\":\"TRANSIT_END_SETTLED\"}", "unknown-70");
+        String startedSame = edgeEvent(process + "-1", LOITERING, 4, base.minusSeconds(40), j - 38_000, "{}", "unknown-70");
+        String settledOther = edgeEvent(process + "-2", TRANSIT, 5, base.minusSeconds(20), j - 20_000,
+                "{\"end\":\"TRANSIT_END_SETTLED\"}", "unknown-70");
+        String startedOther = edgeEvent(process + "-3", LOITERING, 5, base.minusSeconds(20), j - 18_000, "{}", "unknown-71");
+
+        assertThat(ids(feed(alice, "?profileId=" + mom))).containsExactly(settledOther, startedSame);
+        assertThat(ids(feed(alice, ""))).contains(startedSame, startedOther).doesNotContain(settledSame, settledOther);
+    }
+
+    /**
+     * 단건 조회 GET /api/events/{id}(검토 S-4): 내 것만. 남의 이벤트·없는 id·너무 긴 id·삭제된 사람의 UNKNOWN_DETECTED 는 모두 같은
+     * 404(구분 없음 — 존재를 흘리지 않는다).
+     */
+    @Test
+    void singleEventIsOwnerScopedAndHidesErasedPeople() {
+        String mine = event(cameraA, FALL, base, "넘어짐", null);
+        String bobs = event(cameraB, FALL, base, "넘어짐", null);
+        String detected = unknownEvent(cameraA, base.minusSeconds(5), "unknown-80", true);
+        String person = register(alice, "지우", detected);
+
+        assertThat(getOne(alice, mine)).isEqualTo(200);
+        assertThat(getOne(bob, bobs)).isEqualTo(200);
+        assertThat(getOne(alice, bobs)).isEqualTo(404);
+        assertThat(getOne(bob, mine)).isEqualTo(404);
+        assertThat(getOne(alice, "test-" + UUID.randomUUID())).isEqualTo(404);
+        assertThat(getOne(alice, "x".repeat(129))).isEqualTo(404);
+        assertThat(getOne(alice, detected)).isEqualTo(200);
+
+        http.delete().uri("/api/profiles/" + person)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        assertThat(getOne(alice, detected)).isEqualTo(404);
+    }
+
+    private int getOne(String token, String eventId) {
+        return http.get().uri("/api/events/{id}", eventId).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().toBodilessEntity().getStatusCode().value();
+    }
+
+    private String edgeEvent(String id, int type, int track, Instant at, long judgedMs, String payload, String localId) {
+        assertThat(events.saveIfAbsent(new EventRecord(id, cameraA, type, track, 0, null, null, null, null, localId,
+                false, payload, at, new byte[] {1}, List.of(), List.of(), judgedMs))).isTrue();
+        return id;
+    }
+
     @Test
     void personEventsPageWithTheCompositeCursor() {
         String mom = register(alice, "엄마", detection(cameraA, "unknown-65", base.minusSeconds(100)));

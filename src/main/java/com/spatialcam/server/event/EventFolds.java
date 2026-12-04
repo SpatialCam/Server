@@ -32,10 +32,6 @@ public final class EventFolds {
                 .formatted(a);
     }
 
-    private static String judgedMs(String a) {
-        return "coalesce(%1$s.judged_wall_ms, (extract(epoch from %1$s.wall_time) * 1000)::bigint)".formatted(a);
-    }
-
     private static String process(String a) {
         return "regexp_replace(%s.event_id, '-[0-9]+$', '')".formatted(a);
     }
@@ -53,7 +49,20 @@ public final class EventFolds {
 
     /** 별칭 e 가 접힌 SETTLED 가 아님(피드·사람별·안 읽음 수의 조건). */
     public static String notFolded(String e) {
-        return "not exists (select 1 from events fold_into where %s)".formatted(pair(e, "fold_into"));
+        return notFolded(e, "");
+    }
+
+    /**
+     * 조건을 더 건 접기 — {@code alsoOnFoldInto} 는 접는 쪽(별칭 fold_into)에 붙는다. 사람별 목록은 접는 STARTED 도 그 목록에 있을
+     * 때만 접는다(검토 S-1: 재식별 차이로 STARTED 가 다른 사람이면 그 사람 목록에서 둘 다 사라지던 구멍).
+     */
+    public static String notFolded(String e, String alsoOnFoldInto) {
+        return "not exists (select 1 from events fold_into where %s %s)".formatted(pair(e, "fold_into"), alsoOnFoldInto);
+    }
+
+    /** 판정 시각(없으면 발생 시각), epoch ms — 정렬·창 비교에 같은 식을 쓴다. */
+    public static String judgedMs(String a) {
+        return "coalesce(%1$s.judged_wall_ms, (extract(epoch from %1$s.wall_time) * 1000)::bigint)".formatted(a);
     }
 
     /** e 가 STARTED 면 그리로 접힌 SETTLED 중 판정이 가장 늦은 것(arrivedVia) — lateral 하위 질의, 열 via_id·via_time. */
