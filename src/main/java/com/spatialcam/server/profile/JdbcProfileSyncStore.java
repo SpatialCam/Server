@@ -5,14 +5,16 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
-import lombok.RequiredArgsConstructor;
 
 /**
  * Postgres 구현.
@@ -31,19 +33,33 @@ import lombok.RequiredArgsConstructor;
  * 전체 모드의 둘째 페이지부터는 엣지가 받은 version 으로 묻는다 → 변경분 모드가 이어 준다. 그 사이 바뀐 프로필은 새 version 을
  * 받으므로 둘째 페이지 이후에 나오고, 지워진 프로필은 Remove 로 나온다 — 빠지는 행이 없다.
  *
- * <p><b>다시 만들기 쌍</b>(R2 — 사용자가 합쳐진 후보를 뺌, V19 {@code rebuild_version}): 변경분 모드에서 {@code rebuild_version > since}
- * 인 살아 있는 프로필은 같은 version 으로 Remove 다음 Upsert 두 건을 낸다. 엣지 갤러리는 합칠 때 후보 벡터를 프로필 안으로 옮겨
- * 출처를 모르므로 뺀 후보의 벡터만 떼어 낼 수 없고, 같은 id 에 Upsert 만 보내면 이름만 바꾼다(엣지 profile_sync_apply 적용 순서 1)
- * → 지우고 남은 후보로 새로 만들게 한다. 엣지는 한 응답의 변경을 순서대로 적용하고, 배치 뒤 지운 id 로 인식 중이던 트랙을 다시
- * 해석한다. 전체 모드(since = 0·reset)에서는 내지 않는다: 처음 받는 엣지에는 지울 것이 없고, reset 은 서버 DB 초기화라 이 기록도
- * 함께 없다. 둘이 같은 version 이라 아래 페이지 경계 규칙이 한 페이지에 함께 싣는다(상한을 한 건 넘을 수 있다).
+ * <p><b>다시 만들기 쌍</b>(R2 — 사용자가 합쳐진 후보를 뺌, V19 {@code rebuild_version}): {@code rebuild_version > since}(전체 모드는
+ * since = 0)인 살아 있는 프로필은 같은 version(지금 version)으로 Remove 다음 Upsert 두 건을 낸다. 엣지 갤러리는 합칠 때 후보 벡터를
+ * 프로필 안으로 옮겨 출처를 모르므로 뺀 후보의 벡터만 떼어 낼 수 없고, 이미 있는 id 에 Upsert 만 보내면 이름 갱신 + 로컬 흡수만 한다
+ * (proto ProfileUpsert 적용 A) → 지우고 남은 후보로 새로 만들게 한다(적용 B). 엣지는 한 응답을 순서대로 적용하고, 배치 뒤 지운 id 로
+ * 인식 중이던 트랙을 다시 해석한다. 전체 모드(since = 0·reset)에도 낸다(사용자 결정 12-04): 엣지는 서버 DB 초기화가 아니어도
+ * (version 역행 감지·재동기화 요청·재설치) since = 0 으로 묻는데, 그때 쌍이 없으면 뺀 후보의 벡터가 엣지에 남는다. p 가 없는 엣지는
+ * Remove 를 무시한다. 둘이 같은 version 이라 아래 페이지 경계 규칙이 한 페이지에 함께 싣는다(상한을 넘을 수 있다).
+ *
+ * <p><b>하위 대표 벡터</b>(proto ProfileUpsert.sub_embeddings, 사용자 결정 12-04): 이 프로필에 지금 묶인 후보 하나에 하나, 감지 시각
+ * (= wall_time) 최근부터(같으면 event_id 내림차순), 엣지가 쓸 수 없는 벡터({@link Embeddings#usableByEdge})는 건너뛰고 앞에서 8개.
+ * 엣지는 프로필을 새로 만들 때(적용 B)만 쓴다.
+ *
+ * <p><b>응답 크기</b>: 행 수 상한(max)과 별도로 약 {@code spatialcam.profile.sync-page-bytes}(기본 3 MB, 엣지 수신 상한 8 MB 보다 작게)
+ * 에서 자른다. 자를 때도 같은 version 은 가르지 않고, 첫 version 묶음은 예산을 넘어도 싣는다(페이지가 반드시 전진).
+ * tombstone 은 정리하지 않는다(삭제 기록은 영구 — 정리하면 오래 꺼져 있던 엣지가 삭제를 못 받는다).
  *
  * <p>페이지 경계: version 은 카메라 안에서 변경마다 하나라 행끼리 겹치지 않지만, 겹치더라도 같은 version 의 행을 두 페이지로 가르지
  * 않는다(가르면 다음 페이지가 "version 초과" 로 묻기 때문에 남은 행이 영영 빠진다). 경계 version 의 행은 상한을 넘겨도 모두 싣는다.
  */
 @Repository
-@RequiredArgsConstructor
 public class JdbcProfileSyncStore implements ProfileSyncStore {
+
+    /** 하위 대표 벡터 상한 = 엣지 갤러리 max_subs. */
+    static final int MAX_SUBS = 8;
+
+    /** 하위 대표 후보로 읽는 행 상한(프로필마다) — 못 쓰는 벡터를 건너뛰고도 8개를 채울 만큼. */
+    private static final int SUB_SCAN = 32;
 
     /**
      * merged_from(as-of 규칙, {@link LocalIdResolution#latestDetection}): 그 프로필에 묶인 적 있는 로컬 id 중 <b>지금 기준 최신 감지</b>가
@@ -84,7 +100,25 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
             select exists(select 1 from profiles p where p.camera_id = :camera and p.version > :cutoff %1$s)
             """;
 
+    /** 하위 대표 벡터: 프로필마다 최근 감지부터 SUB_SCAN 개까지(임베딩이 있는 것만) — 쓸 수 있는지는 Java 에서 고른다. */
+    private static final String SUBS = """
+            select profile_id, embedding from (
+                   select u.profile_id, u.embedding,
+                          row_number() over (partition by u.profile_id order by u.detected_at desc, u.event_id desc) as n
+                   from unknowns u
+                   where u.profile_id in (:ids) and u.embedding is not null) s
+            where s.n <= :scan
+            order by s.profile_id, s.n
+            """;
+
     private final JdbcClient jdbc;
+    private final long pageBytes;
+
+    public JdbcProfileSyncStore(JdbcClient jdbc,
+                                @Value("${spatialcam.profile.sync-page-bytes:3000000}") long pageBytes) {
+        this.jdbc = jdbc;
+        this.pageBytes = pageBytes;
+    }
 
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -106,24 +140,36 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
                 .query(Long.class)
                 .optional()
                 .orElse(Long.MAX_VALUE);
-        List<Change> rows = new ArrayList<>();
-        jdbc.sql(ROWS.formatted(filter))
+        List<Row> found = jdbc.sql(ROWS.formatted(filter))
                 .param("camera", cameraId)
                 .param("since", from)
                 .param("cutoff", cutoff)
-                .query(rs -> {
-                    Change c = change(rs);
-                    long rebuild = rs.getLong("rebuild_version");
-                    if (!full && !c.deleted() && !rs.wasNull() && rebuild > since) {
-                        rows.add(rebuildRemove(c));   // 다시 만들기 쌍(클래스 설명) — 같은 version, Remove 먼저
-                    }
-                    rows.add(c);
-                });
+                .query((rs, n) -> row(rs))
+                .list();
+        Map<String, List<float[]>> subs = subEmbeddings(found.stream()
+                .filter(r -> !r.deleted()).map(Row::profileId).toList());
+        List<Change> rows = new ArrayList<>(found.size());
+        for (Row r : found) {
+            if (r.deleted()) {
+                rows.add(new Change(r.version(), r.profileId(), true, r.name(), r.mergedFrom(), r.embedding(), List.of()));
+                continue;
+            }
+            if (r.rebuildVersion() != null && r.rebuildVersion() > from) {
+                rows.add(rebuildRemove(r));   // 다시 만들기 쌍(클래스 설명) — 같은 version, Remove 먼저
+            }
+            rows.add(new Change(r.version(), r.profileId(), false, r.name(), r.mergedFrom(), r.embedding(),
+                    subs.getOrDefault(r.profileId(), List.of())));
+        }
         boolean hasMore = cutoff != Long.MAX_VALUE && jdbc.sql(MORE.formatted(filter))
                 .param("camera", cameraId)
                 .param("cutoff", cutoff)
                 .query(Boolean.class)
                 .single();
+        List<Change> page = withinBytes(rows, pageBytes);
+        if (page.size() < rows.size()) {
+            hasMore = true;                          // 크기로 잘랐다 — 남은 version 은 다음 페이지
+            rows = page;
+        }
 
         long last = rows.isEmpty() ? from : rows.get(rows.size() - 1).version();
         long version;
@@ -137,20 +183,84 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
         return new Page(rows, version, hasMore, reset);
     }
 
-    /** 다시 만들기 쌍의 앞쪽: 같은 프로필·같은 version 의 Remove. 엣지는 응답 순서대로 적용한다. */
-    private static Change rebuildRemove(Change upsert) {
-        return new Change(upsert.version(), upsert.profileId(), true, null, List.of(), new float[0]);
+    /**
+     * 응답 크기 예산 안의 앞부분 — version 묶음 단위로(같은 version 은 가르지 않음), 첫 묶음은 예산을 넘어도 싣는다.
+     * 크기는 직렬화 크기의 근사(벡터 원소 4 B + 필드 여유)다.
+     */
+    static List<Change> withinBytes(List<Change> rows, long budget) {
+        long total = 0;
+        int end = 0;
+        int i = 0;
+        while (i < rows.size()) {
+            int j = i;
+            long group = 0;
+            while (j < rows.size() && rows.get(j).version() == rows.get(i).version()) {
+                group += approxBytes(rows.get(j));
+                j++;
+            }
+            if (end > 0 && total + group > budget) {
+                break;
+            }
+            total += group;
+            end = j;
+            i = j;
+        }
+        return end == rows.size() ? rows : rows.subList(0, end);
     }
 
-    private static Change change(ResultSet rs) throws SQLException {
+    static long approxBytes(Change c) {
+        long bytes = 32 + c.profileId().length() + (c.name() == null ? 0 : c.name().length() * 3L);
+        for (String m : c.mergedFrom()) {
+            bytes += 4 + m.length();
+        }
+        bytes += 8 + 4L * c.embedding().length;
+        for (float[] sub : c.subEmbeddings()) {
+            bytes += 8 + 4L * sub.length;
+        }
+        return bytes;
+    }
+
+    /** 프로필마다 하위 대표 벡터(클래스 설명): 최근부터, 엣지가 쓸 수 있는 것만 MAX_SUBS 개. */
+    private Map<String, List<float[]>> subEmbeddings(List<String> profileIds) {
+        Map<String, List<float[]>> subs = new HashMap<>();
+        if (profileIds.isEmpty()) {
+            return subs;
+        }
+        jdbc.sql(SUBS)
+                .param("ids", profileIds)
+                .param("scan", SUB_SCAN)
+                .query(rs -> {
+                    List<float[]> list = subs.computeIfAbsent(rs.getString("profile_id"), k -> new ArrayList<>());
+                    float[] v = readReal(rs.getArray("embedding"));
+                    if (list.size() < MAX_SUBS && Embeddings.usableByEdge(v)) {
+                        list.add(v);
+                    }
+                });
+        return subs;
+    }
+
+    /** 프로필 행 하나(저장 상태 그대로). rebuildVersion null = 뺀 적 없음. */
+    private record Row(long version, String profileId, boolean deleted, String name, List<String> mergedFrom,
+                       float[] embedding, Long rebuildVersion) {
+    }
+
+    /** 다시 만들기 쌍의 앞쪽: 같은 프로필·같은 version 의 Remove. 엣지는 응답 순서대로 적용한다. */
+    private static Change rebuildRemove(Row upsert) {
+        return new Change(upsert.version(), upsert.profileId(), true, null, List.of(), new float[0], List.of());
+    }
+
+    private static Row row(ResultSet rs) throws SQLException {
         String[] merged = (String[]) rs.getArray("merged_from").getArray();
-        return new Change(
+        long rebuild = rs.getLong("rebuild_version");
+        Long rebuildVersion = rs.wasNull() ? null : rebuild;
+        return new Row(
                 rs.getLong("version"),
                 rs.getString("profile_id"),
                 rs.getBoolean("deleted"),
                 rs.getString("name"),
                 Arrays.asList(merged),
-                readReal(rs.getArray("embedding")));
+                readReal(rs.getArray("embedding")),
+                rebuildVersion);
     }
 
     /** real[] → float[]. null 이면 길이 0 (JdbcProfileStore 와 같은 방식). */

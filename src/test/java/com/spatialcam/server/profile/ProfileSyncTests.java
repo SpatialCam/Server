@@ -63,6 +63,7 @@ class ProfileSyncTests {
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry registry) {
         registry.add("spring.grpc.server.port", () -> GRPC_PORT);
+        registry.add("spatialcam.profile.sync-page-bytes", () -> 40_000);   // 크기로 자르는 페이지를 작은 데이터로 시험
     }
 
     /** 실제 저장소를 감싸 FLAKY 카메라만 일시 장애 — 나머지는 그대로. */
@@ -266,17 +267,25 @@ class ProfileSyncTests {
         assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(rebuilt);
     }
 
-    /** 전체 모드(since = 0, reset)에서는 쌍을 내지 않는다: 처음 받는 엣지에는 지울 것이 없고, reset 은 이 기록도 없는 서버 DB 초기화다. */
+    /**
+     * 전체 모드(since = 0, reset)에도 쌍을 낸다(사용자 결정 12-04): 엣지는 서버 DB 초기화가 아니어도(version 역행·재동기화·재설치)
+     * since = 0 으로 묻는다 — 쌍이 없으면 이미 p 를 가진 엣지에 뺀 후보의 벡터가 남는다. 뺀 적 없는 프로필은 Upsert 하나.
+     */
     @Test
-    void theWholeStateNeverCarriesRebuildPairs() {
+    void theWholeStateCarriesRebuildPairsToo() {
+        String plain = profile("엄마", 2, false, unit(1));
         String rebuilt = profile("아빠", 4, false, unit(2));
         rebuild(rebuilt, 3);
         version(4);
 
-        assertThat(ask(0, 0).getChangesList()).hasSize(1).allMatch(ProfileChange::hasUpsert);
-        ProfileChangesResponse reset = ask(9, 0);
-        assertThat(reset.getReset()).isTrue();
-        assertThat(reset.getChangesList()).hasSize(1).allMatch(ProfileChange::hasUpsert);
+        for (ProfileChangesResponse r : List.of(ask(0, 0), ask(9, 0))) {
+            assertThat(r.getChangesList()).hasSize(3);
+            assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(plain);
+            assertThat(r.getChanges(1).getRemove().getProfileId()).isEqualTo(rebuilt);
+            assertThat(r.getChanges(2).getUpsert().getProfileId()).isEqualTo(rebuilt);
+            assertThat(r.getChanges(1).getVersion()).isEqualTo(r.getChanges(2).getVersion()).isEqualTo(4);
+        }
+        assertThat(ask(9, 0).getReset()).isTrue();
     }
 
     /** 지워진 프로필은 rebuild_version 이 남아 있어도 Remove 하나뿐. */
@@ -308,6 +317,103 @@ class ProfileSyncTests {
         assertThat(first.getHasMore()).isTrue();
         assertThat(first.getVersion()).isEqualTo(2);
         assertThat(applied(drain(1, 1))).containsExactly(rebuilt, later);
+    }
+
+    // ---------------------------------------------------------------- 하위 대표 벡터 (proto ProfileUpsert.sub_embeddings)
+
+    /**
+     * 묶인 후보 하나에 하나, 감지 시각 최근부터(같으면 event_id 내림차순), 엣지가 못 쓰는 벡터(차원·norm·유한)는 건너뛰고 앞에서 8개.
+     * 뺀 후보(미할당)·다른 사람의 후보는 들어가지 않는다.
+     */
+    @Test
+    void subEmbeddingsAreTheNewestUsableCandidatesUpToEight() {
+        String p = profile("아빠", 1, false, unit(0));
+        version(1);
+        Instant t = t0;
+        List<Integer> expected = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            detectionWith(p, t.plusSeconds(i), unit(i), "e-" + i);
+            if (i >= 3) {
+                expected.add(0, i);   // 최근 8개 = 10..3
+            }
+        }
+        float[] tooLong = unit(20);
+        tooLong[21] = 0.9f;                                                   // norm² 1.81 → 못 씀
+        detectionWith(p, t.plusSeconds(11), tooLong, "e-11");
+        detectionWith(p, t.plusSeconds(12), new float[128], "e-12");         // 차원 → 못 씀
+        detectionWith(null, t.plusSeconds(13), unit(30), "e-13");            // 미할당(뺀 후보)
+        String other = profile("엄마", 2, false, unit(40));
+        detectionWith(other, t.plusSeconds(14), unit(41), "e-14");
+        version(2);
+
+        com.spatialcam.edge.event.v1.ProfileUpsert u = upsert(ask(0, 0), p);
+
+        assertThat(u.getSubEmbeddingsList()).hasSize(8);
+        assertThat(u.getSubEmbeddingsList()).extracting(v -> axis(v.getValuesList())).containsExactlyElementsOf(expected);
+        assertThat(u.getEmbeddingCount()).isEqualTo(512);                                  // 평균(필드 4)은 그대로
+        assertThat(upsert(ask(0, 0), other).getSubEmbeddingsList()).extracting(v -> axis(v.getValuesList()))
+                .containsExactly(41);
+    }
+
+    /** 같은 감지 시각이면 event_id 내림차순. 쓸 수 있는 후보가 없으면 빈 목록(엣지는 embedding 으로 후퇴). */
+    @Test
+    void subEmbeddingTiesFollowTheEventIdAndMayBeEmpty() {
+        String p = profile("아빠", 1, false, unit(0));
+        String empty = profile("엄마", 2, false, unit(9));
+        version(2);
+        detectionWith(p, t0, unit(1), "e-a");
+        detectionWith(p, t0, unit(2), "e-b");
+        detectionWith(empty, t0, new float[512], "e-c");                     // norm 0 → 못 씀
+
+        ProfileChangesResponse r = ask(0, 0);
+        assertThat(upsert(r, p).getSubEmbeddingsList()).extracting(v -> axis(v.getValuesList())).containsExactly(2, 1);
+        assertThat(upsert(r, empty).getSubEmbeddingsCount()).isZero();
+        assertThat(upsert(r, empty).getEmbeddingCount()).isEqualTo(512);
+    }
+
+    // ---------------------------------------------------------------- 응답 크기 (이 시험 클래스는 예산 40 000 B)
+
+    /**
+     * 크기 예산에서 자른다: 하위 대표 8개짜리 Upsert(≈ 18 KB)는 한 페이지에 2개. 다시 만들기 쌍은 갈리지 않고, 이어 받으면 전부 온다.
+     */
+    @Test
+    void pagesAreCutByBytesWithoutSplittingAPair() {
+        List<String> ids = new ArrayList<>();
+        for (int v = 1; v <= 5; v++) {
+            String p = profile("p" + v, v, false, unit(v));
+            for (int k = 0; k < 8; k++) {
+                detectionWith(p, t0.plusSeconds(v * 10L + k), unit(100 + v * 10 + k), "e-" + v + "-" + k);
+            }
+            ids.add(p);
+        }
+        rebuild(ids.get(1), 2);
+        version(5);
+
+        ProfileChangesResponse first = ask(1, 0);
+        assertThat(first.getHasMore()).isTrue();
+        assertThat(first.getSerializedSize()).isLessThan(60_000);
+        assertThat(first.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(2L, 2L, 3L);
+        assertThat(first.getChanges(0).hasRemove()).isTrue();
+        assertThat(first.getVersion()).isEqualTo(3);
+
+        List<ProfileChangesResponse> pages = drain(0, 0);
+        assertThat(pages.size()).isGreaterThan(2);
+        assertThat(applied(pages)).containsExactlyElementsOf(ids);
+        assertThat(pages.get(pages.size() - 1).getVersion()).isEqualTo(5);
+    }
+
+    /** 첫 version 묶음은 예산을 넘어도 싣는다 — 안 그러면 페이지가 전진하지 못한다. */
+    @Test
+    void theFirstVersionIsSentEvenAboveTheBudget() {
+        List<float[]> subs = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            subs.add(unit(i));
+        }
+        ProfileSyncStore.Change big = new ProfileSyncStore.Change(1, "p", false, "x", List.of(), unit(0), subs);
+        ProfileSyncStore.Change next = new ProfileSyncStore.Change(2, "q", false, "y", List.of(), unit(1), List.of());
+
+        assertThat(JdbcProfileSyncStore.withinBytes(List.of(big, next), 1_000)).containsExactly(big);
+        assertThat(JdbcProfileSyncStore.withinBytes(List.of(big, next), 1_000_000)).containsExactly(big, next);
     }
 
     // ---------------------------------------------------------------- 내용
@@ -469,6 +575,27 @@ class ProfileSyncTests {
         jdbc.sql("update profiles set name = :name, version = :version, deleted = :deleted where profile_id = :id")
                 .param("name", name, Types.VARCHAR).param("version", version).param("deleted", deleted)
                 .param("id", profileId).update();
+    }
+
+    /** 임베딩이 있는 감지(후보) — 하위 대표 벡터 시험용. profileId null = 미할당. */
+    private void detectionWith(String profileId, Instant at, float[] embedding, String eventSuffix) {
+        jdbc.sql("""
+                        insert into unknowns (event_id, camera_id, local_id, detected_at, profile_id, embedding, snapshot_status)
+                        values (:id, :camera, :local, :at, :profile, :embedding, 'absent')
+                        """)
+                .param("id", camera + "-" + eventSuffix).param("camera", camera).param("local", "unknown-" + eventSuffix)
+                .param("at", OffsetDateTime.ofInstant(at, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("profile", profileId, Types.VARCHAR).param("embedding", realArray(embedding)).update();
+    }
+
+    /** unit(seed) 가 1 인 축. */
+    private static int axis(List<Float> values) {
+        for (int i = 0; i < values.size(); i++) {
+            if (values.get(i) == 1f) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private void rebuild(String profileId, long rebuildVersion) {

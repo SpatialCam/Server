@@ -52,6 +52,28 @@ final class Embeddings {
         return sum;
     }
 
+    /** 엣지 Re-ID(OSNet) 차원. */
+    static final int EDGE_DIM = 512;
+
+    /**
+     * 엣지가 받아 쓰는 벡터인가 — 엣지 profile_sync_apply isUnit + 차원 조건과 같다(proto ProfileUpsert "쓸 수 있는 벡터"):
+     * 512-d, 모든 원소 유한, L2 norm² 0.81–1.21(= norm 0.9–1.1, 경계 제외). 동기화의 embedding·sub_embeddings 와 후보 빼기의 409
+     * 판정이 이 규칙 하나를 쓴다.
+     */
+    static boolean usableByEdge(float[] v) {
+        if (v == null || v.length != EDGE_DIM) {
+            return false;
+        }
+        double sq = 0;
+        for (float x : v) {
+            if (!Float.isFinite(x)) {
+                return false;
+            }
+            sq += (double) x * x;
+        }
+        return sq > 0.81 && sq < 1.21;
+    }
+
     static double norm(float[] v) {
         double s = 0;
         for (float x : v) {

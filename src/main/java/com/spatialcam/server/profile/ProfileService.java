@@ -195,7 +195,7 @@ public class ProfileService {
             throw new ConflictException("last candidate of the profile — delete the profile instead", LAST_CANDIDATE);
         }
         float[] embedding = Embeddings.meanDirection(remaining);
-        if (!ProfileSyncGrpcService.usableEmbedding(embedding)) {
+        if (!Embeddings.usableByEdge(embedding)) {
             throw new ConflictException("the remaining candidates have no usable Re-ID vector — delete the profile instead",
                     INVALID_VECTOR);
         }

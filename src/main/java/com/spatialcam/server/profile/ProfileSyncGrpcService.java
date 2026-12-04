@@ -10,6 +10,7 @@ import com.spatialcam.edge.event.v1.ProfileChangesResponse;
 import com.spatialcam.edge.event.v1.ProfileRemove;
 import com.spatialcam.edge.event.v1.ProfileSyncServiceGrpc;
 import com.spatialcam.edge.event.v1.ProfileUpsert;
+import com.spatialcam.edge.event.v1.ReIdVector;
 import com.spatialcam.server.device.DeviceContext;
 import com.spatialcam.server.device.DeviceContext.AuthenticatedDevice;
 
@@ -28,7 +29,7 @@ import lombok.extern.slf4j.Slf4j;
  * <p>상태: camera_id 공백·since 음수 = INVALID_ARGUMENT, 다른 카메라 = PERMISSION_DENIED. 저장소 일시 장애는 예외를 그대로 던져
  * {@link com.spatialcam.server.grpc.TransientStorageExceptionHandler} 가 UNAVAILABLE 로 바꾼다(엣지는 backoff 후 재시도).
  *
- * <p>Upsert 의 embedding 은 엣지가 받아 쓰는 조건(512-d, 유한, L2 norm² 0.81–1.21 — 엣지 isUnit)을 만족할 때만 싣는다. 아니면 비워
+ * <p>Upsert 의 embedding·sub_embeddings 는 엣지가 받아 쓰는 조건({@link Embeddings#usableByEdge})을 만족할 때만 싣는다. 아니면 비워
  * 보낸다 — 엣지는 merged_from 이 로컬에 없으면 "아직 매칭 불가" 로 두고 다음 변경을 기다린다(잘못된 벡터로 갤러리를 만들지 않게).
  */
 @Slf4j
@@ -36,14 +37,14 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 public class ProfileSyncGrpcService extends ProfileSyncServiceGrpc.ProfileSyncServiceImplBase {
 
-    /** max_changes = 0 일 때. 임베딩(512 × 4 B ≈ 2 KB)이 실리므로 100개 ≈ 200 KB. */
+    /**
+     * max_changes = 0 일 때. Upsert 하나 = 대표 벡터 + 하위 대표 최대 8개(≈ 2 KB 씩) ≈ 최대 18 KB → 100개 ≈ 1.9 MB.
+     * 응답 크기는 저장소가 따로 약 3 MB 로 자른다(spatialcam.profile.sync-page-bytes).
+     */
     static final int DEFAULT_MAX_CHANGES = 100;
 
-    /** 엣지가 더 크게 요청해도 이만큼 — 응답 1건이 gRPC 기본 메시지 상한(4 MB)에 넉넉히 들어가게. */
-    static final int MAX_CHANGES_LIMIT = 500;
-
-    /** 엣지 Re-ID(OSNet) 차원. */
-    static final int EMBEDDING_DIM = 512;
+    /** 엣지가 더 크게 요청해도 이만큼(proto 계약 150) — 150 × 18 KB ≈ 2.8 MB. */
+    static final int MAX_CHANGES_LIMIT = 150;
 
     private final ProfileSyncStore store;
 
@@ -106,21 +107,18 @@ public class ProfileSyncGrpcService extends ProfileSyncServiceGrpc.ProfileSyncSe
             log.warn("profile {} has an embedding the edge cannot use (dim {}) -> sent without it", c.profileId(),
                     c.embedding().length);
         }
+        for (float[] sub : c.subEmbeddings()) {   // 저장소가 이미 쓸 수 있는 것만, 최근부터 최대 8개로 골랐다
+            ReIdVector.Builder v = ReIdVector.newBuilder();
+            for (float x : sub) {
+                v.addValues(x);
+            }
+            u.addSubEmbeddings(v);
+        }
         return b.setUpsert(u).build();
     }
 
-    /** 엣지 profile_sync_apply 의 isUnit + 차원 조건과 같다. */
+    /** 엣지가 받아 쓰는 벡터인가 — 규칙은 {@link Embeddings#usableByEdge}. */
     static boolean usableEmbedding(float[] v) {
-        if (v.length != EMBEDDING_DIM) {
-            return false;
-        }
-        double sq = 0;
-        for (float x : v) {
-            if (!Float.isFinite(x)) {
-                return false;
-            }
-            sq += (double) x * x;
-        }
-        return sq > 0.81 && sq < 1.21;
+        return Embeddings.usableByEdge(v);
     }
 }

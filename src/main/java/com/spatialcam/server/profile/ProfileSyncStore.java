@@ -30,8 +30,10 @@ public interface ProfileSyncStore {
      *
      * @param mergedFrom 이 프로필로 풀리는 엣지 로컬 id — 그 로컬 id 의 <b>최신</b> 감지가 이 프로필에 묶인 것만
      * @param embedding  저장된 대표 임베딩(검증 전, 없으면 길이 0)
+     * @param subEmbeddings 하위 대표 벡터 = 지금 묶인 후보의 임베딩, 엣지가 쓸 수 있는 것만 최근 감지부터 최대 8개(proto
+     *                   ProfileUpsert.sub_embeddings). Remove 면 빈 목록
      */
     record Change(long version, String profileId, boolean deleted, String name, List<String> mergedFrom,
-                  float[] embedding) {
+                  float[] embedding, List<float[]> subEmbeddings) {
     }
 }
