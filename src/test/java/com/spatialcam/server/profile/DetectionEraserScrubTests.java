@@ -22,7 +22,8 @@ class DetectionEraserScrubTests {
                 .setUnknown(UnknownData.newBuilder().setProfileId("unknown-2")
                         .setSnapshotJpeg(ByteString.copyFrom(new byte[] {(byte) 0xFF, (byte) 0xD8, 1, 2, 3}))
                         .addEmbedding(0.6f).addEmbedding(0.8f)
-                        .setBestScore(0.42f).setBestProfileId("unknown-1"))
+                        .setBestScore(0.42f).setBestProfileId("unknown-1")
+                        .setSceneJpeg(ByteString.copyFrom(new byte[] {(byte) 0xFF, (byte) 0xD8, 9, 9})))
                 .build();
 
         byte[] scrubbed = DetectionEraser.scrub("cam-1-1-7", original.toByteArray());
@@ -30,9 +31,10 @@ class DetectionEraserScrubTests {
 
         assertThat(after.getUnknown().getSnapshotJpeg().isEmpty()).isTrue();
         assertThat(after.getUnknown().getEmbeddingCount()).isZero();
+        assertThat(after.getUnknown().getSceneJpeg().isEmpty()).isTrue();
         // 사건 기록과 정체성 메타데이터(생체 정보 아님)는 그대로
         EventDTO expected = original.toBuilder()
-                .setUnknown(original.getUnknown().toBuilder().clearSnapshotJpeg().clearEmbedding()).build();
+                .setUnknown(original.getUnknown().toBuilder().clearSnapshotJpeg().clearEmbedding().clearSceneJpeg()).build();
         assertThat(after).isEqualTo(expected);
     }
 

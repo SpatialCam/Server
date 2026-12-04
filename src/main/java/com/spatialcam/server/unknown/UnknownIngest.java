@@ -32,7 +32,8 @@ public class UnknownIngest {
      * 부른다 — events.raw 에 얼굴 데이터가 한 번도 들어가지 않게(V12: 프로필 삭제 = 얼굴 데이터 삭제와 같은 결과).
      * 판정 규칙은 {@link UnknownStore#erasedProfileFor}(같은 camera·local_id 의 최신 감지가 삭제된 프로필). DB 예외는 그대로 던진다.
      */
-    public EventDTO withoutErasedFaceData(EventDTO event){
+    public EventDTO withoutErasedFaceData(EventDTO received){
+        EventDTO event = withoutScene(received);
         var detection = UnknownMapper.from(event);
         if(detection.isEmpty()){
             return event;
@@ -43,6 +44,20 @@ public class UnknownIngest {
         }
         EventDTO.Builder b = event.toBuilder();
         b.getUnknownBuilder().clearSnapshotJpeg().clearEmbedding();
+        return b.build();
+    }
+
+    /**
+     * 장면 사진(UnknownData.scene_jpeg, proto aec3ea3)을 뺀다 — <b>S7 전 임시</b>. 계약: 서버는 이 사진을 object storage 로 옮기고
+     * events.raw·DB 행에는 넣지 않는다(생체 특징정보 — 그 후보와 함께 지워야 한다). 보관·삭제가 생기기 전(S7)에는 받지만 버린다:
+     * 이벤트는 거부하지 않고(계약: scene 때문에 거부 금지) 화면은 지금처럼 가까운 이벤트 대표 프레임으로 후퇴한다.
+     */
+    static EventDTO withoutScene(EventDTO event) {
+        if (!event.hasUnknown() || event.getUnknown().getSceneJpeg().isEmpty()) {
+            return event;
+        }
+        EventDTO.Builder b = event.toBuilder();
+        b.getUnknownBuilder().clearSceneJpeg();
         return b.build();
     }
 

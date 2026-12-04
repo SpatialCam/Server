@@ -106,7 +106,7 @@ public final class EventMapper {
         return new int[] {r.getX(), r.getY(), r.getWidth(), r.getHeight()};
     }
 
-    /** oneof 를 JSON 으로. 대용량 필드(snapshot JPEG, 512-d embedding)는 raw 에만 남긴다. */
+    /** oneof 를 JSON 으로. 대용량 필드(snapshot JPEG, 512-d embedding)는 raw 에만 남긴다. 장면 사진(scene_jpeg)은 어디에도 넣지 않는다. */
     private static String payloadJson(EventDTO dto) {
         return switch (dto.getPayloadCase()) {
             case LOITERING -> print(dto.getLoitering());
@@ -114,6 +114,7 @@ public final class EventMapper {
             case TRANSIT -> print(dto.getTransit());
             case UNKNOWN -> print(dto.getUnknown().toBuilder()
                     .clearSnapshotJpeg()
+                    .clearSceneJpeg()
                     .clearEmbedding());
             // PAYLOAD_NOT_SET: 미설정이거나, 엣지가 추가한 새 oneof 멤버를 서버가 아직 모름(→ raw 에 보존)
             case PAYLOAD_NOT_SET -> null;

@@ -93,8 +93,8 @@ public class DetectionEraser {
 
     /**
      * raw(EventDTO)에서 UnknownData 의 얼굴 사진·Re-ID 벡터만 뺀다. 나머지 필드(모르는 필드 포함)는 protobuf 가 그대로 보존.
-     * <b>proto 에 생체 정보 필드가 새로 생기면(예: 얼굴 crop 추가) 여기서도 지워야 한다</b> — 지금은 UnknownData.snapshot_jpeg·embedding
-     * 두 개뿐(SceneObject 는 id 문자열만).
+     * <b>proto 에 생체 정보 필드가 새로 생기면(예: 얼굴 crop 추가) 여기서도 지워야 한다</b> — 지금은 UnknownData.snapshot_jpeg·embedding·
+     * scene_jpeg(SceneObject 는 id 문자열만). scene_jpeg 는 수신 때 raw 에 넣지 않지만(UnknownIngest) 그 전에 저장된 raw 가 있을 수 있어 같이 뺀다.
      * 지울 것이 없으면 같은 배열을 돌려준다. 해석할 수 없는 raw 는 생체 정보가 들어 있을 수 있으므로 빈 바이트로 바꾼다
      * (그 이벤트의 정형 컬럼 — 종류·시각·카메라 — 은 events 행에 남는다).
      */
@@ -107,11 +107,12 @@ public class DetectionEraser {
             return new byte[0];
         }
         if (!event.hasUnknown()
-                || (event.getUnknown().getSnapshotJpeg().isEmpty() && event.getUnknown().getEmbeddingCount() == 0)) {
+                || (event.getUnknown().getSnapshotJpeg().isEmpty() && event.getUnknown().getEmbeddingCount() == 0
+                    && event.getUnknown().getSceneJpeg().isEmpty())) {
             return raw;
         }
         EventDTO.Builder b = event.toBuilder();
-        b.getUnknownBuilder().clearSnapshotJpeg().clearEmbedding();
+        b.getUnknownBuilder().clearSnapshotJpeg().clearEmbedding().clearSceneJpeg();
         return b.build().toByteArray();
     }
 

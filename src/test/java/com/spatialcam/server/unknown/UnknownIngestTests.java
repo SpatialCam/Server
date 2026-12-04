@@ -175,6 +175,28 @@ class UnknownIngestTests {
                 .isZero();
     }
 
+    /**
+     * 장면 사진(scene_jpeg)은 S7 전까지 받되 버린다 — 이벤트는 수용하고, events.raw·payload 어디에도 남지 않는다(계약: raw·DB 행 금지).
+     * 얼굴 crop·벡터는 평소대로.
+     */
+    @Test
+    void aScenePhotoIsAcceptedButNeverStoredInTheEventRow() throws Exception {
+        String id = uniqueId();
+        EventDTO withScene = unknownEvent(id, "unknown-3", randomBytes(4_000), 512).toBuilder()
+                .setUnknown(unknownEvent(id, "unknown-3", randomBytes(4_000), 512).getUnknown().toBuilder()
+                        .setSceneJpeg(ByteString.copyFrom(randomBytes(9_000))))
+                .build();
+
+        assertThat(send(withScene).getAccepted()).isTrue();
+
+        byte[] raw = jdbc.sql("select raw from events where event_id = ?").param(id).query(byte[].class).single();
+        EventDTO stored = EventDTO.parseFrom(raw);
+        assertThat(stored.getUnknown().getSceneJpeg().isEmpty()).isTrue();
+        assertThat(stored.getUnknown().getSnapshotJpeg().size()).isEqualTo(4_000);
+        assertThat(jdbc.sql("select payload::text from events where event_id = ?").param(id).query(String.class).single())
+                .doesNotContain("sceneJpeg");
+    }
+
     // ---------------------------------------------------------------- 멱등 + 1회 알림
 
     @Test
