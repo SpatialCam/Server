@@ -201,18 +201,26 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
     }
 
     /**
-     * 모델별 thinking 끄기(검토 S-4, 실측 b): Haiku 5.5 는 disabled, Sonnet 5.5 는 disabled 가 400 이라 between_tools(effort ≤ high),
-     * Opus·Fable·Mythos 는 끌 수 없어 보내지 않는다(effort 로만 조절).
+     * 모델별 thinking(검토 S-4·S-5, 실측 b): <b>확인한 모델만</b> 끈다 — Haiku 5.5 는 disabled, Sonnet 5.5 는 disabled 가 400 이라
+     * between_tools(effort ≤ high). 그 밖의 모델(Opus·Fable·Mythos 처럼 끌 수 없는 것, 아직 확인하지 않은 새 모델)은 thinking 필드를
+     * 보내지 않는다 — 모르는 모델에 disabled 를 보내 400 이 나면 모든 검색이 조용히 규칙으로 떨어지기 때문. 기동 로그에 모드를 낸다.
+     *
+     * @return "disabled" | "between_tools" | "model default"
      */
+    static String thinkingMode(String model) {
+        return switch (model) {
+            case "claude-haiku-5-5" -> "disabled";
+            case "claude-sonnet-5-5" -> "between_tools";
+            default -> "model default";
+        };
+    }
+
     static void thinking(MessageCreateParams.Builder b, String model) {
-        if (model.startsWith("claude-opus") || model.startsWith("claude-fable") || model.startsWith("claude-mythos")) {
-            return;
+        switch (thinkingMode(model)) {
+            case "disabled" -> b.thinking(ThinkingConfigDisabled.builder().build());
+            case "between_tools" -> b.thinking(ThinkingConfigBetweenTools.builder().build());
+            default -> { }
         }
-        if (model.startsWith("claude-sonnet-5-5")) {
-            b.thinking(ThinkingConfigBetweenTools.builder().build());
-            return;
-        }
-        b.thinking(ThinkingConfigDisabled.builder().build());
     }
 
     MessageCreateParams params(QueryContext ctx) {

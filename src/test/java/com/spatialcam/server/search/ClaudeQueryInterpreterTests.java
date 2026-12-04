@@ -256,7 +256,7 @@ class ClaudeQueryInterpreterTests {
     @Test
     void thinkingIsTurnedOffTheWayEachModelAccepts() {
         answer("{\"from\":null,\"to\":null,\"hoursKst\":null,\"people\":[],\"peopleMode\":\"ANY\",\"text\":\"x\"}");
-        for (String model : List.of("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")) {
+        for (String model : List.of("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-9-9")) {
             QueryInterpreterConfig.build(rule, FAKE_KEY, "http://127.0.0.1:" + server.getAddress().getPort(), model, "low",
                     Duration.ofSeconds(5)).interpret(ctx("엄마"));
         }
@@ -264,6 +264,8 @@ class ClaudeQueryInterpreterTests {
         assertThat(bodies.get(0).get("thinking").get("type").asString()).isEqualTo("disabled");
         assertThat(bodies.get(1).get("thinking").get("type").asString()).isEqualTo("between_tools");
         assertThat(bodies.get(2).has("thinking")).isFalse();
+        assertThat(bodies.get(3).has("thinking")).as("확인하지 않은 모델은 보내지 않는다(검토 S-5)").isFalse();
+        assertThat(ClaudeQueryInterpreter.thinkingMode("claude-haiku-9-9")).isEqualTo("model default");
         assertThat(bodies).allSatisfy(b -> assertThat(b.get("output_config").get("effort").asString()).isEqualTo("low"));
     }
 
@@ -285,7 +287,8 @@ class ClaudeQueryInterpreterTests {
     @Test
     void keepAlivePingsTheModelListUntilClosed() throws Exception {
         FallbackQueryInterpreter f = (FallbackQueryInterpreter) interpreter();
-        InterpreterKeepAlive keepAlive = new InterpreterKeepAlive((ClaudeQueryInterpreter) f.primary(), Duration.ofMillis(50));
+        InterpreterKeepAlive keepAlive = new InterpreterKeepAlive(((ClaudeQueryInterpreter) f.primary())::keepAlive,
+                Duration.ofMillis(50));
         for (int i = 0; i < 100 && models() < 3; i++) {
             Thread.sleep(20);
         }
@@ -297,6 +300,22 @@ class ClaudeQueryInterpreterTests {
         assertThat(after).isGreaterThanOrEqualTo(3);
         assertThat(models()).isEqualTo(after);   // 닫은 뒤 더 없음
         assertThat(requests).noneMatch(r -> r.startsWith("/v1/messages"));   // 토큰 드는 호출 없음
+    }
+
+    /** 한 번이 Error 를 던져도 다음 주기는 돈다(ScheduledExecutor 는 던진 작업의 이후 실행을 멈춘다 — 검토 nit). */
+    @Test
+    void keepAliveSurvivesAnErrorInOnePing() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        try (InterpreterKeepAlive keepAlive = new InterpreterKeepAlive(() -> {
+            if (runs.incrementAndGet() == 1) {
+                throw new AssertionError("first ping fails");
+            }
+        }, Duration.ofMillis(30))) {
+            for (int i = 0; i < 100 && runs.get() < 3; i++) {
+                Thread.sleep(20);
+            }
+        }
+        assertThat(runs.get()).isGreaterThanOrEqualTo(3);
     }
 
     private long models() {

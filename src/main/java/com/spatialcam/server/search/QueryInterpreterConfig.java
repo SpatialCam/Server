@@ -68,7 +68,7 @@ public class QueryInterpreterConfig {
         if (!d.isZero() && interpreter instanceof FallbackQueryInterpreter f
                 && f.primary() instanceof ClaudeQueryInterpreter c) {
             log.info("search interpreter keep-alive every {}s", d.toSeconds());
-            return new InterpreterKeepAlive(c, d);
+            return new InterpreterKeepAlive(c::keepAlive, d);
         }
         return (AutoCloseable) () -> { };   // 꺼짐·키 없음 — 정리할 것 없음
     }
@@ -110,8 +110,9 @@ public class QueryInterpreterConfig {
             client.baseUrl(baseUrl);   // 시험용 mock 서버
         }
         AnthropicClient built = client.build();
-        log.info("search interpreter: llm (model={}, effort={}, timeout={}ms, concurrent={}, perUserPerMinute={}) with rule-based fallback",
-                model, effort, timeout.toMillis(), maxConcurrent, perUserPerMinute);
+        log.info("search interpreter: llm (model={}, effort={}, thinking={}, timeout={}ms, concurrent={}, perUserPerMinute={})"
+                        + " with rule-based fallback", model, effort, ClaudeQueryInterpreter.thinkingMode(model),
+                timeout.toMillis(), maxConcurrent, perUserPerMinute);
         return new FallbackQueryInterpreter(new ClaudeQueryInterpreter(built, model, effort, timeout, parser), rule,
                 new InterpretationValidator(), limiter);
     }

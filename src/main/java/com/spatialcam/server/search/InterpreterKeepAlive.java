@@ -12,19 +12,29 @@ import java.util.concurrent.TimeUnit;
  */
 final class InterpreterKeepAlive implements AutoCloseable {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(InterpreterKeepAlive.class);
+
     static final Duration MIN = Duration.ofSeconds(30);
     static final Duration MAX = Duration.ofMinutes(4);
 
     private final ScheduledExecutorService scheduler;
 
-    InterpreterKeepAlive(ClaudeQueryInterpreter interpreter, Duration every) {
+    /** @param ping 주기마다 부를 호출(운영은 {@link ClaudeQueryInterpreter#keepAlive}) */
+    InterpreterKeepAlive(Runnable ping, Duration every) {
         scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "llm-keepalive");
             t.setDaemon(true);
             return t;
         });
         long ms = every.toMillis();
-        scheduler.scheduleWithFixedDelay(interpreter::keepAlive, ms, ms, TimeUnit.MILLISECONDS);
+        // 한 번의 실패가 Error 여도 다음 주기는 돈다 — 던지면 ScheduledExecutor 가 이후 실행을 조용히 멈춘다(검토 nit)
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                ping.run();
+            } catch (Throwable t) {
+                log.warn("search interpreter keep-alive failed: {}", t.getClass().getSimpleName());
+            }
+        }, ms, ms, TimeUnit.MILLISECONDS);
     }
 
     /** 0 = 끔, 그 밖은 [30 s, 4 min] (연결이 닫히는 5분보다 짧게). */
