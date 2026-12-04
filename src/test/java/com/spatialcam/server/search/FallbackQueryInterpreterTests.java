@@ -106,10 +106,37 @@ class FallbackQueryInterpreterTests {
 
         assertThat(f.interpret(new QueryContext("boom", REF, NAMES, 2L, true)).label()).isEqualTo("fallback(error)");
         assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("llm");   // 자리 반환됨
-        // 사용자 2: 이번 분에 busy 1 + error 1 + llm 1 → 넷째부터 상한(3) 초과
+        // 사용자 2: 동시 수 포화로 거절된 첫 요청은 quota 를 쓰지 않는다 → error 1 + llm 1 + llm 1 = 상한(3), 넷째부터 BUSY
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("llm");
+        assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("fallback(busy)");
         assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 2L, true)).label()).isEqualTo("fallback(busy)");
         assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, 3L, true)).label()).isEqualTo("llm");     // 다른 사용자
         assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, null, true)).label()).isEqualTo("llm");   // 모르면 전체 상한만
+    }
+
+    /** BUSY WARN 은 분당 1회 — 사이에 성공이 끼어도 되풀이되지 않는다. */
+    @Test
+    void busyWarnsAtMostOncePerMinute(CapturedOutput output) {
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(REF.toEpochMilli());
+        java.time.Clock clock = new java.time.Clock() {
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public java.time.Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(now.get()); }
+        };
+        StubLlmQueryInterpreter llm = new StubLlmQueryInterpreter(c -> rule.interpret(c).parsed());
+        FallbackQueryInterpreter f = new FallbackQueryInterpreter(llm, rule, new InterpretationValidator(),
+                new InterpreterLimiter(4, 1, clock), clock);
+
+        for (long user = 10; user < 14; user++) {
+            f.interpret(new QueryContext("엄마", REF, NAMES, user, true));                    // 사용자마다 첫 호출 성공
+            assertThat(f.interpret(new QueryContext("엄마", REF, NAMES, user, true)).label()).isEqualTo("fallback(busy)");
+            now.addAndGet(10_000);                                                         // 40 s 안
+        }
+        now.addAndGet(30_000);                                                             // 첫 WARN 뒤 70 s
+        f.interpret(new QueryContext("엄마", REF, NAMES, 10L, true));                       // 새 분 — 성공
+        f.interpret(new QueryContext("엄마", REF, NAMES, 10L, true));                       // BUSY
+
+        assertThat(output.getOut().split("query interpreter is busy", -1)).hasSize(3);    // WARN 2회
     }
 
     @Test

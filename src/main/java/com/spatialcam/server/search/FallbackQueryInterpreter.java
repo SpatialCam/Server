@@ -1,5 +1,9 @@
 package com.spatialcam.server.search;
 
+import java.util.concurrent.atomic.AtomicLong;
+
+import java.time.Clock;
+
 import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.util.concurrent.TimeoutException;
@@ -26,20 +30,23 @@ import org.slf4j.LoggerFactory;
  *   <li>{@link QueryContext#remote()} 가 false 면 primary 를 부르지 않고 규칙 결과를 {@link Interpretation.Source#RULE} 로 — 실패가 아니라
  *       정책이다(카메라 없는 사용자, 검토 S-5). 연속 실패 수에 넣지 않는다.</li>
  *   <li>상한({@link InterpreterLimiter}, 선택)을 넘으면 기다리지 않고 규칙으로 — 사유 BUSY. 장애가 아니므로 연속 실패 수에 넣지 않는다
- *       (WARN 은 BUSY 가 이어지는 동안 첫 번째만).</li>
+ *       (WARN 은 분당 1회).</li>
  * </ul>
  */
 public class FallbackQueryInterpreter implements QueryInterpreter {
 
     private static final Logger log = LoggerFactory.getLogger(FallbackQueryInterpreter.class);
     static final int MAX_CAUSE_DEPTH = 16;
+    static final long BUSY_WARN_INTERVAL_MS = 60_000;
 
     private final QueryInterpreter primary;
     private final QueryInterpreter fallback;
     private final InterpretationValidator validator;
     private final InterpreterLimiter limiter;
     private final AtomicInteger failures = new AtomicInteger();
-    private final AtomicBoolean busyWarned = new AtomicBoolean();
+    /** BUSY WARN 을 마지막으로 남긴 시각(ms) — 분당 1회(성공이 끼어도 되풀이되지 않게). */
+    private final AtomicLong lastBusyWarnMs = new AtomicLong(Long.MIN_VALUE);
+    private final Clock clock;
     /** fallback 결과가 불변식을 어긴다는 WARN 을 이미 남겼나 — 규칙 버그는 같은 질의마다 되풀이되므로 fallback 이 다시 통과할 때까지 1회. */
     private final AtomicBoolean brokenFallbackWarned = new AtomicBoolean();
 
@@ -54,6 +61,16 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
         this.fallback = fallback;
         this.validator = validator;
         this.limiter = limiter;
+        this.clock = Clock.systemUTC();
+    }
+
+    FallbackQueryInterpreter(QueryInterpreter primary, QueryInterpreter fallback, InterpretationValidator validator,
+                             InterpreterLimiter limiter, Clock clock) {
+        this.primary = primary;
+        this.fallback = fallback;
+        this.validator = validator;
+        this.limiter = limiter;
+        this.clock = clock;
     }
 
     @Override
@@ -62,12 +79,13 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
             return checkedFallback(ctx, Interpretation.Source.RULE, null);
         }
         if (limiter != null && !limiter.tryAcquire(ctx.caller())) {
-            if (busyWarned.compareAndSet(false, true)) {
+            long now = clock.millis();
+            long last = lastBusyWarnMs.get();
+            if ((last == Long.MIN_VALUE || now - last >= BUSY_WARN_INTERVAL_MS) && lastBusyWarnMs.compareAndSet(last, now)) {
                 log.warn("query interpreter is busy (concurrency or per-user limit) - using the rule parser");
             }
             return checkedFallback(ctx, Interpretation.Source.FALLBACK, Interpretation.FallbackReason.BUSY);
         }
-        busyWarned.set(false);
         Interpretation result;
         try {
             result = primary.interpret(ctx);

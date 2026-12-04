@@ -34,30 +34,43 @@ final class InterpreterLimiter {
         this.clock = clock;
     }
 
-    /** 자리를 얻으면 true — 그때만 {@link #release()} 를 부른다. 사용자 상한 초과·자리 없음이면 false(아무것도 잡지 않음). */
+    /**
+     * 자리를 얻으면 true — 그때만 {@link #release()} 를 부른다. 자리 없음·사용자 상한 초과면 false(아무것도 잡지 않음).
+     * 자리를 먼저 본다: 동시 수 포화로 거절된 요청은 사용자 quota 를 쓰지 않는다. quota 는 허용된 호출만 센다.
+     */
     boolean tryAcquire(Long caller) {
-        if (caller != null && !countWithinLimit(caller)) {
+        if (!slots.tryAcquire()) {
             return false;
         }
-        return slots.tryAcquire();
+        if (caller != null && !countWithinLimit(caller)) {
+            slots.release();
+            return false;
+        }
+        return true;
     }
 
     void release() {
         slots.release();
     }
 
+    /** 이번 분의 호출 수가 상한 아래면 하나 세고 true. 판정과 증가를 compute 안에서 한 번에(경계에서 과잉 거절·과잉 허용 없음). */
     private boolean countWithinLimit(long caller) {
         long minute = clock.millis() / 60_000;
-        long[] w = windows.compute(caller, (k, v) -> {
+        boolean[] allowed = new boolean[1];
+        windows.compute(caller, (k, v) -> {
             if (v == null || v[0] != minute) {
+                allowed[0] = true;
                 return new long[] {minute, 1};
             }
-            v[1]++;
+            if (v[1] < perUserPerMinute) {
+                allowed[0] = true;
+                v[1]++;
+            }
             return v;
         });
         if (windows.size() > SWEEP_ABOVE) {
             windows.entrySet().removeIf(e -> e.getValue()[0] != minute);
         }
-        return w[1] <= perUserPerMinute;
+        return allowed[0];
     }
 }

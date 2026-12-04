@@ -73,7 +73,8 @@ public class QueryInterpreterConfig {
             throw new IllegalArgumentException("spatialcam.search.llm.model must not be blank");
         }
         InterpreterLimiter limiter = new InterpreterLimiter(maxConcurrent, perUserPerMinute, Clock.systemUTC());
-        if (apiKey == null || apiKey.isBlank()) {
+        apiKey = apiKey == null ? null : apiKey.strip();   // .env 끝 공백·CR(복사 실수)이 헤더를 깨지 않게
+        if (apiKey == null || apiKey.isEmpty()) {
             log.warn("search interpreter: llm requested but no API key is configured -> rule-based interpretation");
             return rule;
         }

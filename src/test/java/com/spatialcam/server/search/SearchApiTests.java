@@ -166,7 +166,9 @@ class SearchApiTests {
         String ended = save(loitering(camA, "2026-11-24T20:30:00+09:00", LoiteringPhase.LOITERING_PHASE_ENDED, "ep-a"));
         String transit = save(transit(camA, "2026-11-25T10:00:00+09:00"));
         String bobsFall = save(fall(camB, "2026-11-24T19:00:00+09:00"));
-        indexed(fall, started, ended, transit, bobsFall);
+        // 남의 카메라에 같은 episode_id 가 더 늦게 — 내 체류의 "최신 값"에 섞이면 안 된다(S-6 격리)
+        String bobsStay = save(loitering(camB, "2026-11-24T21:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-a"));
+        indexed(fall, started, ended, transit, bobsFall, bobsStay);
 
         ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
 
@@ -190,7 +192,9 @@ class SearchApiTests {
 
         List<Map<String, Object>> bobs = (List<Map<String, Object>>) search(bob, Map.of("query", "넘어진 사람"))
                 .getBody().get("items");
-        assertThat(ids(bobs)).containsExactly(bobsFall);
+        assertThat(ids(bobs)).containsExactlyInAnyOrder(bobsFall, bobsStay);
+        assertThat(bobs.stream().filter(i -> bobsStay.equals(i.get("eventId"))).findFirst().orElseThrow())
+                .containsEntry("phase", "STARTED").containsEntry("dwellSec", 60.0);   // 내 것(Alice 의 ENDED)이 섞이지 않음
     }
 
     @Test
