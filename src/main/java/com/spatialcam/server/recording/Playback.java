@@ -35,7 +35,10 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         }
     }
 
-    /** @return 재생할 조각이 없거나 체류 시작을 모르면(이벤트가 아직 없음) null — 시작을 모르면 연결하지 않는다 */
+    /**
+     * @return 재생할 조각이 없거나, 체류 시작을 모르거나(이벤트가 아직 없음 — 연결하지 않는다), 녹화 중인데 창의 앞 조각을 기다리는
+     *         중이면 null
+     */
     static Playback of(String episodeId, Raw raw, SegmentProperties props, Instant now) {
         RecordingStore.EpisodeTimes t = raw.times();
         Long start = t.episodeStartMs() != null && t.episodeStartMs() > 0 ? t.episodeStartMs()
@@ -76,11 +79,13 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         if (live) {
             items = untilFirstGap(items);
             Segment head = items.get(0).segment();
-            // 창의 앞 조각이 아직 안 왔으면(검토 dd29aa3 S3) 잠시 비워 둔다 — 나중에 목록 앞에 끼어들면 MEDIA-SEQUENCE 0·EVENT 를
-            // 어긴다. 무한정 기다리지는 않는다: 뒤 조각을 받은 지 LEADING_WAIT 가 지나면 있는 것부터(끝내 유실된 조각이 재생을 막지 않게)
+            // 창의 앞 조각이 아직 안 왔으면(검토 dd29aa3 S3) 잠시 "재생할 것 없음"(피드 recording null, m3u8 404) — 나중에 목록 앞에
+            // 끼어들면 MEDIA-SEQUENCE 0·EVENT 를 어기고, 조각 0개 live 목록은 hls.js LEVEL_EMPTY_ERROR·Safari 오류가 난다(검토 864107b).
+            // 화면은 그동안 STARTED 클립을 보이고, 다음 조각 신호(event.updated)로 다시 받는다. 무한정 기다리지는 않는다: 뒤 조각을
+            // 받은 지 LEADING_WAIT 가 지나면 있는 것부터(끝내 유실된 조각이 재생을 막지 않게)
             boolean missingHead = head.index() > 0 && head.startMs() > windowStart;
             if (missingHead && now.isBefore(head.receivedAt().plus(LEADING_WAIT))) {
-                return new Playback(episodeId, List.of(), true, 0, null, props.segmentSec() + 1);
+                return null;
             }
         }
         Segment first = items.get(0).segment();

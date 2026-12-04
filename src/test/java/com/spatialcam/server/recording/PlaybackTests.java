@@ -129,8 +129,8 @@ class PlaybackTests {
     }
 
     /**
-     * 검토 dd29aa3 S3: 녹화 중인데 창의 앞 조각(index 0)이 아직 안 왔으면, 뒤 조각을 받은 뒤 30 s 까지는 빈 목록(나중에 앞에 끼어들지
-     * 않게). 30 s 가 지나면 있는 것부터 낸다(끝내 유실돼도 재생이 막히지 않게).
+     * 검토 dd29aa3 S3·864107b: 녹화 중인데 창의 앞 조각(index 0)이 아직 안 왔으면, 뒤 조각을 받은 뒤 30 s 까지는 재생할 것 없음(나중에
+     * 앞에 끼어들지 않게). 30 s 가 지나면 있는 것부터 낸다(끝내 유실돼도 재생이 막히지 않게).
      */
     @Test
     void liveListWaitsBrieflyForTheLeadingSegment() {
@@ -138,10 +138,8 @@ class PlaybackTests {
         List<Segment> run = List.of(seg("r1", 1, 10, 20, 1, received.toEpochMilli()));
         Raw r = raw(new EpisodeTimes(T + 5_000, null, null), Map.of("r1", run), Map.of("r1", T + 20_000));
 
-        Playback waiting = Playback.of("ep", r, PROPS, received.plusSeconds(10));
-        assertThat(waiting.live()).isTrue();
-        assertThat(waiting.items()).isEmpty();
-        assertThat(HlsPlaylist.render(waiting)).contains("#EXT-X-PLAYLIST-TYPE:EVENT").doesNotContain("EXTINF");
+        // 기다리는 동안은 재생할 것 없음(피드 recording null, m3u8 404) — 조각 0개 live 목록을 내지 않는다
+        assertThat(Playback.of("ep", r, PROPS, received.plusSeconds(10))).isNull();
 
         Playback gaveUp = Playback.of("ep", r, PROPS, received.plusSeconds(31));
         assertThat(gaveUp.items()).extracting(i -> i.segment().index()).containsExactly(1);

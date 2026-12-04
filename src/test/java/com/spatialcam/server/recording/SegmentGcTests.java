@@ -172,6 +172,23 @@ class SegmentGcTests {
         }
     }
 
+    /** 검토 864107b: 재시도 대기 key 라도 그사이 재전송으로 행이 다시 생겼으면 지우지 않는다. 행 없는 key 는 지운다. */
+    @Test
+    void retriedKeysAreDroppedWhenARetransmissionBroughtTheRowBack() {
+        long t = base.toEpochMilli();
+        String run = process + "-r1";
+        segment(camera, run, 0, t, t + 10_000, 1, List.of());   // 방금 받음 → 이번 주기 대상 아님
+        storage.put(key(run, 0, ".ts"), new byte[] {1}, "video/mp2t");
+        storage.put(key(run, 7, ".ts"), new byte[] {1}, "video/mp2t");   // 행 없음 — 지난번 실패한 고아
+        gc.retryLater(key(run, 0, ".ts"));
+        gc.retryLater(key(run, 7, ".ts"));
+
+        gc.sweep();
+
+        assertThat(storage.read(key(run, 0, ".ts"))).isPresent();
+        assertThat(storage.read(key(run, 7, ".ts"))).isEmpty();
+    }
+
     private String key(String run, int index, String ext) {
         return "segments/" + camera + "/" + run + "/" + index + ext;
     }

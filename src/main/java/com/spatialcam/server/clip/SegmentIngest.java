@@ -124,6 +124,8 @@ public class SegmentIngest {
         String objectKey = "segments/" + header.getCameraId().replace('/', '_') + "/" + header.getRecordingRunId() + "/"
                 + header.getSegmentIndex() + extensionOf(contentType);
         List<String> episodes = episodeIds(header);
+        // 주의(용량): 이 트랜잭션은 storage.put 동안 DB 연결을 잡는다. 카메라 여러 대 + 느린 S3 면 Hikari 풀(connection-timeout 1 s)이
+        // 마를 수 있다 — 지금은 카메라 1대라 문제없다. 늘어나면 put 을 잠금 밖으로 빼고 GC 쪽을 재확인 방식으로 바꾸거나 풀을 키운다.
         // GC 와 같은 (카메라, run) 잠금 안에서 put → upsert: GC 가 판정과 삭제 사이에 방금 받은 오브젝트를 지우거나, 행 없는 오브젝트·
         // 오브젝트 없는 행을 남기지 않게(검토 dd29aa3 S1). 잠금은 이 run 의 조각끼리만 겹친다(엣지는 run 마다 순서대로 보낸다).
         boolean first = Boolean.TRUE.equals(tx.execute(status -> {

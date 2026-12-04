@@ -106,6 +106,11 @@ public class SegmentGc {
         }
     }
 
+    /** 시험용: 삭제에 실패한 것처럼 다음 주기 재시도에 넣는다. */
+    void retryLater(String key) {
+        failedKeys.add(key);
+    }
+
     /** 시험용: 커서를 처음으로. */
     synchronized void resetCursor() {
         cursor = null;
@@ -114,7 +119,10 @@ public class SegmentGc {
     /** 한 주기: 지난번 실패 key 재시도 + 다음 runsPerTick run. @return 지운 조각 수 */
     public synchronized int sweep() {
         for (String key : List.copyOf(failedKeys)) {
-            if (deleteObject(key)) {
+            // 그사이 재전송으로 같은 key 의 행이 다시 생겼으면 살아 있는 오브젝트 — 지우지 않고 버린다(검토 864107b)
+            boolean live = jdbc.sql("select exists (select 1 from recording_segments where object_key = :key)")
+                    .param("key", key).query(Boolean.class).single();
+            if (live || deleteObject(key)) {
                 failedKeys.remove(key);
             }
         }
