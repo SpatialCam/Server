@@ -32,6 +32,7 @@ public class SegmentIngest {
     private final ObjectStorage storage;
     private final SegmentStore segments;
     private final org.springframework.context.ApplicationEventPublisher events;
+    private final org.springframework.transaction.support.TransactionTemplate tx;
 
     static boolean isSegment(ClipHeader h) {
         return !h.getRecordingRunId().isEmpty();
@@ -122,11 +123,16 @@ public class SegmentIngest {
         String contentType = header.getContentType().isBlank() ? "application/octet-stream" : header.getContentType();
         String objectKey = "segments/" + header.getCameraId().replace('/', '_') + "/" + header.getRecordingRunId() + "/"
                 + header.getSegmentIndex() + extensionOf(contentType);
-        storage.put(objectKey, staged, contentType);
         List<String> episodes = episodeIds(header);
-        boolean first = segments.upsert(new SegmentRecord(header.getCameraId(), header.getRecordingRunId(),
-                header.getSegmentIndex(), header.getStartWallMs(), header.getEndWallMs(), segmentEnd(header), contentType,
-                header.getSegmentInitSize(), header.getTotalBytes(), header.getTruncated(), objectKey, episodes));
+        // GC 와 같은 (카메라, run) 잠금 안에서 put → upsert: GC 가 판정과 삭제 사이에 방금 받은 오브젝트를 지우거나, 행 없는 오브젝트·
+        // 오브젝트 없는 행을 남기지 않게(검토 dd29aa3 S1). 잠금은 이 run 의 조각끼리만 겹친다(엣지는 run 마다 순서대로 보낸다).
+        boolean first = Boolean.TRUE.equals(tx.execute(status -> {
+            segments.lockRun(header.getCameraId(), header.getRecordingRunId());
+            storage.put(objectKey, staged, contentType);
+            return segments.upsert(new SegmentRecord(header.getCameraId(), header.getRecordingRunId(),
+                    header.getSegmentIndex(), header.getStartWallMs(), header.getEndWallMs(), segmentEnd(header), contentType,
+                    header.getSegmentInitSize(), header.getTotalBytes(), header.getTruncated(), objectKey, episodes));
+        }));
         // 피드의 recording(재생 정보)이 바뀌었다 — 부가 기능이라 실패해도 ack 를 막지 않는다
         if (!episodes.isEmpty()) {
             try {

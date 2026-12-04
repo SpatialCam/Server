@@ -137,6 +137,41 @@ class SegmentGcTests {
                 .single()).isZero();   // cascade
     }
 
+    /**
+     * 검토 dd29aa3 M1: 계속 보관되는 run 이 한 번에 보는 수보다 많아도 커서로 이어 가서 뒤의 고아에 닿는다(예전에는 같은 앞 run 만
+     * 되풀이해 영영 지우지 못했다). 한 번에 2 run 으로 줄여 "200 개 초과"를 재현한다.
+     */
+    @Test
+    void cursorReachesOrphansBehindManyKeptRuns() {
+        long t = base.toEpochMilli();
+        List<String> kept = List.of(process + "-r1", process + "-r2", process + "-r3", process + "-r4", process + "-r5");
+        for (int i = 0; i < kept.size(); i++) {
+            String ep = process + "-ep" + i;
+            save(process + "-" + i, LOITERING, 3, Instant.ofEpochMilli(t + 1_000), null,
+                    "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 2_000) + "\"}");
+            segment(camera, kept.get(i), 0, t, t + 10_000, 1, List.of(ep));
+        }
+        String orphan = process + "-r9";
+        segment(camera, orphan, 0, t, t + 10_000, 2, List.of(process + "-gone"));
+        storage.put(key(orphan, 0, ".ts"), new byte[] {1}, "video/mp2t");
+        jdbc.sql("update recording_segments set received_at = now() - interval '25 hours' where camera_id = ?")
+                .param(camera).update();
+        gc.resetCursor();
+        gc.runsPerTick = 2;
+        try {
+            int sweeps = 0;
+            while (!indexes(orphan).isEmpty() && sweeps++ < 100) {
+                gc.sweep();
+            }
+            assertThat(indexes(orphan)).isEmpty();
+            assertThat(storage.read(key(orphan, 0, ".ts"))).isEmpty();
+            kept.forEach(r -> assertThat(indexes(r)).containsExactly(0));
+        } finally {
+            gc.runsPerTick = SegmentGc.RUNS_PER_TICK;
+            gc.resetCursor();
+        }
+    }
+
     private String key(String run, int index, String ext) {
         return "segments/" + camera + "/" + run + "/" + index + ext;
     }

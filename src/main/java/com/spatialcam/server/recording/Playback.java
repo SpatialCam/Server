@@ -75,6 +75,13 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         }
         if (live) {
             items = untilFirstGap(items);
+            Segment head = items.get(0).segment();
+            // 창의 앞 조각이 아직 안 왔으면(검토 dd29aa3 S3) 잠시 비워 둔다 — 나중에 목록 앞에 끼어들면 MEDIA-SEQUENCE 0·EVENT 를
+            // 어긴다. 무한정 기다리지는 않는다: 뒤 조각을 받은 지 LEADING_WAIT 가 지나면 있는 것부터(끝내 유실된 조각이 재생을 막지 않게)
+            boolean missingHead = head.index() > 0 && head.startMs() > windowStart;
+            if (missingHead && now.isBefore(head.receivedAt().plus(LEADING_WAIT))) {
+                return new Playback(episodeId, List.of(), true, 0, null, props.segmentSec() + 1);
+            }
         }
         Segment first = items.get(0).segment();
         // 재생 시작은 시작 − PRE(1 s 는 연결 여유일 뿐 — 검토 nit)
@@ -106,6 +113,9 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         }
         return items;
     }
+
+    /** 녹화 중 목록에서 창의 앞 조각을 기다리는 최대 시간(그 뒤 조각의 수신 기준). */
+    static final java.time.Duration LEADING_WAIT = java.time.Duration.ofSeconds(30);
 
     /** 창 시작 = 체류 시작 − PRE − 1 s(키프레임 정렬·시각 어긋남 여유). */
     static long linkMarginMs(SegmentProperties props) {

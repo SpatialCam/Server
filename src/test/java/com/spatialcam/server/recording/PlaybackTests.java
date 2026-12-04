@@ -128,6 +128,29 @@ class PlaybackTests {
         assertThat(ended.items()).extracting(Playback.Item::discontinuity).containsExactly(false, true);
     }
 
+    /**
+     * 검토 dd29aa3 S3: 녹화 중인데 창의 앞 조각(index 0)이 아직 안 왔으면, 뒤 조각을 받은 뒤 30 s 까지는 빈 목록(나중에 앞에 끼어들지
+     * 않게). 30 s 가 지나면 있는 것부터 낸다(끝내 유실돼도 재생이 막히지 않게).
+     */
+    @Test
+    void liveListWaitsBrieflyForTheLeadingSegment() {
+        Instant received = Instant.ofEpochMilli(T + 21_000);
+        List<Segment> run = List.of(seg("r1", 1, 10, 20, 1, received.toEpochMilli()));
+        Raw r = raw(new EpisodeTimes(T + 5_000, null, null), Map.of("r1", run), Map.of("r1", T + 20_000));
+
+        Playback waiting = Playback.of("ep", r, PROPS, received.plusSeconds(10));
+        assertThat(waiting.live()).isTrue();
+        assertThat(waiting.items()).isEmpty();
+        assertThat(HlsPlaylist.render(waiting)).contains("#EXT-X-PLAYLIST-TYPE:EVENT").doesNotContain("EXTINF");
+
+        Playback gaveUp = Playback.of("ep", r, PROPS, received.plusSeconds(31));
+        assertThat(gaveUp.items()).extracting(i -> i.segment().index()).containsExactly(1);
+
+        // 조각 1 이 창 시작부터 덮으면(창 시작 = 14 − 4 = 10 s = 조각 1 의 start) 앞 조각이 필요 없어 기다리지 않는다
+        Raw early = raw(new EpisodeTimes(T + 14_000, null, null), Map.of("r1", run), Map.of("r1", T + 20_000));
+        assertThat(Playback.of("ep", early, PROPS, received.plusSeconds(1)).items()).hasSize(1);
+    }
+
     /** 저장소가 주는 run 요약을 조각 목록에서 만든다(닫힘·마지막 수신·가장 늦은 start). */
     private static Raw raw(EpisodeTimes t, Map<String, List<Segment>> runs, Map<String, Long> lastWritten) {
         Map<String, RecordingStore.Run> out = new LinkedHashMap<>();

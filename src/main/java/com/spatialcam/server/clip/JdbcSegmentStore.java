@@ -60,4 +60,10 @@ public class JdbcSegmentStore implements SegmentStore {
         }
         return inserted;
     }
+
+    @Override
+    public void lockRun(String cameraId, String runId) {
+        jdbc.sql("select pg_advisory_xact_lock(hashtextextended(:k, 0))")
+                .param("k", SegmentStore.lockKey(cameraId, runId)).query((rs, n) -> 1).list();
+    }
 }

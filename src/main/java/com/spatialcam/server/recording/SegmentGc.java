@@ -10,12 +10,20 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import jakarta.annotation.PreDestroy;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.spatialcam.server.recording.RecordingStore.EpisodeTimes;
+import com.spatialcam.server.clip.SegmentStore;
 import com.spatialcam.server.storage.ObjectStorage;
 
 import lombok.RequiredArgsConstructor;
@@ -28,9 +36,15 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <ul>
  *   <li>사람 삭제는 이벤트를 지우지 않으므로 조각도 남는다(이름만 빠짐 — 사용자 결정 12-04).</li>
- *   <li>순서: 행 → 오브젝트("행이 있으면 오브젝트도 있다" 유지). 오브젝트 삭제가 실패하면 고아 오브젝트만 남고, run 의 마지막
- *       조각이 지워질 때 segments/&lt;camera&gt;/&lt;run&gt;/ 접두어 전체를 지워 함께 정리한다(재전송으로 확장자가 바뀐 옛 오브젝트도).</li>
- *   <li>한 번에 최대 {@value #RUNS_PER_TICK} run. 실패한 run 은 다음 주기에 다시.</li>
+ *   <li>ENDED 만 있고 episode_start_wall_ms 가 0 이면 창이 없어(시작을 모름) 기재되지 않은 PRE 조각은 지워진다 — 재생도 그 조각을
+ *       잇지 않으므로 같다.</li>
+ *   <li>run 단위로 수신과 같은 잠금({@link SegmentStore#lockRun}) 안에서 판정 → 행 삭제(received_at &lt; 기준 조건을 다시 걸고
+ *       returning) → 반환된 index 의 오브젝트 삭제. run 의 행이 0 개로 확인될 때만 segments/&lt;camera&gt;/&lt;run&gt;/ 접두어째 지운다.</li>
+ *   <li>오브젝트 삭제 실패는 key 별로 warn 하고 계속한다. 실패 key 는 메모리에 두었다가 다음 주기에 다시 지운다(재기동하면 잊는다 —
+ *       그때는 고아 오브젝트로 남는다. 행이 없으므로 재생·용량 계산에는 보이지 않는다).</li>
+ *   <li>한 번에 최대 runsPerTick run, (camera_id, run_id) keyset 커서로 이어서 — 체류 이벤트가 남아 계속 보관되는 run 이 많아도
+ *       뒤의 고아에 닿는다. 끝까지 가면 처음으로.</li>
+ *   <li>전용 스레드에서 돈다(S3 삭제가 다른 @Scheduled 작업을 늦추지 않게). 주기 트리거만 기본 스케줄러가 건다.</li>
  * </ul>
  */
 @Slf4j
@@ -43,37 +57,82 @@ public class SegmentGc {
 
     private final JdbcClient jdbc;
     private final RecordingStore store;
+    private final SegmentStore segments;
     private final ObjectStorage storage;
     private final SegmentProperties props;
-    /** 시험이 기준 시각을 옮길 수 있게. */
+    private final TransactionTemplate tx;
+    /** 시험이 기준 시각·한 번에 볼 run 수를 바꿀 수 있게. */
     Clock clock = Clock.systemUTC();
+    int runsPerTick = RUNS_PER_TICK;
+
+    /** 다음에 이어 볼 위치(마지막으로 본 run). null = 처음부터. */
+    private String[] cursor;
+    /** 지우지 못한 오브젝트 key — 다음 주기에 다시. */
+    private final Set<String> failedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "segment-gc");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean running = new AtomicBoolean();
+
+    @PreDestroy
+    void stop() {
+        worker.shutdownNow();
+    }
 
     @Scheduled(initialDelayString = "${spatialcam.segments.gc-initial-delay-ms:120000}",
             fixedDelayString = "${spatialcam.segments.gc-interval-ms:600000}")
     public void tick() {
+        if (!running.compareAndSet(false, true)) {
+            return;   // 앞 주기가 아직 도는 중
+        }
         try {
-            int removed = sweep();
-            if (removed > 0) {
-                log.info("segment gc: removed {} orphan segment(s)", removed);
-            }
-        } catch (RuntimeException e) {
-            log.warn("segment gc failed: {}", e.toString());
+            worker.execute(() -> {
+                try {
+                    int removed = sweep();
+                    if (removed > 0) {
+                        log.info("segment gc: removed {} orphan segment(s)", removed);
+                    }
+                } catch (RuntimeException e) {
+                    log.warn("segment gc failed: {}", e.toString());
+                } finally {
+                    running.set(false);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            running.set(false);   // 종료 중
         }
     }
 
-    /** @return 지운 조각 수 */
-    public int sweep() {
-        OffsetDateTime cutoff = OffsetDateTime.ofInstant(clock.instant().minus(props.orphanAfter()), ZoneOffset.UTC);
+    /** 시험용: 커서를 처음으로. */
+    synchronized void resetCursor() {
+        cursor = null;
+    }
+
+    /** 한 주기: 지난번 실패 key 재시도 + 다음 runsPerTick run. @return 지운 조각 수 */
+    public synchronized int sweep() {
+        for (String key : List.copyOf(failedKeys)) {
+            if (deleteObject(key)) {
+                failedKeys.remove(key);
+            }
+        }
+        Instant cutoff = clock.instant().minus(props.orphanAfter());
+        String[] from = cursor == null ? new String[] {"", ""} : cursor;
         List<String[]> runs = jdbc.sql("""
-                        select camera_id, run_id from recording_segments where received_at < :cutoff
-                        group by camera_id, run_id limit :limit
+                        select camera_id, run_id from recording_segments
+                        where received_at < :cutoff and (camera_id, run_id) > (:c, :r)
+                        group by camera_id, run_id order by camera_id, run_id limit :limit
                         """)
-                .param("cutoff", cutoff).param("limit", RUNS_PER_TICK)
+                .param("cutoff", OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC)).param("c", from[0]).param("r", from[1])
+                .param("limit", runsPerTick)
                 .query((rs, n) -> new String[] {rs.getString(1), rs.getString(2)}).list();
+        cursor = runs.size() < runsPerTick ? null : runs.get(runs.size() - 1);
         int removed = 0;
         for (String[] run : runs) {
             try {
-                removed += sweepRun(run[0], run[1], cutoff.toInstant());
+                removed += sweepRun(run[0], run[1], cutoff);
             } catch (RuntimeException e) {
                 log.warn("segment gc: run {} skipped: {}", run[1], e.toString());
             }
@@ -85,6 +144,14 @@ public class SegmentGc {
     }
 
     int sweepRun(String camera, String run, Instant cutoff) {
+        Integer n = tx.execute(status -> {
+            segments.lockRun(camera, run);
+            return sweepLocked(camera, run, cutoff);
+        });
+        return n == null ? 0 : n;
+    }
+
+    private int sweepLocked(String camera, String run, Instant cutoff) {
         List<Seg> segs = jdbc.sql("""
                         select segment_index, start_wall_ms, end_wall_ms, received_at, object_key
                         from recording_segments where camera_id = :camera and run_id = :run
@@ -108,7 +175,7 @@ public class SegmentGc {
                 });
         Map<String, EpisodeTimes> alive = store.times(camera, lastWritten.keySet());   // 이벤트가 남은 체류
 
-        List<Seg> orphans = new ArrayList<>();
+        List<Integer> orphans = new ArrayList<>();
         for (Seg s : segs) {
             if (!s.received().isBefore(cutoff)) {
                 continue;
@@ -116,29 +183,59 @@ public class SegmentGc {
             boolean listed = listedOn.getOrDefault(s.index(), Set.of()).stream().anyMatch(alive::containsKey);
             boolean windowed = alive.entrySet().stream().anyMatch(e -> overlaps(s, e.getValue(), lastWritten.get(e.getKey())));
             if (!listed && !windowed) {
-                orphans.add(s);
+                orphans.add(s.index());
             }
         }
         if (orphans.isEmpty()) {
             return 0;
         }
-        jdbc.sql("delete from recording_segments where camera_id = :camera and run_id = :run and segment_index in (:idx)")
-                .param("camera", camera).param("run", run).param("idx", orphans.stream().map(Seg::index).toList()).update();
+        // 기준 조건을 다시 건다(심층 방어 — 잠금 밖에서 행이 바뀌는 경로가 생겨도 방금 받은 조각은 지우지 않게)
+        List<Integer> deleted = jdbc.sql("""
+                        delete from recording_segments
+                        where camera_id = :camera and run_id = :run and segment_index in (:idx) and received_at < :cutoff
+                        returning segment_index
+                        """)
+                .param("camera", camera).param("run", run).param("idx", orphans)
+                .param("cutoff", OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC)).query(Integer.class).list();
+        if (deleted.isEmpty()) {
+            return 0;
+        }
         String prefix = "segments/" + camera.replace('/', '_') + "/" + run + "/";
-        if (orphans.size() == segs.size()) {
-            storage.deletePrefix(prefix);   // run 전체 — 확장자가 바뀐 옛 오브젝트까지
+        boolean runEmpty = jdbc.sql("select not exists (select 1 from recording_segments where camera_id = :camera and run_id = :run)")
+                .param("camera", camera).param("run", run).query(Boolean.class).single();
+        if (runEmpty) {
+            try {
+                storage.deletePrefix(prefix);   // run 전체 — 확장자가 바뀐 옛 오브젝트까지
+            } catch (RuntimeException e) {
+                log.warn("segment gc: prefix delete failed for run {}: {}", run, e.toString());
+                deleted.forEach(i -> EXTENSIONS.forEach(ext -> failedKeys.add(prefix + i + ext)));
+            }
         } else {
-            for (Seg s : orphans) {
-                storage.delete(s.objectKey());
+            for (int i : deleted) {
+                Seg s = byIndex.get(i);
+                if (s != null && !deleteObject(s.objectKey())) {
+                    failedKeys.add(s.objectKey());
+                }
                 for (String ext : EXTENSIONS) {
-                    String key = prefix + s.index() + ext;
-                    if (!key.equals(s.objectKey())) {
-                        storage.delete(key);
+                    String key = prefix + i + ext;
+                    if ((s == null || !key.equals(s.objectKey())) && !deleteObject(key)) {
+                        failedKeys.add(key);
                     }
                 }
             }
         }
-        return orphans.size();
+        return deleted.size();
+    }
+
+    /** 실패해도 던지지 않는다 — 나머지 key 를 계속 지우게. */
+    private boolean deleteObject(String key) {
+        try {
+            storage.delete(key);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn("segment gc: object delete failed: {}", e.getClass().getSimpleName());
+            return false;
+        }
     }
 
     /** 재생과 같은 창(시작 − PRE − 1 s ~ min(ENDED + POST, 그 run 에서 적힌 마지막 끝)). 시작을 모르면 창으로는 잇지 않는다. */
