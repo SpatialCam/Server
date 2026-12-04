@@ -12,44 +12,66 @@ import org.springframework.stereotype.Repository;
 
 import lombok.RequiredArgsConstructor;
 
-/** Postgres 구현. 카메라 조건을 모든 문장에 건다(episode_id·run_id 는 엣지가 정하는 문자열 — 심층 방어). */
+/**
+ * Postgres 구현. 카메라 조건을 모든 문장에 건다(episode_id·run_id 는 엣지가 정하는 문자열 — 심층 방어).
+ * events (camera_id, payload->>'episode_id') where type = 1 인덱스(V21)가 체류 이벤트 조회를 받친다.
+ */
 @Repository
 @RequiredArgsConstructor
 public class JdbcRecordingStore implements RecordingStore {
 
-    private static final String TIMES = """
-            select e.payload ->> 'episode_id' as episode_id,
-                   max(case when coalesce(e.payload ->> 'phase', '') not in ('LOITERING_PHASE_ENDED', '2')
-                            then nullif(e.payload ->> 'episode_start_wall_ms', '')::bigint end) as episode_start_ms,
-                   min(case when coalesce(e.payload ->> 'phase', '') not in ('LOITERING_PHASE_ENDED', '2')
-                            then (extract(epoch from e.wall_time) * 1000)::bigint end) as started_ms,
-                   max(case when e.payload ->> 'phase' in ('LOITERING_PHASE_ENDED', '2')
-                            then (extract(epoch from e.wall_time) * 1000)::bigint end) as ended_ms
-            from events e
-            where e.camera_id = :camera and e.type = 1 and e.payload ->> 'episode_id' in (:episodes)
-            group by 1
-            """;
+    /** STARTED·ENDED 가 같은 episode_start_wall_ms 를 싣는다(proto) — 어느 쪽이 와도 읽는다. 0 은 모름. */
+    private static final String TIMES_CTE = """
+            t as (
+                select e.payload ->> 'episode_id' as episode_id,
+                       max(nullif(nullif(e.payload ->> 'episode_start_wall_ms', '')::bigint, 0)) as episode_start_ms,
+                       min(case when coalesce(e.payload ->> 'phase', '') not in ('LOITERING_PHASE_ENDED', '2')
+                                then (extract(epoch from e.wall_time) * 1000)::bigint end) as started_ms,
+                       max(case when e.payload ->> 'phase' in ('LOITERING_PHASE_ENDED', '2')
+                                then (extract(epoch from e.wall_time) * 1000)::bigint end) as ended_ms
+                from events e
+                where e.camera_id = :camera and e.type = 1 and e.payload ->> 'episode_id' in (:episodes)
+                group by 1
+            )""";
 
-    /** 적힌 run 마다 그 run 의 조각 전부 + 그 episode 가 적힌 마지막 조각 끝. */
-    private static final String SEGMENTS = """
-            with written as (
-                select episode_id, run_id, max(s.end_wall_ms) as last_written_end
+    private static final String TIMES = "with " + TIMES_CTE + " select * from t";
+
+    /**
+     * 적힌 run 마다 요약(마지막으로 적힌 끝·닫힘·마지막 수신·가장 늦은 start)과, 창 근처 조각만:
+     * start < 마지막으로 적힌 끝 이고 end > 체류 시작 − 여유. 체류 시작을 모르면(이벤트 없음) 조각을 읽지 않는다(연결하지 않음).
+     */
+    private static final String RUNS = """
+            with %s,
+            w as (
+                select se.episode_id, se.run_id, max(s.end_wall_ms) as last_written_end
                 from segment_episodes se
                 join recording_segments s using (camera_id, run_id, segment_index)
                 where se.camera_id = :camera and se.episode_id in (:episodes)
-                group by episode_id, run_id
+                group by se.episode_id, se.run_id
+            ),
+            r as (
+                select w.*, agg.closed, agg.last_received, agg.max_start,
+                       coalesce(t.episode_start_ms, t.started_ms + 500) - :margin as window_start
+                from w
+                left join t on t.episode_id = w.episode_id
+                cross join lateral (
+                    select bool_or(x.segment_end in (2, 3)) as closed, max(x.received_at) as last_received,
+                           max(x.start_wall_ms) as max_start
+                    from recording_segments x where x.camera_id = :camera and x.run_id = w.run_id) agg
             )
-            select w.episode_id, w.last_written_end, s.run_id, s.segment_index, s.start_wall_ms, s.end_wall_ms,
-                   s.segment_end, s.content_type, s.init_size, s.total_bytes, s.object_key, s.received_at
-            from written w
-            join recording_segments s on s.camera_id = :camera and s.run_id = w.run_id
-            order by w.episode_id, s.run_id, s.segment_index
-            """;
+            select r.episode_id, r.run_id, r.last_written_end, r.closed, r.last_received, r.max_start,
+                   s.segment_index, s.start_wall_ms, s.end_wall_ms, s.segment_end, s.content_type, s.init_size,
+                   s.total_bytes, s.object_key, s.received_at
+            from r
+            left join recording_segments s on s.camera_id = :camera and s.run_id = r.run_id
+                 and s.start_wall_ms < r.last_written_end and s.end_wall_ms > r.window_start
+            order by r.episode_id, r.run_id, s.segment_index
+            """.formatted(TIMES_CTE);
 
     private final JdbcClient jdbc;
 
     @Override
-    public Map<String, Raw> load(String cameraId, Collection<String> episodeIds) {
+    public Map<String, Raw> load(String cameraId, Collection<String> episodeIds, long linkMarginMs) {
         Map<String, Raw> out = new LinkedHashMap<>();
         if (episodeIds.isEmpty()) {
             return out;
@@ -57,24 +79,33 @@ public class JdbcRecordingStore implements RecordingStore {
         Map<String, EpisodeTimes> times = new HashMap<>();
         jdbc.sql(TIMES).param("camera", cameraId).param("episodes", episodeIds).query(rs -> {
             times.put(rs.getString("episode_id"), new EpisodeTimes(
-                    (Long) rs.getObject("episode_start_ms", Long.class),
-                    (Long) rs.getObject("started_ms", Long.class),
-                    (Long) rs.getObject("ended_ms", Long.class)));
+                    rs.getObject("episode_start_ms", Long.class),
+                    rs.getObject("started_ms", Long.class),
+                    rs.getObject("ended_ms", Long.class)));
         });
-        Map<String, Map<String, List<Segment>>> runs = new LinkedHashMap<>();
-        Map<String, Map<String, Long>> lastWritten = new HashMap<>();
-        jdbc.sql(SEGMENTS).param("camera", cameraId).param("episodes", episodeIds).query(rs -> {
+        Map<String, Map<String, List<Segment>>> segments = new LinkedHashMap<>();
+        Map<String, Map<String, Run>> summaries = new LinkedHashMap<>();
+        jdbc.sql(RUNS).param("camera", cameraId).param("episodes", episodeIds).param("margin", linkMarginMs).query(rs -> {
             String ep = rs.getString("episode_id");
             String run = rs.getString("run_id");
-            runs.computeIfAbsent(ep, k -> new LinkedHashMap<>()).computeIfAbsent(run, k -> new ArrayList<>())
-                    .add(new Segment(run, rs.getInt("segment_index"), rs.getLong("start_wall_ms"),
-                            rs.getLong("end_wall_ms"), rs.getInt("segment_end"), rs.getString("content_type"),
-                            rs.getInt("init_size"), rs.getLong("total_bytes"), rs.getString("object_key"),
-                            rs.getTimestamp("received_at").toInstant()));
-            lastWritten.computeIfAbsent(ep, k -> new HashMap<>()).put(run, rs.getLong("last_written_end"));
+            List<Segment> list = segments.computeIfAbsent(ep, k -> new LinkedHashMap<>())
+                    .computeIfAbsent(run, k -> new ArrayList<>());
+            summaries.computeIfAbsent(ep, k -> new LinkedHashMap<>()).computeIfAbsent(run, k -> {
+                try {
+                    return new Run(list, rs.getLong("last_written_end"), rs.getBoolean("closed"),
+                            rs.getTimestamp("last_received").toInstant(), rs.getLong("max_start"));
+                } catch (java.sql.SQLException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            if (rs.getObject("segment_index") != null) {
+                list.add(new Segment(run, rs.getInt("segment_index"), rs.getLong("start_wall_ms"),
+                        rs.getLong("end_wall_ms"), rs.getInt("segment_end"), rs.getString("content_type"),
+                        rs.getInt("init_size"), rs.getLong("total_bytes"), rs.getString("object_key"),
+                        rs.getTimestamp("received_at").toInstant()));
+            }
         });
-        runs.forEach((ep, byRun) -> out.put(ep, new Raw(times.getOrDefault(ep, new EpisodeTimes(null, null, null)),
-                byRun, lastWritten.get(ep))));
+        summaries.forEach((ep, runs) -> out.put(ep, new Raw(times.getOrDefault(ep, new EpisodeTimes(null, null, null)), runs)));
         return out;
     }
 

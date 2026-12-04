@@ -23,12 +23,28 @@ public interface RecordingStore {
     record EpisodeTimes(Long episodeStartMs, Long startedMs, Long endedMs) {
     }
 
-    /** 체류 하나의 원재료: 시각 + 그 episode 가 적힌 run 들의 조각 전부(적히지 않은 조각 포함 — 창으로 고른다). */
-    record Raw(EpisodeTimes times, Map<String, List<Segment>> runs, Map<String, Long> lastWrittenEndByRun) {
+    /**
+     * 그 episode 가 적힌 run 하나의 요약 + 창 근처 조각.
+     *
+     * @param segments       창 시작 뒤 ~ 마지막으로 적힌 조각 끝 앞의 조각(SQL 에서 자른다 — 2 h run 전체를 읽지 않게)
+     * @param lastWrittenEnd 그 run 에서 그 episode 가 적힌 마지막 조각의 end
+     * @param closed         그 run 에 RUN_END·INTERRUPTED 조각이 있음
+     * @param lastReceived   그 run 의 마지막 수신
+     * @param maxStart       그 run 의 가장 늦은 조각 start(체류 끝 뒤에 조각이 더 있는지 — 체류가 끝났다는 증거)
+     */
+    record Run(List<Segment> segments, long lastWrittenEnd, boolean closed, Instant lastReceived, long maxStart) {
     }
 
-    /** (카메라, episode) 마다. 적힌 조각이 하나도 없는 episode 는 빠진다. */
-    Map<String, Raw> load(String cameraId, Collection<String> episodeIds);
+    /** 체류 하나의 원재료: 시각 + 그 episode 가 적힌 run 들. */
+    record Raw(EpisodeTimes times, Map<String, Run> runs) {
+    }
+
+    /**
+     * (카메라, episode) 마다. 적힌 조각이 하나도 없는 episode 는 빠진다.
+     *
+     * @param linkMarginMs 창 시작 = 체류 시작 − linkMarginMs (PRE + 1 s) — 그보다 앞에서 끝나는 조각은 읽지 않는다
+     */
+    Map<String, Raw> load(String cameraId, Collection<String> episodeIds, long linkMarginMs);
 
     /** 이벤트 id → (카메라, episode). LOITERING 이고 episode_id 가 있는 것만. */
     Map<String, CameraEpisode> episodesOf(Collection<String> eventIds);

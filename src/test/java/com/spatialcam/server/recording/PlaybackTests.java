@@ -33,7 +33,7 @@ class PlaybackTests {
         assertThat(p.items()).extracting(i -> i.segment().index()).containsExactly(2, 3, 4);
         assertThat(p.items()).noneMatch(Playback.Item::discontinuity);
         assertThat(p.live()).isFalse();
-        assertThat(p.inSec()).isEqualTo(1.0);     // 21 − 20
+        assertThat(p.inSec()).isEqualTo(2.0);     // 재생 시작 = 25 − 3 = 22 → 22 − 20 (1 s 는 연결 여유일 뿐)
         assertThat(p.outSec()).isEqualTo(30.0);   // 2 조각(20 s) + (50 − 40)
         assertThat(p.targetDurationSec()).isEqualTo(10);
     }
@@ -49,7 +49,7 @@ class PlaybackTests {
         assertThat(p.items()).hasSize(2);
         assertThat(p.live()).isTrue();
         assertThat(p.outSec()).isNull();
-        assertThat(p.inSec()).isEqualTo(1.0);   // 5 − 3 − 1
+        assertThat(p.inSec()).isEqualTo(2.0);   // 5 − 3
     }
 
     /** 다른 run 은 시각이 겹쳐도 그 run 에 적히지 않았으면 빠지고(raw 에 없음), 적힌 run 사이·빠진 index 는 끊김. */
@@ -58,7 +58,7 @@ class PlaybackTests {
         Map<String, List<Segment>> runs = new LinkedHashMap<>();
         runs.put("r2", List.of(seg("r2", 0, 100, 110, 1), seg("r2", 1, 110, 120, 3)));
         runs.put("r1", List.of(seg("r1", 0, 0, 10, 1), seg("r1", 2, 20, 30, 2)));   // index 1 빠짐
-        Playback p = Playback.of("ep", raw(new EpisodeTimes(T + 4_000, null, null), runs,
+        Playback p = Playback.of("ep", raw(new EpisodeTimes(T + 5_000, null, null), runs,
                 Map.of("r1", T + 30_000, "r2", T + 120_000)), PROPS, NOW);
 
         assertThat(p.items()).extracting(i -> i.segment().runId() + "/" + i.segment().index() + (i.discontinuity() ? "|" : ""))
@@ -74,19 +74,51 @@ class PlaybackTests {
         Playback fromStarted = Playback.of("ep", raw(new EpisodeTimes(0L, T + 9_500, null), Map.of("r1", run),
                 Map.of("r1", T + 20_000)), PROPS, NOW);
         assertThat(fromStarted.items()).extracting(i -> i.segment().index()).containsExactly(0);
-        assertThat(fromStarted.inSec()).isEqualTo(6.0);   // 9.5 + 0.5 − 3 − 1
+        assertThat(fromStarted.inSec()).isEqualTo(7.0);   // 9.5 + 0.5 − 3
 
-        Playback noEvents = Playback.of("ep", raw(new EpisodeTimes(null, null, null), Map.of("r1", run),
-                Map.of("r1", T + 20_000)), PROPS, NOW);
-        assertThat(noEvents.inSec()).isZero();
+        // 체류 시작을 모르면(STARTED·ENDED 둘 다 아직 없음) 연결하지 않는다(검토 S2 — run 처음부터 전부 붙지 않게)
+        assertThat(Playback.of("ep", raw(new EpisodeTimes(null, null, null), Map.of("r1", run),
+                Map.of("r1", T + 20_000)), PROPS, NOW)).isNull();
 
-        Playback onlyUnknown = Playback.of("ep", raw(new EpisodeTimes(null, null, null), Map.of("r1", run.subList(1, 2)),
+        Playback onlyUnknown = Playback.of("ep", raw(new EpisodeTimes(T, null, null), Map.of("r1", run.subList(1, 2)),
                 Map.of("r1", T + 20_000)), PROPS, NOW);
         assertThat(onlyUnknown).isNull();
     }
 
+    /**
+     * 검토 S1: 같은 run 의 다른 체류(B)가 계속 머물러 run 이 열려 있어도, ENDED + POST 까지 조각이 온 체류(A)는 끝난 것 —
+     * live 아님·outSec 있음(재생 목록 ENDLIST). 상한에 걸려 더 적히지 않는 체류도(창 끝 뒤 조각이 있음) 끝난 것.
+     */
+    @Test
+    void aStayEndsEvenWhileItsRunContinuesForAnother() {
+        Instant now = Instant.ofEpochMilli(T + 60_500);
+        List<Segment> run = List.of(seg("r1", 0, 0, 10, 1, T + 10_500), seg("r1", 1, 10, 20, 1, T + 20_500),
+                seg("r1", 2, 20, 30, 1, T + 30_500), seg("r1", 3, 30, 40, 1, T + 40_500),
+                seg("r1", 4, 40, 50, 1, T + 50_500), seg("r1", 5, 50, 60, 1, T + 60_400));
+        // A: ENDED 25 → 끝 27, 적힌 마지막 조각 끝 30(넘치게 적힘 — ENDED 확정 지연)
+        Playback a = Playback.of("A", raw(new EpisodeTimes(T + 5_000, null, T + 25_000), Map.of("r1", run),
+                Map.of("r1", T + 30_000)), PROPS, now);
+        assertThat(a.live()).isFalse();
+        assertThat(a.outSec()).isEqualTo(27.0);   // 목록 = 0~10, 10~20, 20~30 → 끝 27 은 2 조각(20) + 7
+        // 상한: ENDED 없음, 적힌 마지막 끝 20 인데 run 은 60 까지 — 더 적히지 않는 체류
+        Playback capped = Playback.of("C", raw(new EpisodeTimes(T + 5_000, null, null), Map.of("r1", run),
+                Map.of("r1", T + 20_000)), PROPS, now);
+        assertThat(capped.live()).isFalse();
+        // B: 아직 열린 체류(적힌 마지막 조각 = run 의 마지막, 방금 받음)
+        Playback b = Playback.of("B", raw(new EpisodeTimes(T + 35_000, null, null), Map.of("r1", run),
+                Map.of("r1", T + 60_000)), PROPS, now);
+        assertThat(b.live()).isTrue();
+        assertThat(b.outSec()).isNull();
+    }
+
+    /** 저장소가 주는 run 요약을 조각 목록에서 만든다(닫힘·마지막 수신·가장 늦은 start). */
     private static Raw raw(EpisodeTimes t, Map<String, List<Segment>> runs, Map<String, Long> lastWritten) {
-        return new Raw(t, runs, lastWritten);
+        Map<String, RecordingStore.Run> out = new LinkedHashMap<>();
+        runs.forEach((id, segs) -> out.put(id, new RecordingStore.Run(segs, lastWritten.get(id),
+                segs.stream().anyMatch(s -> s.segmentEnd() == 2 || s.segmentEnd() == 3),
+                segs.stream().map(Segment::receivedAt).max(Instant::compareTo).orElseThrow(),
+                segs.stream().mapToLong(Segment::startMs).max().orElseThrow())));
+        return new Raw(t, out);
     }
 
     private static Segment seg(String run, int index, int fromSec, int toSec, int end) {

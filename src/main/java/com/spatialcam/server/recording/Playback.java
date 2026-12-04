@@ -14,12 +14,13 @@ import com.spatialcam.server.recording.RecordingStore.Segment;
  * 체류 하나의 재생 목록(읽을 때 계산 — Proto 85ac1eb episode_ids 주석의 연결 규칙).
  *
  * <ul>
- *   <li>창 시작 = episode_start_wall_ms(0·없음이면 STARTED 발생 + 0.5 s) − PRE − 1 s. 체류 이벤트가 하나도 없으면 시작 제한 없음.</li>
+ *   <li>창 시작 = episode_start_wall_ms(STARTED·ENDED 어느 쪽에서든, 0·없음이면 STARTED 발생 + 0.5 s) − PRE − 1 s.
+ *       체류 시작을 모르면(이벤트가 아직 없음) 연결하지 않는다.</li>
  *   <li>그 episode 가 적힌 run 마다 끝 = min(ENDED + POST, 그 run 에서 적힌 마지막 조각 끝), ENDED 가 없으면 뒤쪽.</li>
  *   <li>그 run 안에서 [시작, 끝] 과 겹치는 조각(적히지 않은 앞 조각 포함). 다른 run 은 시각이 겹쳐도 넣지 않는다.</li>
  *   <li>재생 가능한 형식(TS·fMP4)만. run 순서 = 첫 조각 시작 순. run 사이와 index 가 빠진 곳에 discontinuity.</li>
- *   <li>live = 넣은 run 중 하나라도 아직 안 끝남(RUN_END·INTERRUPTED 조각 없음 + 마지막 수신이 runIdle 안).</li>
- *   <li>inSec/outSec = 재생 목록 시간축(조각 길이의 합)에서 창의 시작·끝. live 면 outSec null.</li>
+ *   <li>live = 넣은 run 중 하나라도 그 체류가 아직 안 끝남({@link #stayEnded}) — 재생 목록의 ENDLIST 와 같은 판정.</li>
+ *   <li>inSec = 재생 목록 시간축에서 체류 시작 − PRE, outSec = 창 끝. live 면 outSec null.</li>
  * </ul>
  *
  * @param items 재생 순서의 조각과 그 앞의 끊김 여부
@@ -34,23 +35,27 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         }
     }
 
-    /** @return 재생할 조각이 없으면 null */
+    /** @return 재생할 조각이 없거나 체류 시작을 모르면(이벤트가 아직 없음) null — 시작을 모르면 연결하지 않는다 */
     static Playback of(String episodeId, Raw raw, SegmentProperties props, Instant now) {
         RecordingStore.EpisodeTimes t = raw.times();
         Long start = t.episodeStartMs() != null && t.episodeStartMs() > 0 ? t.episodeStartMs()
                 : t.startedMs() != null ? Long.valueOf(t.startedMs() + 500) : null;
-        long windowStart = start == null ? Long.MIN_VALUE : start - props.preMs() - 1000;
+        if (start == null) {
+            return null;
+        }
+        long windowStart = start - linkMarginMs(props);
 
-        List<Map.Entry<String, List<Segment>>> runs = new ArrayList<>(raw.runs().entrySet());
-        runs.sort(Comparator.comparingLong(e -> e.getValue().stream().mapToLong(Segment::startMs).min().orElse(0)));
+        List<Map.Entry<String, RecordingStore.Run>> runs = new ArrayList<>(raw.runs().entrySet());
+        runs.sort(Comparator.comparingLong(e -> e.getValue().segments().stream().mapToLong(Segment::startMs).min()
+                .orElse(Long.MAX_VALUE)));
 
         List<Item> items = new ArrayList<>();
         boolean live = false;
         long lastEnd = Long.MIN_VALUE;   // 마지막으로 넣은 run 의 창 끝
-        for (Map.Entry<String, List<Segment>> run : runs) {
-            long written = raw.lastWrittenEndByRun().get(run.getKey());
-            long end = t.endedMs() == null ? written : Math.min(t.endedMs() + props.postMs(), written);
-            List<Segment> chosen = run.getValue().stream()
+        for (Map.Entry<String, RecordingStore.Run> e : runs) {
+            RecordingStore.Run run = e.getValue();
+            long end = t.endedMs() == null ? run.lastWrittenEnd() : Math.min(t.endedMs() + props.postMs(), run.lastWrittenEnd());
+            List<Segment> chosen = run.segments().stream()
                     .filter(s -> PLAYABLE.contains(s.contentType()))
                     .filter(s -> s.startMs() < end && s.endMs() > windowStart)
                     .sorted(Comparator.comparingInt(Segment::index))
@@ -62,14 +67,15 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
                 boolean gap = i == 0 ? !items.isEmpty() : chosen.get(i).index() != chosen.get(i - 1).index() + 1;
                 items.add(new Item(chosen.get(i), gap));
             }
-            live |= !ended(run.getValue(), props, now);
+            live |= !stayEnded(run, t, end, props, now);
             lastEnd = end;
         }
         if (items.isEmpty()) {
             return null;
         }
         Segment first = items.get(0).segment();
-        double in = start == null ? 0 : Math.max(0, windowStart - first.startMs()) / 1000.0;   // MIN_VALUE − x 는 넘친다
+        // 재생 시작은 시작 − PRE(1 s 는 연결 여유일 뿐 — 검토 nit)
+        double in = Math.max(0, start - props.preMs() - first.startMs()) / 1000.0;
         Double out = null;
         if (!live) {
             double before = 0;
@@ -83,10 +89,25 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         return new Playback(episodeId, List.copyOf(items), live, in, out);
     }
 
-    static boolean ended(List<Segment> run, SegmentProperties props, Instant now) {
-        boolean closed = run.stream().anyMatch(s -> s.segmentEnd() == 2 || s.segmentEnd() == 3);
-        Instant lastReceived = run.stream().map(Segment::receivedAt).max(Comparator.naturalOrder()).orElse(Instant.EPOCH);
-        return closed || lastReceived.plus(props.runIdle()).isBefore(now);
+    /** 창 시작 = 체류 시작 − PRE − 1 s(키프레임 정렬·시각 어긋남 여유). */
+    static long linkMarginMs(SegmentProperties props) {
+        return props.preMs() + 1000;
+    }
+
+    /**
+     * 이 run 에서 그 체류의 영상이 다 왔는가(검토 S1 — run 이 아니라 체류 기준. 같은 run 의 다른 체류가 계속 머물러도 끝난 체류는
+     * 끝난 것으로). 다음 중 하나:
+     * <ul>
+     *   <li>run 이 끝남(RUN_END·INTERRUPTED, 또는 run-idle 동안 새 조각 없음 — 잠정, 늦은 조각이 오면 다시 계산)</li>
+     *   <li>ENDED 가 있고 ENDED + POST 까지 적힌 조각이 왔음</li>
+     *   <li>그 run 에 창 끝 뒤에서 시작하는 조각이 있음(상한에 걸렸거나 더 이상 적히지 않음)</li>
+     * </ul>
+     */
+    static boolean stayEnded(RecordingStore.Run run, RecordingStore.EpisodeTimes t, long end, SegmentProperties props,
+                             Instant now) {
+        boolean runEnded = run.closed() || run.lastReceived().plus(props.runIdle()).isBefore(now);
+        boolean endedCovered = t.endedMs() != null && t.endedMs() + props.postMs() <= run.lastWrittenEnd();
+        return runEnded || endedCovered || run.maxStart() >= end;
     }
 
     /** EXT-X-TARGETDURATION = ceil(가장 긴 조각 길이). */

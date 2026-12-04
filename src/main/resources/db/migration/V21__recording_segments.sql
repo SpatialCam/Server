@@ -38,5 +38,8 @@ create table segment_episodes (
 -- GC(수신 24 h 뒤 고아 정리)의 범위 조회용(검토 후속 3 — verify1204·운영에 V21 적용 전이라 이 파일에 넣는다).
 create index recording_segments_received_idx on recording_segments (received_at);
 
+-- 체류 이벤트 찾기(재생 창의 체류 시각, 조각 도착 신호의 대상 이벤트) — 피드마다·조각마다 돈다(검토 S4). type 1 = LOITERING.
+create index events_loitering_episode_idx on events (camera_id, (payload ->> 'episode_id')) where type = 1;
+
 -- 재전송 교체·cascade 삭제용.
 create index segment_episodes_segment_idx on segment_episodes (camera_id, run_id, segment_index);

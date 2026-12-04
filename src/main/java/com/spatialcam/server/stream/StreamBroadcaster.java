@@ -1,6 +1,7 @@
 package com.spatialcam.server.stream;
 
 import java.util.Arrays;
+import java.util.List;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -47,6 +48,56 @@ public class StreamBroadcaster {
     private final CameraService cameras;
     /** event.created 의 접기 관계(같은 도착 — {@link com.spatialcam.server.event.EventFolds}). */
     private final EventFeedStore feed;
+    /** 조각 도착 → 그 체류의 이벤트 id. */
+    private final com.spatialcam.server.recording.RecordingStore recordings;
+
+    /** 조각 신호를 (카메라, episode) 마다 이만큼 모았다가 한 번 보낸다(밀린 조각 수백 개가 한꺼번에 와도 event.updated 는 체류당 한 번). */
+    static final long SEGMENT_COALESCE_MS = 3000;
+    private final java.util.Set<String> pendingSegments = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.ScheduledExecutorService segmentTimer =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "sse-segment-coalesce");
+                t.setDaemon(true);
+                return t;
+            });
+
+    @jakarta.annotation.PreDestroy
+    void stopSegmentTimer() {
+        segmentTimer.shutdownNow();
+    }
+
+    /**
+     * 연속 녹화 조각 저장(검토 S3) → 그 조각에 적힌 체류의 이벤트마다 event.updated(피드가 recording 을 다시 받는다). 수신 경로(gRPC
+     * ack 전)에서는 예약만 하고, 체류 이벤트 조회·전송은 모았다가 타이머 스레드에서. 클립 신호(ClipStored)를 다시 쓰지 않는다 —
+     * 검색 인덱서를 깨우지 않게.
+     */
+    @EventListener
+    public void on(com.spatialcam.server.clip.SegmentStored e) {
+        for (String episode : e.episodeIds()) {
+            String key = e.cameraId() + "\n" + episode;
+            if (pendingSegments.add(key)) {
+                try {
+                    segmentTimer.schedule(() -> flushSegment(key, e.cameraId(), episode), SEGMENT_COALESCE_MS,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.RejectedExecutionException ex) {
+                    pendingSegments.remove(key);   // 종료 중
+                }
+            }
+        }
+    }
+
+    private void flushSegment(String key, String cameraId, String episode) {
+        pendingSegments.remove(key);   // 먼저 지운다: 조회 중에 온 조각은 다음 묶음으로
+        try {
+            List<Named> signals = recordings.eventsOf(cameraId, List.of(episode)).stream()
+                    .map(id -> new Named(EVENT_UPDATED, new EventUpdatedSignal(id, cameraId))).toList();
+            if (!signals.isEmpty()) {
+                toOwnerOf(cameraId, signals.toArray(Named[]::new));
+            }
+        } catch (RuntimeException ex) {
+            log.warn("sse segment signal for camera={} dropped: {}", cameraId, ex.getClass().getSimpleName());
+        }
+    }
 
     /** 클라이언트에게 보내는 내용 — 식별자만 (내용은 REST 로 다시 받는다). */
     public record UnknownSignal(String eventId, String cameraId) {

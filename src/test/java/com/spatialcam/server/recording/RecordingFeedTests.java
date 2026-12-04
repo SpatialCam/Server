@@ -110,7 +110,7 @@ class RecordingFeedTests {
 
         Map<String, Object> rec = (Map<String, Object>) item(started).get("recording");
         assertThat(rec).containsEntry("hls", "/api/events/" + started + "/hls/index.m3u8").containsEntry("live", false);
-        assertThat(((Number) rec.get("inSec")).doubleValue()).isEqualTo(1.0);
+        assertThat(((Number) rec.get("inSec")).doubleValue()).isEqualTo(2.0);   // 시작 5 − pre 3
         assertThat(((Number) rec.get("outSec")).doubleValue()).isEqualTo(28.0);   // ENDED 26 + post 2
         assertThat(((Map<String, Object>) item(ended).get("recording")).get("hls"))
                 .isEqualTo("/api/events/" + ended + "/hls/index.m3u8");

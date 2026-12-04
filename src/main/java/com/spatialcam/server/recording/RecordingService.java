@@ -10,12 +10,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
-import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
-import com.spatialcam.server.clip.ClipStored;
-import com.spatialcam.server.clip.SegmentStored;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -33,7 +29,6 @@ public class RecordingService {
     private final SegmentProperties props;
     /** 시험이 run 끝 판정 시각을 고정할 수 있게 바꿀 수 있다(빈 Clock 은 없다 — SearchService 와 같은 기본). */
     Clock clock = Clock.systemUTC();
-    private final ApplicationEventPublisher events;
 
     /**
      * 피드 항목의 recording 필드.
@@ -57,7 +52,7 @@ public class RecordingService {
                 .collect(Collectors.groupingBy(e -> e.getValue().cameraId()));
         byCamera.forEach((camera, list) -> {
             Map<String, RecordingStore.Raw> raw = store.load(camera,
-                    list.stream().map(e -> e.getValue().episodeId()).distinct().toList());
+                    list.stream().map(e -> e.getValue().episodeId()).distinct().toList(), Playback.linkMarginMs(props));
             Map<String, Playback> computed = new HashMap<>();
             raw.forEach((ep, r) -> {
                 Playback p = Playback.of(ep, r, props, clock.instant());
@@ -81,7 +76,8 @@ public class RecordingService {
         if (ce == null) {
             return Optional.empty();
         }
-        RecordingStore.Raw raw = store.load(ce.cameraId(), List.of(ce.episodeId())).get(ce.episodeId());
+        RecordingStore.Raw raw = store.load(ce.cameraId(), List.of(ce.episodeId()), Playback.linkMarginMs(props))
+                .get(ce.episodeId());
         return raw == null ? Optional.empty() : Optional.ofNullable(Playback.of(ce.episodeId(), raw, props, clock.instant()));
     }
 
@@ -89,18 +85,4 @@ public class RecordingService {
         return "/api/events/" + URLEncoder.encode(eventId, StandardCharsets.UTF_8).replace("+", "%20") + "/hls/index.m3u8";
     }
 
-    /**
-     * 조각 도착 → 그 조각에 적힌 체류의 이벤트마다 event.updated(클립 도착과 같은 신호 — 피드가 recording 을 다시 받는다).
-     * 적히지 않은 앞 조각은 그 체류의 STARTED 이전 구간이라 그때 신호할 이벤트가 아직 없다. 부가 기능이라 실패는 로그만.
-     */
-    @EventListener
-    public void on(SegmentStored e) {
-        try {
-            for (String eventId : store.eventsOf(e.cameraId(), e.episodeIds())) {
-                events.publishEvent(new ClipStored(eventId, e.cameraId()));
-            }
-        } catch (RuntimeException ex) {
-            log.warn("segment signal failed (camera={}): {}", e.cameraId(), ex.getClass().getSimpleName());
-        }
-    }
 }
