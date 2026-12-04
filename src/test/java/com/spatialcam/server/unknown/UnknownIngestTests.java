@@ -150,6 +150,31 @@ class UnknownIngestTests {
         assertThat(objectBytes("snapshots/" + id + ".jpg")).isEqualTo(jpeg);
     }
 
+    /**
+     * 수신 상한 16 MiB(application.properties): 옛 기본값 4 MiB 를 넘는 사진(엣지 F — 장면 사진 + 원본 crop)도 받는다.
+     * 상한을 넘으면 RESOURCE_EXHAUSTED — 엣지는 그 코드가 반복되면 그 레코드만 dead-letter 로 보낸다(엣지 안전망).
+     */
+    @Test
+    void aDetectionAboveTheOldFourMebibyteDefaultIsAccepted() {
+        String id = uniqueId();
+        byte[] jpeg = randomBytes(6 * 1024 * 1024);
+
+        assertThat(send(unknownEvent(id, "unknown-3", jpeg, 512)).getAccepted()).isTrue();
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(snapshotStatus(id)).isEqualTo("stored"));
+        assertThat(objectBytes("snapshots/" + id + ".jpg")).isEqualTo(jpeg);
+    }
+
+    @Test
+    void aMessageAboveTheLimitIsResourceExhausted() {
+        String id = uniqueId();
+        assertThatThrownBy(() -> send(unknownEvent(id, "unknown-3", randomBytes(17 * 1024 * 1024), 512)))
+                .isInstanceOfSatisfying(io.grpc.StatusRuntimeException.class, e ->
+                        assertThat(e.getStatus().getCode()).isEqualTo(io.grpc.Status.Code.RESOURCE_EXHAUSTED));
+        assertThat(jdbc.sql("select count(*) from events where event_id = ?").param(id).query(Integer.class).single())
+                .isZero();
+    }
+
     // ---------------------------------------------------------------- 멱등 + 1회 알림
 
     @Test
