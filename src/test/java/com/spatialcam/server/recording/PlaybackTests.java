@@ -17,7 +17,7 @@ import com.spatialcam.server.recording.RecordingStore.Segment;
 /** 체류 창 계산(Proto 85ac1eb episode_ids 주석) — pre 3 s, post 2 s, run-idle 60 s. 조각 10 s. */
 class PlaybackTests {
 
-    static final SegmentProperties PROPS = new SegmentProperties(3, 2, Duration.ofSeconds(60), Duration.ofHours(24));
+    static final SegmentProperties PROPS = new SegmentProperties(3, 2, Duration.ofSeconds(60), Duration.ofHours(24), 10);
     static final long T = 1_000_000_000L;
     static final Instant NOW = Instant.ofEpochMilli(T + 3_600_000);   // 한참 뒤 — idle 로 끝난 run
 
@@ -35,7 +35,7 @@ class PlaybackTests {
         assertThat(p.live()).isFalse();
         assertThat(p.inSec()).isEqualTo(2.0);     // 재생 시작 = 25 − 3 = 22 → 22 − 20 (1 s 는 연결 여유일 뿐)
         assertThat(p.outSec()).isEqualTo(30.0);   // 2 조각(20 s) + (50 − 40)
-        assertThat(p.targetDurationSec()).isEqualTo(10);
+        assertThat(p.targetDurationSec()).isEqualTo(11);   // segment-sec + 1 이 하한
     }
 
     /** 진행 중: ENDED 없음 → 적힌 마지막 조각까지, run 이 안 끝났으면 live·outSec null. */
@@ -109,6 +109,23 @@ class PlaybackTests {
                 Map.of("r1", T + 60_000)), PROPS, now);
         assertThat(b.live()).isTrue();
         assertThat(b.outSec()).isNull();
+    }
+
+    /** 검토 S3: 녹화 중 목록은 같은 run 의 첫 빈 index 직전까지(늦은 조각이 목록 중간에 끼지 않게). 끝나면 끊김 표시로 모두. */
+    @Test
+    void liveListStopsBeforeTheFirstMissingIndex() {
+        List<Segment> run = List.of(seg("r1", 0, 0, 10, 1, NOW.toEpochMilli() - 3000), seg("r1", 2, 20, 30, 1, NOW.toEpochMilli() - 1000));
+        Playback live = Playback.of("ep", raw(new EpisodeTimes(T + 5_000, null, null), Map.of("r1", run),
+                Map.of("r1", T + 30_000)), PROPS, NOW);
+        assertThat(live.live()).isTrue();
+        assertThat(live.items()).extracting(i -> i.segment().index()).containsExactly(0);
+        assertThat(live.targetDurationSec()).isEqualTo(11);   // segment-sec + 1 고정
+
+        List<Segment> closed = List.of(run.get(0), seg("r1", 2, 20, 30, 2, NOW.toEpochMilli() - 1000));
+        Playback ended = Playback.of("ep", raw(new EpisodeTimes(T + 5_000, null, null), Map.of("r1", closed),
+                Map.of("r1", T + 30_000)), PROPS, NOW);
+        assertThat(ended.live()).isFalse();
+        assertThat(ended.items()).extracting(Playback.Item::discontinuity).containsExactly(false, true);
     }
 
     /** 저장소가 주는 run 요약을 조각 목록에서 만든다(닫힘·마지막 수신·가장 늦은 start). */

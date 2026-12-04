@@ -70,9 +70,9 @@ public class RecordingService {
         return out;
     }
 
-    /** 이벤트 하나의 재생 목록 재료(소유 확인 뒤에 부를 것). 조각이 없으면 empty. */
-    public Optional<Playback> forEvent(String eventId) {
-        RecordingStore.CameraEpisode ce = store.episodesOf(List.of(eventId)).get(eventId);
+    /** 내 이벤트 하나의 재생 목록 재료(소유 확인 포함 — 조회 3번). 남의 것·조각 없음은 empty. */
+    public Optional<Playback> forOwnedEvent(long ownerId, String eventId) {
+        RecordingStore.CameraEpisode ce = store.ownedEpisode(ownerId, eventId).orElse(null);
         if (ce == null) {
             return Optional.empty();
         }

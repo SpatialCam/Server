@@ -32,7 +32,11 @@ public final class HlsPlaylist {
         m.append("#EXTM3U\n#EXT-X-VERSION:7\n");
         m.append("#EXT-X-TARGETDURATION:").append(p.targetDurationSec()).append('\n');
         m.append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-INDEPENDENT-SEGMENTS\n");
-        if (p.inSec() > 0) {
+        if (p.live()) {
+            // 녹화 중: 조각은 뒤에만 붙는다(첫 빈 index 직전까지만 내므로). EXT-X-START 는 넣지 않는다 — hls.js·Safari 가 라이브 끝보다
+            // 먼저 따르는데, 진행 중 체류는 라이브 끝 근처에서 재생하고 "처음부터 보기"(inSec)는 화면이 한다(사용자 결정 12-04)
+            m.append("#EXT-X-PLAYLIST-TYPE:EVENT\n");
+        } else {
             m.append("#EXT-X-START:TIME-OFFSET=").append(num(p.inSec())).append(",PRECISE=YES\n");
         }
         String previousType = null;
@@ -62,7 +66,8 @@ public final class HlsPlaylist {
     }
 
     static String uri(Segment s) {
-        return "seg/" + s.runId() + "/" + s.index() + extension(s.contentType());
+        return "seg/" + java.net.URLEncoder.encode(s.runId(), java.nio.charset.StandardCharsets.UTF_8) + "/" + s.index()
+                + extension(s.contentType());
     }
 
     /** 경로 확장자 — run(조각)의 content_type 으로 정한다. 재생 목록에 들어가는 것은 이 둘뿐(Playback.PLAYABLE). */
@@ -105,13 +110,20 @@ public final class HlsPlaylist {
             String b = spec.substring(dash + 1).trim();
             if (a.isEmpty()) {                       // bytes=-N : 끝 N 바이트
                 long n = Long.parseLong(b);
-                return n <= 0 ? Optional.empty() : Optional.of(new Span(Math.max(0, size - n), size - 1, true));
+                if (n < 0) {
+                    return Optional.of(whole);       // "bytes=--5" — 문법 오류는 무시(RFC 9110)
+                }
+                return n == 0 ? Optional.empty() : Optional.of(new Span(Math.max(0, size - n), size - 1, true));
             }
             long first = Long.parseLong(a);
-            long last = b.isEmpty() ? size - 1 : Math.min(Long.parseLong(b), size - 1);
-            if (first < 0 || first >= size || first > last) {
-                return Optional.empty();
+            long lastAsked = b.isEmpty() ? Long.MAX_VALUE : Long.parseLong(b);
+            if (first < 0 || lastAsked < first) {
+                return Optional.of(whole);           // first > last — 유효하지 않은 range-spec 은 무시
             }
+            if (first >= size) {
+                return Optional.empty();             // 만족할 수 없음 → 416
+            }
+            long last = Math.min(lastAsked, size - 1);
             return Optional.of(new Span(first, last, true));
         } catch (NumberFormatException e) {
             return Optional.of(whole);

@@ -25,7 +25,7 @@ import com.spatialcam.server.recording.RecordingStore.Segment;
  *
  * @param items 재생 순서의 조각과 그 앞의 끊김 여부
  */
-public record Playback(String episodeId, List<Item> items, boolean live, double inSec, Double outSec) {
+public record Playback(String episodeId, List<Item> items, boolean live, double inSec, Double outSec, int minTargetSec) {
 
     public static final Set<String> PLAYABLE = Set.of("video/mp2t", "video/mp4");
 
@@ -73,6 +73,9 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
         if (items.isEmpty()) {
             return null;
         }
+        if (live) {
+            items = untilFirstGap(items);
+        }
         Segment first = items.get(0).segment();
         // 재생 시작은 시작 − PRE(1 s 는 연결 여유일 뿐 — 검토 nit)
         double in = Math.max(0, start - props.preMs() - first.startMs()) / 1000.0;
@@ -86,7 +89,22 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
             out = before + (Math.min(lastEnd, last.endMs()) - last.startMs()) / 1000.0;
             out = Math.max(out, in);
         }
-        return new Playback(episodeId, List.copyOf(items), live, in, out);
+        return new Playback(episodeId, List.copyOf(items), live, in, out, props.segmentSec() + 1);
+    }
+
+    /**
+     * 녹화 중 목록은 첫 빈 index 직전까지만(검토 S3): MEDIA-SEQUENCE 가 0 고정이라 늦게 온 조각이 목록 중간에 끼면 hls.js 의 순번이
+     * 어긋난다. 빈 곳 뒤는 빈 곳이 채워지거나 체류가 끝나(ENDLIST — 끝난 목록은 끊김 표시로 모두 낸다) 나온다. run 경계의
+     * 끊김(앞 run 은 이미 끝남)은 남긴다.
+     */
+    static List<Item> untilFirstGap(List<Item> items) {
+        for (int i = 1; i < items.size(); i++) {
+            Item cur = items.get(i);
+            if (cur.discontinuity() && cur.segment().runId().equals(items.get(i - 1).segment().runId())) {
+                return items.subList(0, i);
+            }
+        }
+        return items;
     }
 
     /** 창 시작 = 체류 시작 − PRE − 1 s(키프레임 정렬·시각 어긋남 여유). */
@@ -112,6 +130,6 @@ public record Playback(String episodeId, List<Item> items, boolean live, double 
 
     /** EXT-X-TARGETDURATION = ceil(가장 긴 조각 길이). */
     public int targetDurationSec() {
-        return (int) Math.ceil(items.stream().mapToDouble(Item::durationSec).max().orElse(1));
+        return Math.max(minTargetSec, (int) Math.ceil(items.stream().mapToDouble(Item::durationSec).max().orElse(1)));
     }
 }

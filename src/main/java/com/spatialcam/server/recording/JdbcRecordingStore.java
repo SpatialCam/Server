@@ -24,7 +24,8 @@ public class JdbcRecordingStore implements RecordingStore {
     private static final String TIMES_CTE = """
             t as (
                 select e.payload ->> 'episode_id' as episode_id,
-                       max(nullif(nullif(e.payload ->> 'episode_start_wall_ms', '')::bigint, 0)) as episode_start_ms,
+                       max(case when e.payload ->> 'episode_start_wall_ms' ~ '^[0-9]{1,18}$'   -- 이상값이 500 이 되지 않게
+                                then nullif((e.payload ->> 'episode_start_wall_ms')::bigint, 0) end) as episode_start_ms,
                        min(case when coalesce(e.payload ->> 'phase', '') not in ('LOITERING_PHASE_ENDED', '2')
                                 then (extract(epoch from e.wall_time) * 1000)::bigint end) as started_ms,
                        max(case when e.payload ->> 'phase' in ('LOITERING_PHASE_ENDED', '2')
@@ -116,6 +117,17 @@ public class JdbcRecordingStore implements RecordingStore {
         });
         summaries.forEach((ep, runs) -> out.put(ep, new Raw(times.getOrDefault(ep, new EpisodeTimes(null, null, null)), runs)));
         return out;
+    }
+
+    @Override
+    public java.util.Optional<CameraEpisode> ownedEpisode(long ownerId, String eventId) {
+        return jdbc.sql("""
+                        select e.camera_id, e.payload ->> 'episode_id' as episode_id from events e
+                        where e.event_id = :id and e.type = 1 and coalesce(e.payload ->> 'episode_id', '') <> ''
+                          and e.camera_id in (select camera_id from cameras where owner_id = :owner)
+                        """)
+                .param("id", eventId).param("owner", ownerId)
+                .query((rs, n) -> new CameraEpisode(rs.getString(1), rs.getString(2))).optional();
     }
 
     @Override

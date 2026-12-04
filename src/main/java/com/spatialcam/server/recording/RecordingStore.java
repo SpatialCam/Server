@@ -49,6 +49,12 @@ public interface RecordingStore {
     /** 그 카메라에서 이 episode 들의 체류 시각(이벤트가 하나라도 있는 episode 만 — GC 의 "남아 있음" 판정). */
     Map<String, EpisodeTimes> times(String cameraId, Collection<String> episodeIds);
 
+    /**
+     * 재생 목록 API 의 소유 확인 + episode 를 한 번에(검토 S2 — 피드 조회 전체를 돌리지 않는다). 내 카메라의 LOITERING 이벤트이고
+     * episode_id 가 있을 때만. (삭제된 사람 제외 규칙은 UNKNOWN_DETECTED 에만 걸리므로 LOITERING 에는 해당 없다.)
+     */
+    java.util.Optional<CameraEpisode> ownedEpisode(long ownerId, String eventId);
+
     /** 이벤트 id → (카메라, episode). LOITERING 이고 episode_id 가 있는 것만. */
     Map<String, CameraEpisode> episodesOf(Collection<String> eventIds);
 

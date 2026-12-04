@@ -126,6 +126,12 @@ class HlsApiTests {
         assertThat(whole.getBody()).isEqualTo(video);
         assertThat(whole.getHeaders().getContentType().toString()).isEqualTo("video/mp2t");
         assertThat(whole.getHeaders().getFirst("Accept-Ranges")).isEqualTo("bytes");
+        assertThat(whole.getHeaders().getCacheControl()).isEqualTo("no-store");
+
+        ResponseEntity<Void> head = http.head().uri(java.net.URI.create("http://localhost:" + port + base + "seg/" + run + "/1.ts"))
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
+        assertThat(head.getStatusCode().value()).isEqualTo(200);
+        assertThat(head.getHeaders().getContentLength()).isEqualTo(1000);
 
         ResponseEntity<byte[]> part = get(alice, base + "seg/" + run + "/1.ts", "bytes=10-19", byte[].class);
         assertThat(part.getStatusCode().value()).isEqualTo(206);

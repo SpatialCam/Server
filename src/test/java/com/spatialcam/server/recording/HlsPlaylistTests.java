@@ -18,7 +18,7 @@ class HlsPlaylistTests {
     void endedTsStayHasStartDiscontinuityAndEndlist() {
         Playback p = new Playback("ep", List.of(
                 new Playback.Item(ts("cam-1-5-r1", 0, 0, 10_000), false),
-                new Playback.Item(ts("cam-1-5-r1", 2, 20_000, 30_500), true)), false, 1.5, 12.0);
+                new Playback.Item(ts("cam-1-5-r1", 2, 20_000, 30_500), true)), false, 1.5, 12.0, 11);
 
         assertThat(HlsPlaylist.render(p)).isEqualTo("""
                 #EXTM3U
@@ -42,10 +42,11 @@ class HlsPlaylistTests {
         Playback p = new Playback("ep", List.of(
                 new Playback.Item(mp4("cam-1-5-r1", 0, 0), false),
                 new Playback.Item(mp4("cam-1-5-r1", 1, 10_000), false),
-                new Playback.Item(mp4("cam-1-6-r1", 0, 50_000), true)), true, 0, null);
+                new Playback.Item(mp4("cam-1-6-r1", 0, 50_000), true)), true, 2.0, null, 11);
 
         String m = HlsPlaylist.render(p);
-        assertThat(m).doesNotContain("EXT-X-ENDLIST").doesNotContain("EXT-X-START");
+        // 녹화 중: START 없음(라이브 끝 근처 재생 — 처음부터 보기는 화면이 inSec 으로), PLAYLIST-TYPE EVENT
+        assertThat(m).doesNotContain("EXT-X-ENDLIST").doesNotContain("EXT-X-START").contains("#EXT-X-PLAYLIST-TYPE:EVENT\n");
         assertThat(m.split("#EXT-X-MAP:", -1)).hasSize(3);   // 첫 조각 + 끊김 뒤
         assertThat(m).contains("#EXT-X-MAP:URI=\"seg/cam-1-5-r1/0.m4s\",BYTERANGE=\"662@0\"\n#EXTINF:10.000,\n"
                 + "#EXT-X-BYTERANGE:9338@662\nseg/cam-1-5-r1/0.m4s\n#EXTINF:10.000,\n#EXT-X-BYTERANGE:9338@662\nseg/cam-1-5-r1/1.m4s\n"
@@ -61,9 +62,17 @@ class HlsPlaylistTests {
         assertThat(HlsPlaylist.range("bytes=-30", 100)).hasValue(new HlsPlaylist.Span(70, 99, true));
         assertThat(HlsPlaylist.range("bytes=0-1,5-6", 100)).hasValue(new HlsPlaylist.Span(0, 99, false));
         assertThat(HlsPlaylist.range("bytes=x-y", 100)).hasValue(new HlsPlaylist.Span(0, 99, false));
+        assertThat(HlsPlaylist.range("bytes=--5", 100)).hasValue(new HlsPlaylist.Span(0, 99, false));
+        assertThat(HlsPlaylist.range("bytes=20-10", 100)).hasValue(new HlsPlaylist.Span(0, 99, false));
         assertThat(HlsPlaylist.range("bytes=100-", 100)).isEmpty();
-        assertThat(HlsPlaylist.range("bytes=20-10", 100)).isEmpty();
         assertThat(HlsPlaylist.range("bytes=-0", 100)).isEmpty();
+    }
+
+    @Test
+    void endedListAlwaysStartsAtInSecAndRunIdIsEncoded() {
+        Playback p = new Playback("ep", List.of(new Playback.Item(ts("cam:1-5-r1", 0, 0, 10_000), false)), false, 0, 10.0, 11);
+        assertThat(HlsPlaylist.render(p)).contains("#EXT-X-START:TIME-OFFSET=0.000,PRECISE=YES\n", "seg/cam%3A1-5-r1/0.ts\n")
+                .doesNotContain("PLAYLIST-TYPE");
     }
 
     @Test
