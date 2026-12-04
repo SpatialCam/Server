@@ -525,6 +525,95 @@ class ProfileApiTests {
                 .query(Boolean.class).single()).isTrue();
     }
 
+    // ---------------------------------------------------------------- 합쳐진 후보 사진 목록·대표 사진 (R2)
+
+    /** 사진 보기 목록: 최근 감지부터, 사진 링크, 지금 대표 사진 표시(자동 = 가장 최근 사진). */
+    @Test
+    void linkedCandidatesAreListedNewestFirstWithTheRepresentativeMarked() throws Exception {
+        String a = seedUnknownAt("unknown-5", randomBytes(100), Instant.now().minusSeconds(60));
+        String b = seedUnknownAt("unknown-9", randomBytes(200), Instant.now());
+        String id = (String) post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, b)))
+                .getBody().get("profileId");
+
+        List<Map<String, Object>> linked = linked(id);
+
+        assertThat(linked).extracting(u -> u.get("eventId")).containsExactly(b, a);
+        assertThat(linked).extracting(u -> u.get("representative")).containsExactly(true, false);
+        assertThat(linked.get(1)).containsEntry("localId", "unknown-5").containsKey("detectedAt");
+        HttpResponse<byte[]> res = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create((String) linked.get(1).get("snapshotUrl"))).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertThat(res.body()).isEqualTo(randomBytes(100));
+        assertThat(profileById(id).getBody()).containsEntry("snapshotPinned", false);
+    }
+
+    /**
+     * 고른 대표 사진은 후보를 더 붙여도(자동이면 새 사진으로 바뀔 때도) 유지되고, version 은 그대로다. 그 후보를 빼면 자동으로 돌아간다.
+     * DELETE 는 자동으로 되돌린다.
+     */
+    @Test
+    void aPinnedPhotoSurvivesAttachAndFallsBackWhenItsCandidateLeaves() {
+        String a = seedUnknownAt("unknown-5", randomBytes(100), Instant.now().minusSeconds(60));
+        String b = seedUnknownAt("unknown-9", randomBytes(200), Instant.now().minusSeconds(30));
+        String c = seedUnknownAt("unknown-7", randomBytes(300), Instant.now());
+        ResponseEntity<Map> created = post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, b)));
+        String id = (String) created.getBody().get("profileId");
+
+        ResponseEntity<Map> pinned = pin(id, a);
+        assertThat(pinned.getStatusCode().value()).as("%s", pinned.getBody()).isEqualTo(200);
+        assertThat(pinned.getBody()).containsEntry("snapshotPinned", true);
+        assertThat(version(pinned)).isEqualTo(version(created));                   // version 그대로
+        assertThat(snapshotKeyOf(id)).isEqualTo("snapshots/" + a + ".jpg");
+
+        post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(c)));
+        assertThat(snapshotKeyOf(id)).isEqualTo("snapshots/" + a + ".jpg");        // 더 새 사진이 와도 고른 것
+        assertThat(linked(id)).filteredOn(u -> Boolean.TRUE.equals(u.get("representative")))
+                .extracting(u -> u.get("eventId")).containsExactly(a);
+
+        assertThat(detach(id, a).getBody()).containsEntry("snapshotPinned", false);
+        assertThat(snapshotKeyOf(id)).isEqualTo("snapshots/" + c + ".jpg");        // 자동 = 가장 최근
+
+        pin(id, b);
+        ResponseEntity<Map> unpinned = http.delete().uri("/api/profiles/" + id + "/snapshot").retrieve()
+                .toEntity(Map.class);
+        assertThat(unpinned.getBody()).containsEntry("snapshotPinned", false);
+        assertThat(snapshotKeyOf(id)).isEqualTo("snapshots/" + c + ".jpg");
+    }
+
+    @Test
+    void pinningRequiresALinkedCandidateWithAPhoto() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String noPhoto = seedCandidate(camera, "unknown-6", Instant.now(), null, -1f);   // 사진 업로드 전
+        String other = seedUnknown("unknown-8", randomBytes(100));
+        String id = (String) post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, noPhoto)))
+                .getBody().get("profileId");
+
+        ResponseEntity<Map> unavailable = pin(id, noPhoto);
+        assertThat(unavailable.getStatusCode().value()).isEqualTo(409);
+        assertThat(unavailable.getBody()).containsEntry("type", "urn:spatialcam:problem:snapshot-unavailable");
+        assertThat(pin(id, other).getStatusCode().value()).isEqualTo(404);           // 이 사람의 후보가 아님
+        assertThat(pin("p-no-such", a).getStatusCode().value()).isEqualTo(404);
+        assertThat(http.put().uri("/api/profiles/" + id + "/snapshot").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of()).retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(400);
+        assertThat(linked(id)).filteredOn(u -> noPhoto.equals(u.get("eventId")))
+                .singleElement().satisfies(u -> assertThat(u.get("snapshotUrl")).isNull());
+        assertThat(http.get().uri("/api/profiles/p-no-such/unknowns").retrieve().toBodilessEntity()
+                .getStatusCode().value()).isEqualTo(404);
+    }
+
+    /** 사람을 지우면 고른 사진 표시도 함께 지워진다(얼굴 데이터 삭제와 같은 트랜잭션). */
+    @Test
+    void deletingThePersonClearsThePin() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String id = register("아빠", a);
+        pin(id, a);
+
+        http.delete().uri("/api/profiles/" + id).retrieve().toBodilessEntity();
+
+        assertThat(jdbc.sql("select snapshot_event_id is null and snapshot_key is null from profiles where profile_id = ?")
+                .param(id).query(Boolean.class).single()).isTrue();
+    }
+
     /** 6-3 A 검토 M1: 유니코드 공백(NBSP·U+2007·U+202F)뿐인 이름은 빈 이름 — 만들기·이름 변경 모두 400. */
     @Test
     void namesMadeOfUnicodeSpacesAreRejected() {
@@ -641,6 +730,35 @@ class ProfileApiTests {
                 .isNotNull()
                 .containsKey("version");
         return ((Number) res.getBody().get("version")).longValue();
+    }
+
+    private ResponseEntity<Map> pin(String profileId, String eventId) {
+        return http.put().uri("/api/profiles/" + profileId + "/snapshot").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("eventId", eventId)).retrieve().toEntity(Map.class);
+    }
+
+    private List<Map<String, Object>> linked(String profileId) {
+        return http.get().uri("/api/profiles/" + profileId + "/unknowns").retrieve().body(List.class);
+    }
+
+    private String snapshotKeyOf(String profileId) {
+        return jdbc.sql("select snapshot_key from profiles where profile_id = ?").param(profileId)
+                .query(String.class).single();
+    }
+
+    /** 감지 시각을 정해서 — 자동 대표 사진(가장 최근)과 목록 순서를 시험할 때. */
+    private String seedUnknownAt(String localId, byte[] jpeg, Instant detectedAt) {
+        String eventId = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        Random r = new Random(eventId.hashCode());
+        for (int i = 0; i < embedding.length; i++) {
+            embedding[i] = (float) r.nextGaussian();
+        }
+        unknownStore.insertIfAbsent(new UnknownDetection(eventId, camera, localId, detectedAt, embedding, -1f, null));
+        String key = "snapshots/" + eventId + ".jpg";
+        storage.put(key, jpeg, "image/jpeg");
+        unknownStore.markSnapshotStored(eventId, key);
+        return eventId;
     }
 
     private ResponseEntity<Map> detach(String profileId, String eventId) {

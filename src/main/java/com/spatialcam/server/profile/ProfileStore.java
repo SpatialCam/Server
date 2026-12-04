@@ -54,9 +54,20 @@ public interface ProfileStore {
 
     void updateName(String profileId, String name, long version);
 
-    void updateRepresentation(String profileId, float[] embedding, String snapshotKey, long version);
+    /** 대표 벡터·사진을 바꾼다. snapshotEventId = 사용자가 고른 사진의 감지(유지할 때) 또는 null(자동). */
+    void updateRepresentation(String profileId, float[] embedding, String snapshotKey, String snapshotEventId,
+                              long version);
 
-    /** tombstone: 이름·임베딩·썸네일을 지우고 deleted=true. 묶인 Unknown 의 임베딩도 지운다. */
+    /** 대표 사진만 바꾼다(R2 (b)) — version 은 그대로: 사진은 동기화에 실리지 않고 검색 문장과도 무관하다. */
+    void updateSnapshot(String profileId, String snapshotKey, String snapshotEventId);
+
+    /** 프로필에 묶인 후보(임베딩 없이, 최근 감지부터) — 합쳐진 후보 사진 목록. */
+    List<UnknownCandidate> linkedCandidates(String profileId);
+
+    /** 내 카메라의 삭제되지 않은 프로필이면 camera_id (잠그지 않음 — 읽기 전용 조회용). */
+    Optional<String> profileCamera(long ownerId, String profileId);
+
+    /** tombstone: 이름·임베딩·썸네일(고른 사진 포함)을 지우고 deleted=true. 묶인 Unknown 의 임베딩도 지운다. */
     void markDeleted(String profileId, long version);
 
     // ------------------------------------------------------------------ 생체 정보 삭제 (V12, DetectionEraser)

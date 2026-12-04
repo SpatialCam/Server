@@ -56,6 +56,7 @@ public class ProfileService {
     /** 409 의 뜻(ProblemDetail type urn:spatialcam:problem:…) — 대시보드가 문구를 나눠 보인다. */
     static final String LAST_CANDIDATE = "last-candidate";
     static final String INVALID_VECTOR = "invalid-vector";
+    static final String SNAPSHOT_UNAVAILABLE = "snapshot-unavailable";
 
     private final ProfileStore store;
     private final ObjectStorage storage;
@@ -83,6 +84,28 @@ public class ProfileService {
     @Transactional(readOnly = true)
     public List<ProfileResult> list(long ownerId) {
         return store.listProfiles(ownerId).stream().map(this::toProfileResult).toList();
+    }
+
+    /**
+     * 이 사람에 합쳐진 후보들(사진 보기 화면, R2): 최근 감지부터, 사진 링크와 지금 대표 사진인지. 남의·없는·지워진 사람은 404.
+     * 사진이 없는 후보(업로드 전·없음)도 목록에는 있다(링크 null) — 빼기는 할 수 있다.
+     */
+    @Transactional(readOnly = true)
+    public List<LinkedCandidateResult> listLinked(long ownerId, String profileId) {
+        store.profileCamera(ownerId, profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        String representative = store.findProfile(profileId).map(Profile::snapshotKey).orElse(null);
+        return store.linkedCandidates(profileId).stream()
+                .map(u -> new LinkedCandidateResult(u.eventId(), u.localId(), u.detectedAt(), linkOf(u.snapshotKey()),
+                        u.snapshotKey() != null && u.snapshotKey().equals(representative)))
+                .toList();
+    }
+
+    /**
+     * @param representative 지금 이 사람의 대표 사진(고른 것 또는 자동)이 이 후보의 사진이다
+     */
+    public record LinkedCandidateResult(String eventId, String localId, java.time.Instant detectedAt,
+                                        String snapshotUrl, boolean representative) {
     }
 
     // ------------------------------------------------------------------ 변경
@@ -133,7 +156,9 @@ public class ProfileService {
         long version = store.nextVersion(cameraId);
         assign(ids, profileId);
         List<UnknownCandidate> all = store.unknownsOf(profileId);   // 새로 붙인 것 포함
-        store.updateRepresentation(profileId, Embeddings.meanDirection(all), latestSnapshot(all), version);
+        Snapshot snapshot = snapshotOf(profileId, all);
+        store.updateRepresentation(profileId, Embeddings.meanDirection(all), snapshot.key(), snapshot.pinnedEventId(),
+                version);
 
         log.info("profile {} attached {} unknown(s) v{}", profileId, ids.size(), version);
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.ATTACHED));
@@ -179,12 +204,72 @@ public class ProfileService {
         if (store.detachUnknown(eventId, profileId) != 1) {
             throw new ConflictException("candidate changed concurrently, retry");   // 잠금 아래서는 일어나지 않아야 한다
         }
-        store.updateRepresentation(profileId, embedding, latestSnapshot(remaining), version);
+        Snapshot snapshot = snapshotOf(profileId, remaining);   // 고른 사진이 뺀 후보의 것이면 자동으로 돌아간다
+        store.updateRepresentation(profileId, embedding, snapshot.key(), snapshot.pinnedEventId(), version);
         store.markRebuild(profileId, version);
 
         log.info("profile {} detached candidate {} v{} ({} left)", profileId, eventId, version, remaining.size());
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.DETACHED));
         return reload(profileId);
+    }
+
+    /**
+     * 대표 사진 고르기(R2 (b)): 이 사람에 묶인 후보 중 사진이 있는 것. 고른 값은 후보를 붙이거나 빼도 유지되고, 그 후보가 빠지면
+     * 자동(가장 최근 사진)으로 돌아간다. version 은 올리지 않는다 — 사진은 엣지 동기화에 실리지 않고 검색 문장과도 무관해서,
+     * 올리면 카메라 이벤트 전체 재렌더링 sweep(6-3 C)만 부른다. 화면 갱신은 SSE profile.changed(kind snapshot, 지금 version).
+     * 묶이지 않은 후보·남의 것 404, 사진이 아직 없거나 지워진 후보 409(snapshot-unavailable).
+     */
+    @Transactional
+    public ProfileResult pinSnapshot(long ownerId, String profileId, String eventId) {
+        if (eventId == null || eventId.isBlank()) {
+            throw new InvalidRequestException("eventId is required");
+        }
+        String cameraId = store.lockProfileCamera(ownerId, profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        List<UnknownCandidate> target = store.lockUnknowns(ownerId, Set.of(eventId));
+        if (target.isEmpty() || !profileId.equals(target.get(0).profileId())) {
+            throw new NotFoundException("candidate not linked to this profile: " + eventId);
+        }
+        String key = target.get(0).snapshotKey();
+        if (key == null) {
+            throw new ConflictException("this candidate has no photo yet", SNAPSHOT_UNAVAILABLE);
+        }
+        store.updateSnapshot(profileId, key, eventId);
+        return snapshotChanged(profileId, cameraId);
+    }
+
+    /** 대표 사진을 자동(묶인 후보 중 가장 최근 사진)으로 되돌린다. 이미 자동이어도 같은 결과(멱등). */
+    @Transactional
+    public ProfileResult unpinSnapshot(long ownerId, String profileId) {
+        String cameraId = store.lockProfileCamera(ownerId, profileId)
+                .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
+        store.updateSnapshot(profileId, latestSnapshot(store.linkedCandidates(profileId)), null);
+        return snapshotChanged(profileId, cameraId);
+    }
+
+    private ProfileResult snapshotChanged(String profileId, String cameraId) {
+        ProfileResult p = reload(profileId);
+        log.info("profile {} representative photo {}", profileId, p.snapshotPinned() ? "pinned" : "automatic");
+        events.publishEvent(new ProfileChanged(profileId, cameraId, p.version(), ProfileChanged.Kind.SNAPSHOT));
+        return p;
+    }
+
+    /**
+     * 대표 사진: 사용자가 고른 후보가 아직 묶여 있고 사진이 있으면 그것, 아니면 자동(가장 최근 사진, 고른 값은 지운다).
+     */
+    private Snapshot snapshotOf(String profileId, List<UnknownCandidate> linked) {
+        String pinned = store.findProfile(profileId).map(Profile::snapshotEventId).orElse(null);
+        if (pinned != null) {
+            for (UnknownCandidate u : linked) {
+                if (u.eventId().equals(pinned) && u.snapshotKey() != null) {
+                    return new Snapshot(u.snapshotKey(), pinned);
+                }
+            }
+        }
+        return new Snapshot(latestSnapshot(linked), null);
+    }
+
+    private record Snapshot(String key, String pinnedEventId) {
     }
 
     /**
@@ -313,7 +398,7 @@ public class ProfileService {
 
     private ProfileResult toProfileResult(Profile p) {
         return new ProfileResult(p.profileId(), p.cameraId(), p.name(), linkOf(p.snapshotKey()),
-                p.localIds(), p.version(), p.createdAt(), p.updatedAt());
+                p.localIds(), p.version(), p.createdAt(), p.updatedAt(), p.snapshotEventId() != null);
     }
 
     /**

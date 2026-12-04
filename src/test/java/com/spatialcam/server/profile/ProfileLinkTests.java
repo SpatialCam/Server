@@ -23,8 +23,8 @@ class ProfileLinkTests {
         Instant at = Instant.parse("2026-11-24T10:00:00Z");
         ProfileStore store = mock(ProfileStore.class);
         when(store.listProfiles(7L)).thenReturn(List.of(
-                new Profile("p-1", "cam-1", "엄마", "snap/p-1.jpg", 3, List.of("unknown-3"), at, at),
-                new Profile("p-2", "cam-1", "아빠", null, 1, List.of(), at, at)));
+                new Profile("p-1", "cam-1", "엄마", "snap/p-1.jpg", 3, List.of("unknown-3"), at, at, null),
+                new Profile("p-2", "cam-1", "아빠", null, 1, List.of(), at, at, null)));
         ObjectStorage storage = mock(ObjectStorage.class);
         when(storage.downloadUrl(any())).thenThrow(new ObjectStorageException("presign failed", new RuntimeException()));
         ProfileService service = new ProfileService(store, storage, mock(ApplicationEventPublisher.class),

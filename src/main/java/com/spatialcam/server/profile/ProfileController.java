@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -30,7 +31,10 @@ import lombok.RequiredArgsConstructor;
  *   POST   /api/profiles                      이름 등록 {name, unknownEventIds}      → 201
  *   PATCH  /api/profiles/{id}                 이름 변경 {name}
  *   POST   /api/profiles/{id}/unknowns        기존 사람에 Unknown 추가 {unknownEventIds}
+ *   GET    /api/profiles/{id}/unknowns        합쳐진 후보 사진 목록 (최근 감지부터, 대표 사진 표시)
  *   DELETE /api/profiles/{id}/unknowns/{eventId}  합쳐진 후보 하나 빼기 → 다시 후보로 (마지막 하나·남은 벡터 없음 409)
+ *   PUT    /api/profiles/{id}/snapshot        대표 사진 고르기 {eventId} (사진 없음 409)
+ *   DELETE /api/profiles/{id}/snapshot        대표 사진 자동으로 (가장 최근 사진)
  *   DELETE /api/profiles/{id}                 삭제(tombstone)                        → 204
  * </pre>
  */
@@ -50,17 +54,36 @@ public class ProfileController {
     public record AttachRequest(List<String> unknownEventIds) {
     }
 
+    public record PinRequest(String eventId) {
+    }
+
+    /**
+     * 합쳐진 후보 하나.
+     *
+     * @param snapshotUrl    presigned URL. 사진이 아직 없으면 null
+     * @param representative 지금 이 사람의 대표 사진이 이 후보의 것
+     */
+    public record LinkedUnknownView(String eventId, String localId, Instant detectedAt, String snapshotUrl,
+                                    boolean representative) {
+
+        static LinkedUnknownView from(ProfileService.LinkedCandidateResult c) {
+            return new LinkedUnknownView(c.eventId(), c.localId(), c.detectedAt(), c.snapshotUrl(), c.representative());
+        }
+    }
+
     /**
      * 응답 JSON. 서비스 결과와 필드가 같아도 따로 두는 이유: 대시보드와의 API 계약을 서비스 내부 변경과 분리.
      *
      * @param version 마지막 변경 version (엣지 동기화 기준값 — 화면에는 진단용)
+     * @param snapshotPinned 대표 사진을 사용자가 골랐다(false = 자동, 가장 최근 사진)
      */
     public record ProfileView(String profileId, String cameraId, String name, String snapshotUrl,
-                              List<String> localIds, long version, Instant createdAt, Instant updatedAt) {
+                              List<String> localIds, long version, Instant createdAt, Instant updatedAt,
+                              boolean snapshotPinned) {
 
         static ProfileView from(ProfileResult p) {
             return new ProfileView(p.profileId(), p.cameraId(), p.name(), p.snapshotUrl(),
-                    p.localIds(), p.version(), p.createdAt(), p.updatedAt());
+                    p.localIds(), p.version(), p.createdAt(), p.updatedAt(), p.snapshotPinned());
         }
     }
 
@@ -83,6 +106,21 @@ public class ProfileController {
     @PostMapping("/{id}/unknowns")
     public ProfileView attach(Authentication auth, @PathVariable String id, @RequestBody AttachRequest req) {
         return ProfileView.from(profiles.attach(CurrentUser.id(auth), id, body(req).unknownEventIds()));
+    }
+
+    @GetMapping("/{id}/unknowns")
+    public List<LinkedUnknownView> linked(Authentication auth, @PathVariable String id) {
+        return profiles.listLinked(CurrentUser.id(auth), id).stream().map(LinkedUnknownView::from).toList();
+    }
+
+    @PutMapping("/{id}/snapshot")
+    public ProfileView pinSnapshot(Authentication auth, @PathVariable String id, @RequestBody PinRequest req) {
+        return ProfileView.from(profiles.pinSnapshot(CurrentUser.id(auth), id, body(req).eventId()));
+    }
+
+    @DeleteMapping("/{id}/snapshot")
+    public ProfileView unpinSnapshot(Authentication auth, @PathVariable String id) {
+        return ProfileView.from(profiles.unpinSnapshot(CurrentUser.id(auth), id));
     }
 
     @DeleteMapping("/{id}/unknowns/{eventId}")

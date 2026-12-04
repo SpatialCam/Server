@@ -29,6 +29,7 @@ public class JdbcProfileStore implements ProfileStore {
 
     private static final String PROFILE_SELECT = """
             select p.profile_id, p.camera_id, p.name, p.snapshot_key, p.version, p.created_at, p.updated_at,
+                   p.snapshot_event_id,
                    coalesce(array_agg(distinct u.local_id) filter (where u.local_id is not null), '{}') as local_ids
             from profiles p
             left join unknowns u on u.profile_id = p.profile_id
@@ -171,24 +172,64 @@ public class JdbcProfileStore implements ProfileStore {
     }
 
     @Override
-    public void updateRepresentation(String profileId, float[] embedding, String snapshotKey, long version) {
+    public void updateRepresentation(String profileId, float[] embedding, String snapshotKey, String snapshotEventId,
+                                     long version) {
         jdbc.sql("""
                         update profiles set embedding = :embedding, snapshot_key = :snapshot,
-                                            version = :version, updated_at = now()
+                                            snapshot_event_id = :pin, version = :version, updated_at = now()
                         where profile_id = :id
                         """)
                 .param("embedding", realArray(embedding))
                 .param("snapshot", snapshotKey, Types.VARCHAR)
+                .param("pin", snapshotEventId, Types.VARCHAR)
                 .param("version", version)
                 .param("id", profileId)
                 .update();
     }
 
     @Override
+    public void updateSnapshot(String profileId, String snapshotKey, String snapshotEventId) {
+        jdbc.sql("""
+                        update profiles set snapshot_key = :snapshot, snapshot_event_id = :pin, updated_at = now()
+                        where profile_id = :id
+                        """)
+                .param("snapshot", snapshotKey, Types.VARCHAR)
+                .param("pin", snapshotEventId, Types.VARCHAR)
+                .param("id", profileId)
+                .update();
+    }
+
+    @Override
+    public List<UnknownCandidate> linkedCandidates(String profileId) {
+        return jdbc.sql("""
+                        select event_id, camera_id, local_id, detected_at, snapshot_key,
+                               best_score, best_profile_id, profile_id, detached_from
+                        from unknowns
+                        where profile_id = :profile
+                        order by detected_at desc, event_id desc
+                        """)
+                .param("profile", profileId)
+                .query((rs, n) -> candidate(rs, new float[0]))
+                .list();
+    }
+
+    @Override
+    public Optional<String> profileCamera(long ownerId, String profileId) {
+        return jdbc.sql("""
+                        select camera_id from profiles
+                        where profile_id = :id and not deleted and camera_id in %s
+                        """.formatted(OWNED_CAMERAS))
+                .param("id", profileId)
+                .param("owner", ownerId)
+                .query(String.class)
+                .optional();
+    }
+
+    @Override
     public void markDeleted(String profileId, long version) {
         jdbc.sql("""
                         update profiles set deleted = true, name = null, embedding = null, snapshot_key = null,
-                                            version = :version, updated_at = now()
+                                            snapshot_event_id = null, version = :version, updated_at = now()
                         where profile_id = :id
                         """)
                 .param("version", version)
@@ -380,7 +421,8 @@ public class JdbcProfileStore implements ProfileStore {
                 rs.getLong("version"),
                 Arrays.asList(localIds),
                 instant(rs, "created_at"),
-                instant(rs, "updated_at"));
+                instant(rs, "updated_at"),
+                rs.getString("snapshot_event_id"));
     }
 
     private static Instant instant(ResultSet rs, String column) throws SQLException {
