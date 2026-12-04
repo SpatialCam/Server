@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -106,6 +107,37 @@ class ProfileOwnershipTests {
                 .param(profileA).query().singleRow();
         assertThat(row).containsEntry("name", "엄마").containsEntry("version", 1L).containsEntry("deleted", false);
         assertThat(eventIds(unknowns(bob))).contains(bobsUnknown);
+    }
+
+    /** R2 경로(독립 검토 S3): 남의 프로필의 후보 목록·대표 사진 → 404, 아무것도 바뀌지 않는다. */
+    @Test
+    void othersProfileR2RoutesBehaveAsNonexistent() {
+        String alicesUnknown = seed(cameraA, "unknown-4");
+        String profileA = register(alice, "엄마", alicesUnknown);
+
+        int list = call(bob, HttpMethod.GET, "/api/profiles/" + profileA + "/unknowns", null);
+        int pin = call(bob, HttpMethod.PUT, "/api/profiles/" + profileA + "/snapshot", Map.of("eventId", alicesUnknown));
+        int unpin = call(bob, HttpMethod.DELETE, "/api/profiles/" + profileA + "/snapshot", null);
+
+        assertThat(List.of(list, pin, unpin)).containsOnly(404);
+        assertThat(jdbc.sql("select snapshot_event_id is null from profiles where profile_id = ?").param(profileA)
+                .query(Boolean.class).single()).isTrue();
+    }
+
+    /** 내 프로필에 남의 카메라 후보 id 로 빼기·대표 지정 → 404(없는 후보와 같은 응답). 본문 없음·eventId 없음 → 400. */
+    @Test
+    void othersCandidateOnMyProfileIsNonexistentAndBadBodiesAre400() {
+        String alicesUnknown = seed(cameraA, "unknown-5");
+        register(alice, "엄마", alicesUnknown);
+        String bobsProfile = register(bob, "아빠", seed(cameraB, "unknown-5"));
+
+        int detach = call(bob, HttpMethod.DELETE, "/api/profiles/" + bobsProfile + "/unknowns/" + alicesUnknown, null);
+        int pin = call(bob, HttpMethod.PUT, "/api/profiles/" + bobsProfile + "/snapshot", Map.of("eventId", alicesUnknown));
+        int noBody = call(bob, HttpMethod.PUT, "/api/profiles/" + bobsProfile + "/snapshot", null);
+        int noEventId = call(bob, HttpMethod.PUT, "/api/profiles/" + bobsProfile + "/snapshot", Map.of());
+
+        assertThat(List.of(detach, pin)).containsOnly(404);
+        assertThat(List.of(noBody, noEventId)).containsOnly(400);
     }
 
     @Test
@@ -219,6 +251,17 @@ class ProfileOwnershipTests {
         ResponseEntity<Map> res = post(token, "/api/profiles", Map.of("name", name, "unknownEventIds", List.of(unknownEventId)));
         assertThat(res.getStatusCode().value()).as("register: %s", res.getBody()).isEqualTo(201);
         return (String) res.getBody().get("profileId");
+    }
+
+    /** 상태 코드만. body null 이면 본문 없이(PUT 이면 Content-Type 만 JSON). */
+    private int call(String token, HttpMethod method, String uri, Map<String, Object> body) {
+        var spec = http.method(method).uri(uri).header(HttpHeaders.AUTHORIZATION, "Bearer " + token);
+        if (body != null) {
+            spec = spec.contentType(MediaType.APPLICATION_JSON).body(body);
+        } else if (method == HttpMethod.PUT) {
+            spec = spec.contentType(MediaType.APPLICATION_JSON);
+        }
+        return spec.retrieve().toBodilessEntity().getStatusCode().value();
     }
 
     private ResponseEntity<Map> post(String token, String uri, Map<String, Object> body) {

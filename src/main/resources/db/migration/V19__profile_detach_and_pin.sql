@@ -16,3 +16,7 @@ alter table profiles add column snapshot_event_id text references unknowns (even
 -- (a) 뺀 후보가 어느 사람에서 나왔는지: 후보 탭의 "혹시 이 사람?" 제안이 방금 뺀 그 사람을 다시 권하지 않게.
 -- 다른 사람에 붙이면(profile_id 가 다시 채워지면) 지운다. 생체 정보가 아니다(프로필 id 만).
 alter table unknowns add column detached_from text references profiles (profile_id);
+
+-- 주의: profiles.snapshot_event_id → unknowns, unknowns.profile_id·detached_from → profiles 로 FK 가 순환한다(모두 NO ACTION).
+-- 지금은 두 표 모두 행을 지우지 않아(tombstone·as-of 근거) 문제없다. 나중에 실제 삭제를 넣으면 참조를 먼저 비우는 순서와
+-- detached_from·snapshot_event_id 인덱스(참조 검사용)를 함께 정할 것.

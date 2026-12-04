@@ -254,6 +254,22 @@ class ProfileSyncTests {
         assertThat(r.getVersion()).isEqualTo(4);
     }
 
+    /**
+     * 독립 검토 S1: 다시 만들 프로필에 엣지가 쓸 벡터가 하나도 없으면(대표·하위 대표 모두) Remove 를 붙이지 않는다 — Remove 만 적용돼
+     * 엣지에서 사람이 사라지는 것보다, 뺀 후보의 벡터가 남는 쪽이 낫다(WARN 로그).
+     */
+    @Test
+    void aRebuildWithoutAnyUsableVectorIsSentAsAPlainUpsert() {
+        String broken = profile("아빠", 4, false, new float[128]);
+        rebuild(broken, 3);
+        version(4);
+
+        ProfileChangesResponse r = ask(1, 0);
+
+        assertThat(r.getChangesList()).hasSize(1);
+        assertThat(r.getChanges(0).getUpsert().getProfileId()).isEqualTo(broken);
+    }
+
     /** 이미 다시 만든 엣지(since ≥ rebuild_version)에는 평소처럼 Upsert 만 — 다시 만들 때마다 엣지가 쌓은 관측을 잃으므로. */
     @Test
     void anEdgePastTheRebuildGetsOnlyTheUpsert() {

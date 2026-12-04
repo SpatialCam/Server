@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Value;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Isolation;
@@ -47,18 +48,23 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <p><b>응답 크기</b>: 행 수 상한(max)과 별도로 약 {@code spatialcam.profile.sync-page-bytes}(기본 3 MB, 엣지 수신 상한 8 MB 보다 작게)
  * 에서 자른다. 자를 때도 같은 version 은 가르지 않고, 첫 version 묶음은 예산을 넘어도 싣는다(페이지가 반드시 전진).
+ * 다시 만들기 쌍은 행 하나가 변경 둘이 되므로 한 페이지의 changes 는 최대 2 × max 개까지 될 수 있다(엣지는 개수를 검증하지 않음).
  * tombstone 은 정리하지 않는다(삭제 기록은 영구 — 정리하면 오래 꺼져 있던 엣지가 삭제를 못 받는다).
  *
  * <p>페이지 경계: version 은 카메라 안에서 변경마다 하나라 행끼리 겹치지 않지만, 겹치더라도 같은 version 의 행을 두 페이지로 가르지
  * 않는다(가르면 다음 페이지가 "version 초과" 로 묻기 때문에 남은 행이 영영 빠진다). 경계 version 의 행은 상한을 넘겨도 모두 싣는다.
  */
+@Slf4j
 @Repository
 public class JdbcProfileSyncStore implements ProfileSyncStore {
 
     /** 하위 대표 벡터 상한 = 엣지 갤러리 max_subs. */
     static final int MAX_SUBS = 8;
 
-    /** 하위 대표 후보로 읽는 행 상한(프로필마다) — 못 쓰는 벡터를 건너뛰고도 8개를 채울 만큼. */
+    /**
+     * 하위 대표 후보로 읽는 행 상한(프로필마다) — 못 쓰는 벡터를 건너뛰고도 8개를 채울 만큼. 한계: 최근 32개 중 쓸 수 있는 것이
+     * 8개 미만이면 더 오래된 쓸 수 있는 후보가 있어도 8개를 못 채운다(엣지는 정규화된 벡터만 보내므로 실제로는 거의 없음).
+     */
     private static final int SUB_SCAN = 32;
 
     /**
@@ -154,11 +160,18 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
                 rows.add(new Change(r.version(), r.profileId(), true, r.name(), r.mergedFrom(), r.embedding(), List.of()));
                 continue;
             }
+            List<float[]> sub = subs.getOrDefault(r.profileId(), List.of());
             if (r.rebuildVersion() != null && r.rebuildVersion() > from) {
-                rows.add(rebuildRemove(r));   // 다시 만들기 쌍(클래스 설명) — 같은 version, Remove 먼저
+                if (Embeddings.usableByEdge(r.embedding()) || !sub.isEmpty()) {
+                    rows.add(rebuildRemove(r));   // 다시 만들기 쌍(클래스 설명) — 같은 version, Remove 먼저
+                } else {
+                    // 계약(proto ProfileUpsert): 다시 만들기 Upsert 에는 쓸 수 있는 벡터가 있어야 한다 — 없으면 엣지에 Remove 만
+                    // 남아 그 사람이 사라진다. 그럴 바엔 다시 만들지 않는다(뺀 후보의 벡터가 남는 쪽이 사람을 잃는 것보다 낫다).
+                    log.warn("profile {} needs a rebuild but has no vector the edge can use -> sent as a plain upsert",
+                            r.profileId());
+                }
             }
-            rows.add(new Change(r.version(), r.profileId(), false, r.name(), r.mergedFrom(), r.embedding(),
-                    subs.getOrDefault(r.profileId(), List.of())));
+            rows.add(new Change(r.version(), r.profileId(), false, r.name(), r.mergedFrom(), r.embedding(), sub));
         }
         boolean hasMore = cutoff != Long.MAX_VALUE && jdbc.sql(MORE.formatted(filter))
                 .param("camera", cameraId)

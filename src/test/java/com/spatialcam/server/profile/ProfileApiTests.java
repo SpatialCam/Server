@@ -487,6 +487,29 @@ class ProfileApiTests {
         assertThat(detach(id, a).getStatusCode().value()).isEqualTo(404);               // 지워진 사람
     }
 
+    /**
+     * 독립 검토 S4: 후보 둘인 사람에서 둘을 동시에 빼면 하나만 성공(200)하고 다른 하나는 마지막 후보라 409 — 잠금 순서(프로필 먼저)
+     * 덕에 둘 다 "남은 후보 1개" 로 보고 통과하는 일이 없다. version 은 한 번만 오른다.
+     */
+    @Test
+    void concurrentDetachesLeaveAtLeastOneCandidate() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String b = seedUnknown("unknown-9", randomBytes(100));
+        ResponseEntity<Map> created = post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, b)));
+        String id = (String) created.getBody().get("profileId");
+
+        CompletableFuture<ResponseEntity<Map>> first = CompletableFuture.supplyAsync(() -> detach(id, a));
+        CompletableFuture<ResponseEntity<Map>> second = CompletableFuture.supplyAsync(() -> detach(id, b));
+        List<ResponseEntity<Map>> results = List.of(first.join(), second.join());
+
+        assertThat(results).extracting(r -> r.getStatusCode().value()).containsExactlyInAnyOrder(200, 409);
+        assertThat(results).filteredOn(r -> r.getStatusCode().value() == 409).singleElement()
+                .satisfies(r -> assertThat(r.getBody()).containsEntry("type", "urn:spatialcam:problem:last-candidate"));
+        assertThat(version(profileById(id))).isEqualTo(version(created) + 1);
+        assertThat(jdbc.sql("select count(*) from unknowns where profile_id = ?").param(id).query(Integer.class).single())
+                .isEqualTo(1);
+    }
+
     /** 남은 후보로 엣지가 쓸 벡터를 못 만들면 409 — 다시 만들기 Upsert 에 벡터가 없으면 엣지에서 그 사람이 사라진다. */
     @Test
     void detachRefusesWhenTheRestHaveNoUsableVector() {
