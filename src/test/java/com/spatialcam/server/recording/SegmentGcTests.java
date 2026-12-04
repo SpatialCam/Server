@@ -1,0 +1,198 @@
+package com.spatialcam.server.recording;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.web.client.RestClient;
+
+import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.event.EventFeedStore;
+import com.spatialcam.server.event.EventRecord;
+import com.spatialcam.server.event.EventStore;
+import com.spatialcam.server.search.SearchStore;
+
+/**
+ * 고아 조각 GC(Proto 79c3240): 24 h 지난 조각 중 연결된 체류(기재 또는 시각 창)의 이벤트가 하나도 없는 것만 지운다. 실제 Postgres·S3.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spring.grpc.server.port=0",
+        "spatialcam.auth.admin-password=gc-test-admin",
+        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY="
+})
+@Import({TestcontainersConfiguration.class, com.spatialcam.server.S3TestcontainersConfiguration.class})
+@SuppressWarnings("unchecked")
+class SegmentGcTests {
+
+    static final String PASSWORD = "quiet-fold-river";
+    static final int LOITERING = EventType.EVENT_TYPE_LOITERING.getNumber();
+    static final int TRANSIT = EventType.EVENT_TYPE_TRANSIT.getNumber();
+    static final int FALL = EventType.EVENT_TYPE_FALL.getNumber();
+    static final String SETTLED = "{\"end\":\"TRANSIT_END_SETTLED\"}";
+    static final String STARTED = "{\"phase\":\"LOITERING_PHASE_STARTED\",\"episode_id\":\"ep-%s\"}";
+
+    @Value("${local.server.port}")
+    int port;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    EventStore events;
+
+    @Autowired
+    EventFeedStore feedStore;
+
+    @Autowired
+    SearchStore search;
+
+    @Autowired
+    com.spatialcam.server.storage.ObjectStorage storage;
+
+    @Autowired
+    SegmentGc gc;
+
+    private RestClient http;
+    private String alice;
+    private String camera;
+    private String process;
+    private Instant base;
+
+    @BeforeEach
+    void setUp() {
+        http = RestClient.builder().baseUrl("http://localhost:" + port)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
+        String name = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        assertThat(http.post().uri("/api/auth/signup").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", name, "password", PASSWORD, "privacyConsent", true))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
+        alice = (String) http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", name, "password", PASSWORD)).retrieve().toEntity(Map.class).getBody()
+                .get("access_token");
+        camera = "cam-fold-" + UUID.randomUUID();
+        jdbc.sql("""
+                        insert into cameras (camera_id, secret_hash, owner_id, claimed_at)
+                        values (:camera, '{noop}unused', (select id from users where username = :user), now())
+                        """).param("camera", camera).param("user", name).update();
+        base = Instant.now().minusSeconds(600).truncatedTo(ChronoUnit.MILLIS);
+        process = camera + "-" + base.toEpochMilli();
+    }
+
+    @Test
+    void onlySegmentsWithoutAnyLinkedStayEventAreRemoved() {
+        long t = base.toEpochMilli();
+        String ep = process + "-ep1";
+        save(process + "-0", LOITERING, 3, Instant.ofEpochMilli(t + 22_000), null,
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 25_000) + "\"}");
+        save(process + "-1", LOITERING, 3, Instant.ofEpochMilli(t + 38_000), null,
+                "{\"phase\":\"LOITERING_PHASE_ENDED\",\"episode_id\":\"" + ep + "\"}");
+        String run = process + "-r1";
+        segment(camera, run, 0, t, t + 10_000, 1, List.of());               // 창(25−4 = 21 s ~ 40 s) 밖, 기재 없음 → 지움
+        segment(camera, run, 1, t + 20_000, t + 30_000, 1, List.of());      // 창 안(PRE 부분), 기재 없음 → 남김
+        segment(camera, run, 2, t + 30_000, t + 40_000, 1, List.of(ep));    // 기재 + 창 → 남김
+        segment(camera, run, 3, t + 40_000, t + 41_000, 2, List.of(ep));    // 창 끝 뒤 짧은 RUN_END, 기재만 → 남김
+        String lonely = process + "-r2";                                     // 이벤트가 끝내 안 온 체류만 적힌 run → 전부 지움
+        segment(camera, lonely, 0, t + 60_000, t + 70_000, 2, List.of(process + "-ep9"));
+        String fresh = process + "-r3";                                      // 최근 수신 → 아직 지우지 않음
+        segment(camera, fresh, 0, t + 80_000, t + 90_000, 1, List.of());
+        for (int i = 0; i < 4; i++) {
+            storage.put(key(run, i, ".ts"), new byte[] {1}, "video/mp2t");
+        }
+        storage.put(key(lonely, 0, ".ts"), new byte[] {1}, "video/mp2t");
+        storage.put(key(lonely, 0, ".m4s"), new byte[] {1}, "video/mp4");   // 재전송으로 확장자가 바뀐 옛 오브젝트
+        storage.put(key(run, 0, ".bin"), new byte[] {1}, "application/octet-stream");
+        storage.put(key(fresh, 0, ".ts"), new byte[] {1}, "video/mp2t");
+        jdbc.sql("update recording_segments set received_at = now() - interval '25 hours' where run_id in (?, ?)")
+                .params(run, lonely).update();
+
+        assertThat(gc.sweep()).isGreaterThanOrEqualTo(2);
+
+        assertThat(indexes(run)).containsExactly(1, 2, 3);
+        assertThat(indexes(lonely)).isEmpty();
+        assertThat(indexes(fresh)).containsExactly(0);
+        assertThat(storage.read(key(run, 0, ".ts"))).isEmpty();
+        assertThat(storage.read(key(run, 0, ".bin"))).isEmpty();
+        assertThat(storage.read(key(run, 1, ".ts"))).isPresent();
+        assertThat(storage.read(key(lonely, 0, ".ts"))).isEmpty();
+        assertThat(storage.read(key(lonely, 0, ".m4s"))).isEmpty();
+        assertThat(storage.read(key(fresh, 0, ".ts"))).isPresent();
+        assertThat(jdbc.sql("select count(*) from segment_episodes where run_id = ?").param(lonely).query(Integer.class)
+                .single()).isZero();   // cascade
+    }
+
+    private String key(String run, int index, String ext) {
+        return "segments/" + camera + "/" + run + "/" + index + ext;
+    }
+
+    private List<Integer> indexes(String run) {
+        return jdbc.sql("select segment_index from recording_segments where run_id = ? order by 1").param(run)
+                .query(Integer.class).list();
+    }
+
+    private void segment(String cam, String run, int index, long start, long end, int segmentEnd, List<String> episodes) {
+        jdbc.sql("""
+                        insert into recording_segments (camera_id, run_id, segment_index, start_wall_ms, end_wall_ms,
+                                                        segment_end, content_type, total_bytes, object_key)
+                        values (?, ?, ?, ?, ?, ?, 'video/mp2t', 1000, ?)
+                        """).params(cam, run, index, start, end, segmentEnd, "segments/" + cam + "/" + run + "/" + index + ".ts")
+                .update();
+        for (String ep : episodes) {
+            jdbc.sql("insert into segment_episodes (camera_id, episode_id, run_id, segment_index) values (?, ?, ?, ?)")
+                    .params(cam, ep, run, index).update();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> item(String eventId) {
+        return feed("").stream().filter(e -> eventId.equals(e.get("eventId"))).findFirst().orElseThrow();
+    }
+
+    private String save(String id, int type, int track, Instant at, Instant judged, String payload) {
+        assertThat(events.saveIfAbsent(new EventRecord(id, camera, type, track, 0, null, null, null, null, null,
+                false, payload, at, new byte[] {1}, List.of(), List.of(), judged == null ? null : judged.toEpochMilli())))
+                .isTrue();
+        return id;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> feed(String query) {
+        ResponseEntity<List> res = http.get().uri("/api/events" + query)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toEntity(List.class);
+        assertThat(res.getStatusCode().value()).as("feed %s", res.getBody()).isEqualTo(200);
+        return res.getBody();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> one(String eventId) {
+        ResponseEntity<Map> res = http.get().uri("/api/events/" + eventId)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).as("event %s", res.getBody()).isEqualTo(200);
+        return res.getBody();
+    }
+
+    private long unreadCount() {
+        return ((Number) http.get().uri("/api/events/unread-count").header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toEntity(Map.class).getBody().get("count")).longValue();
+    }
+
+    private static List<Object> ids(List<Map<String, Object>> feed) {
+        return feed.stream().map(e -> e.get("eventId")).toList();
+    }
+}

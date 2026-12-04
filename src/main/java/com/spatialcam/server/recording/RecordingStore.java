@@ -46,6 +46,9 @@ public interface RecordingStore {
      */
     Map<String, Raw> load(String cameraId, Collection<String> episodeIds, long linkMarginMs);
 
+    /** 그 카메라에서 이 episode 들의 체류 시각(이벤트가 하나라도 있는 episode 만 — GC 의 "남아 있음" 판정). */
+    Map<String, EpisodeTimes> times(String cameraId, Collection<String> episodeIds);
+
     /** 이벤트 id → (카메라, episode). LOITERING 이고 episode_id 가 있는 것만. */
     Map<String, CameraEpisode> episodesOf(Collection<String> eventIds);
 

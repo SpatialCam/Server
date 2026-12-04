@@ -71,18 +71,27 @@ public class JdbcRecordingStore implements RecordingStore {
     private final JdbcClient jdbc;
 
     @Override
-    public Map<String, Raw> load(String cameraId, Collection<String> episodeIds, long linkMarginMs) {
-        Map<String, Raw> out = new LinkedHashMap<>();
-        if (episodeIds.isEmpty()) {
-            return out;
-        }
+    public Map<String, EpisodeTimes> times(String cameraId, Collection<String> episodeIds) {
         Map<String, EpisodeTimes> times = new HashMap<>();
+        if (episodeIds.isEmpty()) {
+            return times;
+        }
         jdbc.sql(TIMES).param("camera", cameraId).param("episodes", episodeIds).query(rs -> {
             times.put(rs.getString("episode_id"), new EpisodeTimes(
                     rs.getObject("episode_start_ms", Long.class),
                     rs.getObject("started_ms", Long.class),
                     rs.getObject("ended_ms", Long.class)));
         });
+        return times;
+    }
+
+    @Override
+    public Map<String, Raw> load(String cameraId, Collection<String> episodeIds, long linkMarginMs) {
+        Map<String, Raw> out = new LinkedHashMap<>();
+        if (episodeIds.isEmpty()) {
+            return out;
+        }
+        Map<String, EpisodeTimes> times = times(cameraId, episodeIds);
         Map<String, Map<String, List<Segment>>> segments = new LinkedHashMap<>();
         Map<String, Map<String, Run>> summaries = new LinkedHashMap<>();
         jdbc.sql(RUNS).param("camera", cameraId).param("episodes", episodeIds).param("margin", linkMarginMs).query(rs -> {
