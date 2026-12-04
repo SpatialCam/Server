@@ -233,9 +233,18 @@ public class ProfileService {
      * 자동(가장 최근 사진)으로 돌아간다. version 은 올리지 않는다 — 사진은 엣지 동기화에 실리지 않고 검색 문장과도 무관해서,
      * 올리면 카메라 이벤트 전체 재렌더링 sweep(6-3 C)만 부른다. 화면 갱신은 SSE profile.changed(kind snapshot, 지금 version).
      * 묶이지 않은 후보·남의 것 404, 사진이 아직 없거나 지워진 후보 409(snapshot-unavailable).
+     *
+     * <p>원형 영역(V20, 대시보드 계약 12-04): {@code crop} 이 그 사진 위의 영역이 된다 — null(요청에 키가 없거나 null)이면 영역을
+     * 지운다. 같은 eventId 를 다시 보내면 사진은 그대로 영역만 바뀐다. 영역은 그 사진에만 의미가 있어, 대표 사진이 바뀌는 다른 모든
+     * 경로(자동 대표가 바뀜, 고른 후보를 뺌, 되돌리기, 사람 삭제)에서 지워진다({@link ProfileStore#updateSnapshot} 등).
      */
     @Transactional
     public ProfileResult pinSnapshot(long ownerId, String profileId, String eventId) {
+        return pinSnapshot(ownerId, profileId, eventId, null);
+    }
+
+    @Transactional
+    public ProfileResult pinSnapshot(long ownerId, String profileId, String eventId, SnapshotCrop crop) {
         if (eventId == null || eventId.isBlank()) {
             throw new InvalidRequestException("eventId is required");
         }
@@ -250,6 +259,7 @@ public class ProfileService {
             throw new ConflictException("this candidate has no photo yet", SNAPSHOT_UNAVAILABLE);
         }
         store.updateSnapshot(profileId, key, eventId);
+        store.updateCrop(profileId, crop);
         return snapshotChanged(profileId, cameraId);
     }
 
@@ -259,6 +269,7 @@ public class ProfileService {
         String cameraId = store.lockProfileCamera(ownerId, profileId)
                 .orElseThrow(() -> new NotFoundException("profile not found: " + profileId));
         store.updateSnapshot(profileId, latestSnapshot(store.linkedCandidates(profileId)), null);
+        store.updateCrop(profileId, null);   // 자동 사진이 우연히 같은 사진이어도 영역은 사용자가 고른 사진의 것
         return snapshotChanged(profileId, cameraId);
     }
 
@@ -413,7 +424,7 @@ public class ProfileService {
 
     private ProfileResult toProfileResult(Profile p) {
         return new ProfileResult(p.profileId(), p.cameraId(), p.name(), linkOf(p.snapshotKey()),
-                p.localIds(), p.version(), p.createdAt(), p.updatedAt(), p.snapshotEventId() != null);
+                p.localIds(), p.version(), p.createdAt(), p.updatedAt(), p.snapshotEventId() != null, p.snapshotCrop());
     }
 
     /**

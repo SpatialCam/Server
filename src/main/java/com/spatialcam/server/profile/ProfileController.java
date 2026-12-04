@@ -54,7 +54,15 @@ public class ProfileController {
     public record AttachRequest(List<String> unknownEventIds) {
     }
 
-    public record PinRequest(String eventId) {
+    /**
+     * @param crop 그 사진 위의 원형 영역 — 키가 없거나 null 이면 영역 없음(지움). 대시보드: 새 사진 고르기 = {eventId},
+     *             영역 저장 = {eventId, crop}, 기본으로 = {eventId, crop: null}
+     */
+    public record PinRequest(String eventId, CropRequest crop) {
+    }
+
+    /** 정규화 사각형 [0, 1]. 검사는 {@link SnapshotCrop#checked}. */
+    public record CropRequest(Double x, Double y, Double w, Double h) {
     }
 
     /**
@@ -76,14 +84,15 @@ public class ProfileController {
      *
      * @param version 마지막 변경 version (엣지 동기화 기준값 — 화면에는 진단용)
      * @param snapshotPinned 대표 사진을 사용자가 골랐다(false = 자동, 가장 최근 사진)
+     * @param snapshotCrop   대표 사진 위의 원형 영역 {x, y, w, h}(사진 크기 기준 0–1). 없으면 null — 키는 항상 있다(옛 서버 감지용)
      */
     public record ProfileView(String profileId, String cameraId, String name, String snapshotUrl,
                               List<String> localIds, long version, Instant createdAt, Instant updatedAt,
-                              boolean snapshotPinned) {
+                              boolean snapshotPinned, SnapshotCrop snapshotCrop) {
 
         static ProfileView from(ProfileResult p) {
             return new ProfileView(p.profileId(), p.cameraId(), p.name(), p.snapshotUrl(),
-                    p.localIds(), p.version(), p.createdAt(), p.updatedAt(), p.snapshotPinned());
+                    p.localIds(), p.version(), p.createdAt(), p.updatedAt(), p.snapshotPinned(), p.snapshotCrop());
         }
     }
 
@@ -115,7 +124,10 @@ public class ProfileController {
 
     @PutMapping("/{id}/snapshot")
     public ProfileView pinSnapshot(Authentication auth, @PathVariable String id, @RequestBody PinRequest req) {
-        return ProfileView.from(profiles.pinSnapshot(CurrentUser.id(auth), id, body(req).eventId()));
+        PinRequest pin = body(req);
+        CropRequest c = pin.crop();
+        SnapshotCrop crop = c == null ? null : SnapshotCrop.checked(c.x(), c.y(), c.w(), c.h());
+        return ProfileView.from(profiles.pinSnapshot(CurrentUser.id(auth), id, pin.eventId(), crop));
     }
 
     @DeleteMapping("/{id}/snapshot")

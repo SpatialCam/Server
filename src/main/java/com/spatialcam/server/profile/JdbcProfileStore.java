@@ -37,7 +37,7 @@ public class JdbcProfileStore implements ProfileStore {
 
     private static final String PROFILE_SELECT = """
             select p.profile_id, p.camera_id, p.name, p.snapshot_key, p.version, p.created_at, p.updated_at,
-                   p.snapshot_event_id,
+                   p.snapshot_event_id, p.snapshot_crop_x, p.snapshot_crop_y, p.snapshot_crop_w, p.snapshot_crop_h,
                    coalesce(array_agg(distinct u.local_id) filter (where u.local_id is not null), '{}') as local_ids
             from profiles p
             left join unknowns u on u.profile_id = p.profile_id
@@ -184,13 +184,32 @@ public class JdbcProfileStore implements ProfileStore {
                                      long version) {
         jdbc.sql("""
                         update profiles set embedding = :embedding, snapshot_key = :snapshot,
-                                            snapshot_event_id = :pin, version = :version, updated_at = now()
+                                            snapshot_event_id = :pin, version = :version, updated_at = now(),
+                                            snapshot_crop_x = case when snapshot_key is not distinct from :snapshot then snapshot_crop_x end,
+                                            snapshot_crop_y = case when snapshot_key is not distinct from :snapshot then snapshot_crop_y end,
+                                            snapshot_crop_w = case when snapshot_key is not distinct from :snapshot then snapshot_crop_w end,
+                                            snapshot_crop_h = case when snapshot_key is not distinct from :snapshot then snapshot_crop_h end
                         where profile_id = :id
                         """)
                 .param("embedding", realArray(embedding))
                 .param("snapshot", snapshotKey, Types.VARCHAR)
                 .param("pin", snapshotEventId, Types.VARCHAR)
                 .param("version", version)
+                .param("id", profileId)
+                .update();
+    }
+
+    @Override
+    public void updateCrop(String profileId, SnapshotCrop crop) {
+        jdbc.sql("""
+                        update profiles set snapshot_crop_x = :x, snapshot_crop_y = :y, snapshot_crop_w = :w,
+                                            snapshot_crop_h = :h, updated_at = now()
+                        where profile_id = :id
+                        """)
+                .param("x", crop == null ? null : crop.x(), Types.DOUBLE)
+                .param("y", crop == null ? null : crop.y(), Types.DOUBLE)
+                .param("w", crop == null ? null : crop.w(), Types.DOUBLE)
+                .param("h", crop == null ? null : crop.h(), Types.DOUBLE)
                 .param("id", profileId)
                 .update();
     }
@@ -207,7 +226,11 @@ public class JdbcProfileStore implements ProfileStore {
     @Override
     public void updateSnapshot(String profileId, String snapshotKey, String snapshotEventId) {
         jdbc.sql("""
-                        update profiles set snapshot_key = :snapshot, snapshot_event_id = :pin, updated_at = now()
+                        update profiles set snapshot_key = :snapshot, snapshot_event_id = :pin, updated_at = now(),
+                                            snapshot_crop_x = case when snapshot_key is not distinct from :snapshot then snapshot_crop_x end,
+                                            snapshot_crop_y = case when snapshot_key is not distinct from :snapshot then snapshot_crop_y end,
+                                            snapshot_crop_w = case when snapshot_key is not distinct from :snapshot then snapshot_crop_w end,
+                                            snapshot_crop_h = case when snapshot_key is not distinct from :snapshot then snapshot_crop_h end
                         where profile_id = :id
                         """)
                 .param("snapshot", snapshotKey, Types.VARCHAR)
@@ -246,7 +269,9 @@ public class JdbcProfileStore implements ProfileStore {
     public void markDeleted(String profileId, long version) {
         jdbc.sql("""
                         update profiles set deleted = true, name = null, embedding = null, snapshot_key = null,
-                                            snapshot_event_id = null, version = :version, updated_at = now()
+                                            snapshot_event_id = null, snapshot_crop_x = null, snapshot_crop_y = null,
+                                            snapshot_crop_w = null, snapshot_crop_h = null,
+                                            version = :version, updated_at = now()
                         where profile_id = :id
                         """)
                 .param("version", version)
@@ -439,7 +464,17 @@ public class JdbcProfileStore implements ProfileStore {
                 Arrays.asList(localIds),
                 instant(rs, "created_at"),
                 instant(rs, "updated_at"),
-                rs.getString("snapshot_event_id"));
+                rs.getString("snapshot_event_id"),
+                crop(rs));
+    }
+
+    private static SnapshotCrop crop(ResultSet rs) throws SQLException {
+        double x = rs.getDouble("snapshot_crop_x");
+        if (rs.wasNull()) {
+            return null;
+        }
+        return new SnapshotCrop(x, rs.getDouble("snapshot_crop_y"), rs.getDouble("snapshot_crop_w"),
+                rs.getDouble("snapshot_crop_h"));
     }
 
     private static Instant instant(ResultSet rs, String column) throws SQLException {

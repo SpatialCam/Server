@@ -118,10 +118,12 @@ class ProfileOwnershipTests {
         int list = call(bob, HttpMethod.GET, "/api/profiles/" + profileA + "/unknowns", null);
         int pin = call(bob, HttpMethod.PUT, "/api/profiles/" + profileA + "/snapshot", Map.of("eventId", alicesUnknown));
         int unpin = call(bob, HttpMethod.DELETE, "/api/profiles/" + profileA + "/snapshot", null);
+        int crop = call(bob, HttpMethod.PUT, "/api/profiles/" + profileA + "/snapshot", Map.of("eventId", alicesUnknown,
+                "crop", Map.of("x", 0.1, "y", 0.1, "w", 0.5, "h", 0.5)));
 
-        assertThat(List.of(list, pin, unpin)).containsOnly(404);
-        assertThat(jdbc.sql("select snapshot_event_id is null from profiles where profile_id = ?").param(profileA)
-                .query(Boolean.class).single()).isTrue();
+        assertThat(List.of(list, pin, unpin, crop)).containsOnly(404);
+        assertThat(jdbc.sql("select snapshot_event_id is null and snapshot_crop_x is null from profiles where profile_id = ?")
+                .param(profileA).query(Boolean.class).single()).isTrue();
     }
 
     /** 내 프로필에 남의 카메라 후보 id 로 빼기·대표 지정 → 404(없는 후보와 같은 응답). 본문 없음·eventId 없음 → 400. */

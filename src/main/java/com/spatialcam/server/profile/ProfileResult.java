@@ -10,6 +10,7 @@ import java.util.List;
  * @param snapshotUrl presigned URL (만료되면 다시 조회해 새 링크를 받는다). 썸네일이 아직 없으면 null
  * @param localIds    이 사람으로 묶인 엣지 Unknown id (unknown-N) — 동기화의 merged_from
  * @param snapshotPinned 대표 사진을 사용자가 골랐다(false = 자동: 묶인 후보 중 가장 최근 사진)
+ * @param snapshotCrop   대표 사진 위의 원형 영역(정규화 사각형), 없으면 null
  */
 public record ProfileResult(
         String profileId,
@@ -20,5 +21,6 @@ public record ProfileResult(
         long version,
         Instant createdAt,
         Instant updatedAt,
-        boolean snapshotPinned) {
+        boolean snapshotPinned,
+        SnapshotCrop snapshotCrop) {
 }

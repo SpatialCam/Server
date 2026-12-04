@@ -669,6 +669,92 @@ class ProfileApiTests {
         assertThat(snapshotKeyOf(id)).isEqualTo("snapshots/" + c + ".jpg");
     }
 
+    /**
+     * 원형 영역(V20, 대시보드 계약 12-04): {eventId, crop} = 그 사진 위의 영역, 같은 eventId 재전송 = 영역만 바뀜, crop 키 없음·null =
+     * 영역 지움. snapshotCrop 키는 영역이 없어도 응답(목록·PUT·DELETE)에 항상 있다.
+     */
+    @Test
+    void cropIsStoredPerPinnedPhotoAndAbsentOrNullClearsIt() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String id = register("아빠", a);
+        assertThat(profileById(id).getBody()).containsKey("snapshotCrop").containsEntry("snapshotCrop", null);
+
+        ResponseEntity<Map> saved = pinWith(id, Map.of("eventId", a, "crop", crop(0.1, 0.2, 0.5, 0.6)));
+        assertThat(saved.getStatusCode().value()).as("%s", saved.getBody()).isEqualTo(200);
+        assertThat(saved.getBody().get("snapshotCrop")).isEqualTo(crop(0.1, 0.2, 0.5, 0.6));
+        assertThat(cropOf(id)).isEqualTo(crop(0.1, 0.2, 0.5, 0.6));
+
+        assertThat(pinWith(id, Map.of("eventId", a, "crop", crop(0.3, 0.3, 0.4, 0.4))).getBody().get("snapshotCrop"))
+                .isEqualTo(crop(0.3, 0.3, 0.4, 0.4));                                  // 같은 사진, 영역만
+        ResponseEntity<Map> plain = pin(id, a);                                            // 키 없음 → 지움
+        assertThat(plain.getBody()).containsEntry("snapshotCrop", null).containsEntry("snapshotPinned", true);
+
+        pinWith(id, Map.of("eventId", a, "crop", crop(0.3, 0.3, 0.4, 0.4)));
+        java.util.HashMap<String, Object> explicitNull = new java.util.HashMap<>();
+        explicitNull.put("eventId", a);
+        explicitNull.put("crop", null);
+        assertThat(pinWith(id, explicitNull).getBody()).containsEntry("snapshotCrop", null);   // 기본으로
+    }
+
+    @Test
+    void cropValidation() {
+        String a = seedUnknown("unknown-5", randomBytes(100));
+        String id = register("아빠", a);
+
+        for (Map<String, Object> bad : List.<Map<String, Object>>of(crop(-0.01, 0, 0.5, 0.5), crop(0, -0.01, 0.5, 0.5),
+                crop(0, 0, 0.04, 0.5), crop(0, 0, 0.5, 0.04), crop(0.6, 0, 0.5, 0.5), crop(0, 0.6, 0.5, 0.5),
+                Map.<String, Object>of("x", 0.1, "y", 0.1, "w", 0.5))) {
+            ResponseEntity<Map> r = pinWith(id, Map.of("eventId", a, "crop", bad));
+            assertThat(r.getStatusCode().value()).as("%s -> %s", bad, r.getBody()).isEqualTo(400);
+        }
+        assertThat(cropOf(id)).isNull();
+        assertThat(jdbc.sql("select snapshot_event_id is null from profiles where profile_id = ?").param(id)
+                .query(Boolean.class).single()).isTrue();                             // 400 은 사진도 바꾸지 않는다
+
+        ResponseEntity<Map> edge = pinWith(id, Map.of("eventId", a, "crop", crop(0.5, 0.95, 0.5000005, 0.05)));
+        assertThat(edge.getStatusCode().value()).as("%s", edge.getBody()).isEqualTo(200);   // 1e-6 여유, 정사각 검사 없음
+        assertThat(pinWith(id, Map.of("eventId", a, "crop", crop(0, 0, 1, 1))).getStatusCode().value()).isEqualTo(200);
+    }
+
+    /** 영역이 지워지는 경우: 되돌리기(DELETE), 고른 후보를 뺌, 자동 대표가 바뀜, 사람 삭제(지우기). 사진이 그대로면 유지. */
+    @Test
+    void cropIsClearedWheneverTheRepresentativePhotoGoesAway() {
+        Instant t = Instant.parse("2026-12-04T01:00:00Z");
+        String a = seedUnknownAt("unknown-1", randomBytes(100), t);
+        String b = seedUnknownAt("unknown-2", randomBytes(100), t.plusSeconds(60));
+        String id = (String) post("/api/profiles", Map.of("name", "아빠", "unknownEventIds", List.of(a, b)))
+                .getBody().get("profileId");
+
+        // 되돌리기
+        pinWith(id, Map.of("eventId", a, "crop", crop(0.1, 0.1, 0.5, 0.5)));
+        assertThat(http.delete().uri("/api/profiles/" + id + "/snapshot").retrieve().toEntity(Map.class).getBody())
+                .containsEntry("snapshotCrop", null).containsEntry("snapshotPinned", false);
+
+        // 고른 사진이 그대로면(다른 후보를 붙여도) 유지, 고른 후보를 빼면 지움
+        pinWith(id, Map.of("eventId", a, "crop", crop(0.1, 0.1, 0.5, 0.5)));
+        String c = seedUnknownAt("unknown-3", randomBytes(100), t.plusSeconds(120));
+        post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(c)));
+        assertThat(cropOf(id)).isEqualTo(crop(0.1, 0.1, 0.5, 0.5));
+        assertThat(detach(id, a).getStatusCode().value()).isEqualTo(200);
+        assertThat(cropOf(id)).isNull();
+
+        // 자동 모드에서 대표가 바뀜(더 최근 후보가 붙음) — 영역은 그 사진의 것이므로 지운다
+        jdbc.sql("""
+                update profiles set snapshot_crop_x = 0.1, snapshot_crop_y = 0.1, snapshot_crop_w = 0.5, snapshot_crop_h = 0.5
+                where profile_id = ?""").param(id).update();
+        String autoBefore = snapshotKeyOf(id);
+        String newest = seedUnknownAt("unknown-4", randomBytes(100), t.plusSeconds(600));
+        post("/api/profiles/" + id + "/unknowns", Map.of("unknownEventIds", List.of(newest)));
+        assertThat(snapshotKeyOf(id)).isNotEqualTo(autoBefore);
+        assertThat(cropOf(id)).isNull();
+
+        // 사람 삭제(지우기)
+        pinWith(id, Map.of("eventId", newest, "crop", crop(0.1, 0.1, 0.5, 0.5)));
+        http.delete().uri("/api/profiles/" + id).retrieve().toBodilessEntity();
+        assertThat(jdbc.sql("select snapshot_crop_x is null and snapshot_crop_h is null from profiles where profile_id = ?")
+                .param(id).query(Boolean.class).single()).isTrue();
+    }
+
     @Test
     void pinningRequiresALinkedCandidateWithAPhoto() {
         String a = seedUnknown("unknown-5", randomBytes(100));
@@ -819,6 +905,19 @@ class ProfileApiTests {
                 .isNotNull()
                 .containsKey("version");
         return ((Number) res.getBody().get("version")).longValue();
+    }
+
+    private ResponseEntity<Map> pinWith(String profileId, Map<String, Object> body) {
+        return http.put().uri("/api/profiles/" + profileId + "/snapshot").contentType(MediaType.APPLICATION_JSON)
+                .body(body).retrieve().toEntity(Map.class);
+    }
+
+    private static Map<String, Object> crop(double x, double y, double w, double h) {
+        return Map.of("x", x, "y", y, "w", w, "h", h);
+    }
+
+    private Object cropOf(String profileId) {
+        return profileById(profileId).getBody().get("snapshotCrop");
     }
 
     private ResponseEntity<Map> pin(String profileId, String eventId) {

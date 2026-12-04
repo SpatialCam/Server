@@ -58,6 +58,9 @@ public interface ProfileStore {
     void updateRepresentation(String profileId, float[] embedding, String snapshotKey, String snapshotEventId,
                               long version);
 
+    /** 대표 사진 위의 원형 영역을 바꾼다(null = 지움). version 은 그대로. */
+    void updateCrop(String profileId, SnapshotCrop crop);
+
     /** 지금 저장된 대표 임베딩(없으면 길이 0). */
     float[] storedEmbedding(String profileId);
 
