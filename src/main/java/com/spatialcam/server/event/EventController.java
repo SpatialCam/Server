@@ -46,7 +46,12 @@ public class EventController {
     private final EventFeedService feed;
     private final EventTagService tags;
 
-    public record ClipView(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {
+    /**
+     * @param playFromSec 클립을 열 때 재생을 시작할 위치(클립 시작으로부터 초, 소수). 그 이벤트의 PRE 시작점 — 보통 0.
+     *                    클립 길이 이상이면 null(화면은 eventTime − startTime 으로 후퇴). 필드 추가만(하위 호환)
+     */
+    public record ClipView(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl,
+                           Double playFromSec) {
     }
 
     /**
@@ -68,7 +73,8 @@ public class EventController {
             EventFeedService.EventResult.Clip c = e.clip();
             return new EventView(e.eventId(), e.cameraId(), e.type(), e.typeCode(), e.classId(), e.occurredAt(),
                     e.description(), e.localId(), e.personName(),
-                    c == null ? null : new ClipView(c.url(), c.contentType(), c.startTime(), c.eventTime(), c.keyframeUrl()),
+                    c == null ? null : new ClipView(c.url(), c.contentType(), c.startTime(), c.eventTime(), c.keyframeUrl(),
+                            c.playFromSec()),
                     e.snapshotUrl(), e.unread(),
                     e.companions().stream().map(m -> new CompanionView(m.classId(), m.localId(), m.profileId(),
                             m.personName())).toList());

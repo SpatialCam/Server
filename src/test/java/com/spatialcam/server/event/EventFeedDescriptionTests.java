@@ -39,7 +39,7 @@ class EventFeedDescriptionTests {
         when(renderer.render(argThat(in -> in != null && "bad".equals(in.eventId()))))
                 .thenThrow(new IllegalStateException("broken data"));
 
-        List<EventFeedService.EventResult> feed = new EventFeedService(store, mock(ObjectStorage.class), inputs, renderer)
+        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), mock(ObjectStorage.class), inputs, renderer)
                 .recent(1, null, 20);
 
         assertThat(feed).extracting(EventFeedService.EventResult::eventId).containsExactly("good", "bad");
@@ -53,8 +53,8 @@ class EventFeedDescriptionTests {
         Instant at = Instant.parse("2026-11-24T10:00:00Z");
         EventFeedStore store = mock(EventFeedStore.class);
         when(store.recent(anyLong(), any(), anyInt())).thenReturn(List.of(new EventFeedStore.FeedRow("clip", "cam-1", 2, 0,
-                at, null, null, "clips/clip.mp4", "video/mp4", at.minusSeconds(5), at, "keyframes/clip.jpg", "snap/clip.jpg",
-                false)));
+                at, null, null, "clips/clip.mp4", "video/mp4", at.minusSeconds(5), null, at, "keyframes/clip.jpg",
+                "snap/clip.jpg", false, null)));
         when(store.companions(anyLong(), any())).thenReturn(Map.of());
         RenderInputStore inputs = mock(RenderInputStore.class);
         when(inputs.loadAll(any())).thenReturn(Map.of("clip", input("clip")));
@@ -63,7 +63,7 @@ class EventFeedDescriptionTests {
         ObjectStorage storage = mock(ObjectStorage.class);
         when(storage.downloadUrl(any())).thenThrow(new ObjectStorageException("presign failed", new RuntimeException()));
 
-        List<EventFeedService.EventResult> feed = new EventFeedService(store, storage, inputs, renderer).recent(1, null, 20);
+        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), storage, inputs, renderer).recent(1, null, 20);
 
         assertThat(feed).hasSize(1);
         assertThat(feed.get(0).clip()).isNotNull();
@@ -75,7 +75,7 @@ class EventFeedDescriptionTests {
     }
 
     private static EventFeedStore.FeedRow row(String id, Instant at) {
-        return new EventFeedStore.FeedRow(id, "cam-1", 2, 0, at, null, null, null, null, null, null, null, null, false);
+        return new EventFeedStore.FeedRow(id, "cam-1", 2, 0, at, null, null, null, null, null, null, null, null, null, false, null);
     }
 
     private static RenderInput input(String id) {

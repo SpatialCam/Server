@@ -44,6 +44,8 @@ public class EventFeedService {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(EventFeedService.class);
 
     private final EventFeedStore store;
+    /** 클립 재생 시작 위치(S2) — 피드·사람별·검색이 모두 이 결과 변환을 지나므로 계산은 여기 한 곳. */
+    private final ClipPlayStart playStart;
     private final ObjectStorage storage;
     /** description = 인덱싱과 같은 렌더러 문장(6-3 E) — 피드·검색·RAG 가 한 정의를 쓴다. */
     private final com.spatialcam.server.search.RenderInputStore renderInputs;
@@ -191,7 +193,8 @@ public class EventFeedService {
     private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions,
                                  String description) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
-                link(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(), link(r.keyframeKey()));
+                link(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(), link(r.keyframeKey()),
+                playStart.seconds(r.type(), r.phase(), r.occurredAt(), r.clipStartTime(), r.clipEndTime()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.classId(), r.occurredAt(),
                 description, r.localId(), r.personName(), clip,
                 link(r.snapshotKey()), r.unread(),
@@ -244,7 +247,9 @@ public class EventFeedService {
                               String snapshotUrl, boolean unread, List<Companion> companions) {
 
         /** @param eventTime 재생 시 이벤트 위치 = eventTime - startTime */
-        public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl) {
+        /** @param playFromSec 재생 시작 위치(클립 시작으로부터 초, {@link ClipPlayStart}). 클립 길이 이상이면 null */
+        public record Clip(String url, String contentType, Instant startTime, Instant eventTime, String keyframeUrl,
+                           Double playFromSec) {
         }
 
         /**

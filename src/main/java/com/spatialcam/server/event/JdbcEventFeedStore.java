@@ -53,7 +53,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
             select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
                    %1$s as local_id,
                    who.name as person_name,
-                   c.object_key, c.content_type, c.start_time, c.event_time, c.keyframe_key,
+                   c.object_key, c.content_type, c.start_time, c.end_time, c.event_time, c.keyframe_key,
+                   e.payload ->> 'phase' as phase,
                    u.snapshot_key,
                    (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread
             from events e
@@ -156,10 +157,12 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         rs.getString("object_key"),
                         rs.getString("content_type"),
                         instant(rs, "start_time"),
+                        instant(rs, "end_time"),
                         instant(rs, "event_time"),
                         rs.getString("keyframe_key"),
                         rs.getString("snapshot_key"),
-                        rs.getBoolean("unread")))
+                        rs.getBoolean("unread"),
+                        rs.getString("phase")))
                 .list();
     }
 

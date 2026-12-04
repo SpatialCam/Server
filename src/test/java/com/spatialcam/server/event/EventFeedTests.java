@@ -360,7 +360,39 @@ class EventFeedTests {
         assertThat((String) clip.get("keyframeUrl")).contains("keyframes/" + withClip + ".jpg");
         assertThat(clip).containsEntry("contentType", "video/mp4");
         assertThat(Instant.parse((String) clip.get("eventTime"))).isEqualTo(base);
+        assertThat(((Number) clip.get("playFromSec")).doubleValue()).isZero();   // 넘어짐 PRE 8 s > 클립 앞 5 s → 처음부터
         assertThat(feed.get(1)).containsEntry("eventId", withoutClip).containsEntry("clip", null);
+    }
+
+    /**
+     * S2 재생 시작 위치: 대표·합친(extra) 이벤트 모두 자기 발생 시각 − PRE − 클립 시작. 체류 STARTED 3 s, ENDED·그 밖 8 s.
+     * 클립 길이 이상이면 null. 사람별 목록·검색도 같은 결과 변환을 지난다(EventFeedService.toResult).
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void playFromSecIsEachEventsOwnPreStart() {
+        String started = event(cameraA, LOITERING, base, "배회", null);
+        String ended = event(cameraA, LOITERING, base.plusSeconds(12), "배회 끝", null);
+        String transit = event(cameraA, TRANSIT, base.plusMillis(9_500), "이동", null);
+        String beyond = event(cameraA, TRANSIT, base.plusSeconds(40), "이동", null);
+        jdbc.sql("update events set payload = cast(? as jsonb) where event_id = ?")
+                .params("{\"phase\":\"LOITERING_PHASE_STARTED\"}", started).update();
+        jdbc.sql("update events set payload = cast(? as jsonb) where event_id = ?")
+                .params("{\"phase\":\"LOITERING_PHASE_ENDED\"}", ended).update();
+        clips.upsert(new ClipRecord(started, cameraA, "clips/" + started + ".mp4", "video/mp4", 1234,
+                base.minusSeconds(3), base.plusSeconds(27), base, 1280, 720, 15, false,
+                "keyframes/" + started + ".jpg", List.of(ended, transit, beyond)));
+
+        assertThat(playFrom(started)).isEqualTo(0.0);     // base − 3 − (base − 3)
+        assertThat(playFrom(ended)).isEqualTo(7.0);       // base + 12 − 8 − (base − 3)
+        assertThat(playFrom(transit)).isEqualTo(4.5);     // base + 9.5 − 8 − (base − 3)
+        assertThat(((Map<String, Object>) itemOf(alice, beyond).get("clip")))
+                .containsEntry("playFromSec", null);       // 35 s ≥ 클립 30 s
+    }
+
+    @SuppressWarnings("unchecked")
+    private double playFrom(String eventId) {
+        return ((Number) ((Map<String, Object>) itemOf(alice, eventId).get("clip")).get("playFromSec")).doubleValue();
     }
 
     /**
