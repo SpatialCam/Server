@@ -208,7 +208,9 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
      * @return "disabled" | "between_tools" | "model default"
      */
     static String thinkingMode(String model) {
-        return switch (model) {
+        // 끝 공백, 날짜 스냅샷 id(claude-haiku-5-5-20261015 등)도 같은 모델로 본다(검토 후속 2)
+        String base = model == null ? "" : model.strip().replaceFirst("-\\d{8}$", "");
+        return switch (base) {
             case "claude-haiku-5-5" -> "disabled";
             case "claude-sonnet-5-5" -> "between_tools";
             default -> "model default";

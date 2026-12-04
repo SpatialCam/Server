@@ -959,7 +959,9 @@ class EventFeedTests {
                 "{\"end\":\"TRANSIT_END_SETTLED\"}", "unknown-70");
         String startedOther = edgeEvent(process + "-3", LOITERING, 5, base.minusSeconds(20), j - 18_000, "{}", "unknown-71");
 
-        assertThat(ids(feed(alice, "?profileId=" + mom))).containsExactly(settledOther, startedSame);
+        List<Map<String, Object>> momList = feed(alice, "?profileId=" + mom);
+        assertThat(ids(momList)).containsExactly(settledOther, startedSame);
+        assertThat(momList).allSatisfy(e -> assertThat(e).containsEntry("foldedInto", null));   // 목록에 보이면 그 목록 기준 접히지 않음
         assertThat(ids(feed(alice, ""))).contains(startedSame, startedOther).doesNotContain(settledSame, settledOther);
     }
 
@@ -974,22 +976,30 @@ class EventFeedTests {
         String detected = unknownEvent(cameraA, base.minusSeconds(5), "unknown-80", true);
         String person = register(alice, "지우", detected);
 
-        assertThat(getOne(alice, mine)).isEqualTo(200);
-        assertThat(getOne(bob, bobs)).isEqualTo(200);
-        assertThat(getOne(alice, bobs)).isEqualTo(404);
-        assertThat(getOne(bob, mine)).isEqualTo(404);
-        assertThat(getOne(alice, "test-" + UUID.randomUUID())).isEqualTo(404);
-        assertThat(getOne(alice, "x".repeat(129))).isEqualTo(404);
-        assertThat(getOne(alice, detected)).isEqualTo(200);
+        assertThat(getOne(alice, mine).getStatusCode().value()).isEqualTo(200);
+        assertThat(getOne(bob, bobs).getStatusCode().value()).isEqualTo(200);
+        assertThat(getOne(alice, detected).getStatusCode().value()).isEqualTo(200);
 
-        http.delete().uri("/api/profiles/" + person)
-                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity();
-        assertThat(getOne(alice, detected)).isEqualTo(404);
+        ResponseEntity<Map> foreign = getOne(alice, bobs);
+        ResponseEntity<Map> missing = getOne(alice, "test-" + UUID.randomUUID());
+        ResponseEntity<Map> tooLong = getOne(alice, "x".repeat(129));
+        assertThat(List.of(foreign, missing, tooLong, getOne(bob, mine)))
+                .allSatisfy(r -> assertThat(r.getStatusCode().value()).isEqualTo(404));
+        // 본문도 같다 — 어느 경우인지 흘리지 않는다
+        assertThat(missing.getBody().get("detail")).isEqualTo(foreign.getBody().get("detail")).isEqualTo("event not found");
+        assertThat(tooLong.getBody().get("detail")).isEqualTo(foreign.getBody().get("detail"));
+
+        assertThat(http.delete().uri("/api/profiles/" + person)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toBodilessEntity()
+                .getStatusCode().value()).isEqualTo(204);
+        ResponseEntity<Map> erased = getOne(alice, detected);
+        assertThat(erased.getStatusCode().value()).isEqualTo(404);
+        assertThat(erased.getBody().get("detail")).isEqualTo("event not found");
     }
 
-    private int getOne(String token, String eventId) {
+    private ResponseEntity<Map> getOne(String token, String eventId) {
         return http.get().uri("/api/events/{id}", eventId).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
-                .retrieve().toBodilessEntity().getStatusCode().value();
+                .retrieve().toEntity(Map.class);
     }
 
     private String edgeEvent(String id, int type, int track, Instant at, long judgedMs, String payload, String localId) {

@@ -266,6 +266,8 @@ class ClaudeQueryInterpreterTests {
         assertThat(bodies.get(2).has("thinking")).isFalse();
         assertThat(bodies.get(3).has("thinking")).as("확인하지 않은 모델은 보내지 않는다(검토 S-5)").isFalse();
         assertThat(ClaudeQueryInterpreter.thinkingMode("claude-haiku-9-9")).isEqualTo("model default");
+        assertThat(ClaudeQueryInterpreter.thinkingMode(" claude-haiku-5-5-20261015 ")).isEqualTo("disabled");   // 스냅샷·공백
+        assertThat(ClaudeQueryInterpreter.thinkingMode("claude-sonnet-5-5-20261101")).isEqualTo("between_tools");
         assertThat(bodies).allSatisfy(b -> assertThat(b.get("output_config").get("effort").asString()).isEqualTo("low"));
     }
 

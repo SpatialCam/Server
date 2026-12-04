@@ -35,5 +35,8 @@ create table segment_episodes (
         references recording_segments (camera_id, run_id, segment_index) on delete cascade
 );
 
+-- GC(수신 24 h 뒤 고아 정리)의 범위 조회용(검토 후속 3 — verify1204·운영에 V21 적용 전이라 이 파일에 넣는다).
+create index recording_segments_received_idx on recording_segments (received_at);
+
 -- 재전송 교체·cascade 삭제용.
 create index segment_episodes_segment_idx on segment_episodes (camera_id, run_id, segment_index);

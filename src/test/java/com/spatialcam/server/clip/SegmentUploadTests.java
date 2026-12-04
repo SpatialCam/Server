@@ -110,7 +110,7 @@ class SegmentUploadTests {
     /** TS 조각: 이벤트 클립과 따로(clips 행 없음) 저장, 재전송은 같은 행을 덮어쓰고 적힌 체류를 바꾼다. */
     @Test
     void tsSegmentIsStoredApartFromClipsAndRetransmissionReplacesIt() throws Exception {
-        String run = uniqueId() + "-r1";
+        String run = runId() + "-r1";
         byte[] data = randomBytes(5000);
         ClipHeader first = segment(run, 0, data.length).addEpisodeIds("cam-test-ep-a").build();
 
@@ -140,14 +140,14 @@ class SegmentUploadTests {
     /** 재시도로 순서가 바뀌어 와도 각각 저장. fMP4 는 .m4s 와 init 길이. */
     @Test
     void outOfOrderAndFragmentedMp4SegmentsAreStored() throws Exception {
-        String run = uniqueId() + "-r2";
+        String run = runId() + "-r2";
         byte[] data = randomBytes(3000);
         upload(segment(run, 2, data.length).build(), data, data.length);
         upload(segment(run, 0, data.length).build(), data, data.length);
         assertThat(jdbc.sql("select segment_index from recording_segments where run_id = ? order by 1").param(run)
                 .query(Integer.class).list()).containsExactly(0, 2);
 
-        String mp4Run = uniqueId() + "-r3";
+        String mp4Run = runId() + "-r3";
         upload(segment(mp4Run, 0, data.length).setContentType("video/mp4").setSegmentInitSize(800).build(), data,
                 data.length);
         assertThat(objectBytes("segments/cam-test/" + mp4Run + "/0.m4s")).isEqualTo(data);
@@ -167,11 +167,44 @@ class SegmentUploadTests {
                 b -> b.setSegmentInitSize(10),
                 b -> b.setContentType("video/mp4").setSegmentInitSize(0));
         for (UnaryOperator<ClipHeader.Builder> breakIt : broken) {
-            String run = uniqueId() + "-r1";
+            String run = runId() + "-r1";
             ClipHeader h = breakIt.apply(segment(run, 0, data.length)).build();
             assertStatus(() -> upload(h, data, data.length), Status.Code.INVALID_ARGUMENT);
             assertThat(segmentRows(run)).isZero();
         }
+        assertStagingEmpty();
+    }
+
+    /**
+     * 검토 후속(281877a): run_id 형식·길이·문자, episode_id 길이, uint32 init(2^31 이상), end < start, 모르는 끝 값(99 → CONTINUES),
+     * 빈·중복 episode(걸러서 수용).
+     */
+    @Test
+    void runIdFormatAndUnsignedInitAreChecked() throws Exception {
+        byte[] data = randomBytes(1000);
+        String good = runId();
+        List<String> badRuns = List.of("cam-test-12-x3", "cam-test-12-r", "cam-test-12-r3/../x", "cam-test-1é-r3",
+                "cam-test-" + "1".repeat(120) + "-r1");
+        for (String run : badRuns) {
+            ClipHeader h = segment(run, 0, data.length).build();
+            assertStatus(() -> upload(h, data, data.length), Status.Code.INVALID_ARGUMENT);
+            assertThat(segmentRows(run)).isZero();
+        }
+        ClipHeader longEpisode = segment(good + "-r1", 0, data.length).addEpisodeIds("cam-test-" + "e".repeat(130)).build();
+        assertStatus(() -> upload(longEpisode, data, data.length), Status.Code.INVALID_ARGUMENT);
+        ClipHeader hugeInit = segment(good + "-r2", 0, data.length).setContentType("video/mp4").setSegmentInitSize(0x80000000)
+                .build();
+        assertStatus(() -> upload(hugeInit, data, data.length), Status.Code.INVALID_ARGUMENT);
+        ClipHeader backwards = segment(good + "-r3", 0, data.length).setEndWallMs(T0 - 1).build();
+        assertStatus(() -> upload(backwards, data, data.length), Status.Code.INVALID_ARGUMENT);
+
+        String run = good + "-r4";
+        ClipHeader odd = segment(run, 0, data.length).setSegmentEndValue(99)
+                .addEpisodeIds("").addEpisodeIds("cam-test-ep-1").addEpisodeIds("cam-test-ep-1").build();
+        assertThat(upload(odd, data, data.length).getAccepted()).isTrue();
+        assertThat(jdbc.sql("select segment_end from recording_segments where run_id = ?").param(run)
+                .query(Integer.class).single()).isEqualTo(1);
+        assertThat(episodes(run, 0)).containsExactly("cam-test-ep-1");
         assertStagingEmpty();
     }
 
@@ -183,12 +216,22 @@ class SegmentUploadTests {
         ClipHeader foreign = segment(foreignRun, 0, data.length).setEventId(uniqueId() + "-s0").build();
         assertStatus(() -> upload(foreign, data, data.length), Status.Code.PERMISSION_DENIED);
 
-        String run = uniqueId() + "-r1";
+        String run = runId() + "-r1";
         ClipHeader foreignEpisode = segment(run, 0, data.length).addEpisodeIds("cam-test-ep").addEpisodeIds("cam-other-ep")
                 .build();
         assertStatus(() -> upload(foreignEpisode, data, data.length), Status.Code.PERMISSION_DENIED);
         assertThat(segmentRows(run)).isZero();
         assertThat(segmentRows(foreignRun)).isZero();
+
+        // 17 번째 이후(버려질 자리)라도 남의 것이면 거부 — 위조 신호(접두어 검사는 전부 본다)
+        ClipHeader.Builder many = segment(run, 0, data.length);
+        for (int i = 0; i < 16; i++) {
+            many.addEpisodeIds("cam-test-ep-" + i);
+        }
+        ClipHeader late = many.addEpisodeIds("cam-other-ep").build();
+        assertStatus(() -> upload(late, data, data.length), Status.Code.PERMISSION_DENIED);
+        assertThat(segmentRows(run)).isZero();
+        assertStagingEmpty();
     }
 
     /**
@@ -198,7 +241,7 @@ class SegmentUploadTests {
     @Test
     void ignoredFieldsAreDroppedAndTheSegmentAccepted() throws Exception {
         byte[] data = randomBytes(2000);
-        String run = uniqueId() + "-r1";
+        String run = runId() + "-r1";
         ClipHeader.Builder b = segment(run, 0, data.length).setSegmentEnd(SegmentEnd.SEGMENT_END_UNSPECIFIED)
                 .setContentType("video/x-future").setKeyframeJpeg(ByteString.copyFrom(new byte[] {1, 2}))
                 .addExtraEventIds("cam-other-elsewhere");
@@ -221,6 +264,11 @@ class SegmentUploadTests {
         assertThat(clipRows(clipId)).isEqualTo(1);
         assertThat(jdbc.sql("select count(*) from segment_episodes where episode_id = 'cam-test-ep-x'")
                 .query(Integer.class).single()).isZero();
+    }
+
+    /** 엣지 형식 run 접두어 "cam-test-<process_start_ms>" (뒤에 "-r<seq>" 를 붙인다). */
+    private static String runId() {
+        return "cam-test-" + (1_000_000_000_000L + new Random().nextInt(Integer.MAX_VALUE));
     }
 
     private static ClipHeader.Builder segment(String run, int index, long totalBytes) {

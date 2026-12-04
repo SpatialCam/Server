@@ -187,9 +187,14 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
             boolean first = SegmentIngest.isSegment(header)
                     ? segments.commit(header, staged)          // 연속 녹화 조각(V21)
                     : ingest.commit(header, staged);           // 오브젝트 → 행 (반환 = 커밋 완료)
-            log.info("{} clip event_id={} camera={} {} bytes {}",
-                    first ? "stored" : "replaced (retransmit)", header.getEventId(),
-                    header.getCameraId(), received, header.getContentType());
+            if (SegmentIngest.isSegment(header)) {   // 10 s 마다 오므로 DEBUG(검토 nit)
+                log.debug("{} segment {} camera={} {} bytes {}", first ? "stored" : "replaced (retransmit)",
+                        header.getEventId(), header.getCameraId(), received, header.getContentType());
+            } else {
+                log.info("{} clip event_id={} camera={} {} bytes {}",
+                        first ? "stored" : "replaced (retransmit)", header.getEventId(),
+                        header.getCameraId(), received, header.getContentType());
+            }
             done = true;
             response.onNext(ACCEPTED);
             response.onCompleted();

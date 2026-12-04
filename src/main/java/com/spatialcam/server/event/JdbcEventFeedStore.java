@@ -89,7 +89,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
 
     @Override
     public List<FeedRow> recent(long ownerId, Cursor cursor, int limit) {
-        return rows(page(NOT_FOLDED, cursor).param("owner", ownerId).param("limit", limit));
+        return listed(rows(page(NOT_FOLDED, cursor).param("owner", ownerId).param("limit", limit)));
     }
 
     /**
@@ -142,10 +142,10 @@ public class JdbcEventFeedStore implements EventFeedStore {
 
     @Override
     public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Cursor cursor, int limit) {
-        return rows(page(WITH_PERSON + NOT_FOLDED_FOR_PERSON, cursor).param("owner", ownerId)
+        return listed(rows(page(WITH_PERSON + NOT_FOLDED_FOR_PERSON, cursor).param("owner", ownerId)
                 .param("cameras", List.of(cameraId))
                 .param("pids", List.of(profileId))
-                .param("limit", limit));
+                .param("limit", limit)));
     }
 
     @Override
@@ -171,6 +171,17 @@ public class JdbcEventFeedStore implements EventFeedStore {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /**
+     * 목록(피드·사람별)에 보이는 행은 그 목록 기준으로 접히지 않은 것이므로 foldedInto 는 언제나 null(검토 후속 1 — 사람별 목록의
+     * 혼합 쌍 SETTLED 가 남의 STARTED id 를 싣고 나가, 화면이 foldedInto 로 숨기면 S-1 이 다시 생기던 것). 단건 조회·검색만 값을 싣는다.
+     */
+    private static List<FeedRow> listed(List<FeedRow> rows) {
+        return rows.stream().map(r -> r.foldedInto() == null ? r : new FeedRow(r.eventId(), r.cameraId(), r.type(),
+                r.classId(), r.occurredAt(), r.localId(), r.personName(), r.clipKey(), r.clipContentType(),
+                r.clipStartTime(), r.clipEndTime(), r.clipEventTime(), r.keyframeKey(), r.snapshotKey(), r.unread(),
+                r.phase(), r.dwellSec(), r.arrivedViaId(), r.arrivedViaTime(), null)).toList();
     }
 
     private List<FeedRow> rows(JdbcClient.StatementSpec sql) {

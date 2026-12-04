@@ -37,8 +37,29 @@ public class SegmentIngest {
         return !h.getRecordingRunId().isEmpty();
     }
 
-    /** INVALID_ARGUMENT 사유, 없으면 empty. */
+    /** run_id·episode_id 길이 상한(이벤트 id 와 같다, Proto 79c3240). */
+    static final int MAX_ID_LENGTH = 128;
+    private static final java.util.regex.Pattern RUN_SUFFIX = java.util.regex.Pattern.compile("[0-9]+-r[0-9]+");
+
+    /**
+     * INVALID_ARGUMENT 사유, 없으면 empty. 접두어 검사(PERMISSION_DENIED)는 수신기가 먼저 한다 — 여기서는 그 뒤의 형식:
+     * run_id = "&lt;인증된 camera_id&gt;-" + ^[0-9]+-r[0-9]+$, run_id·episode_id 는 128 자 이하 ASCII(키·경로에 그대로 쓰이므로 —
+     * '/', '..', 제어 문자가 들어올 길이 없다). 검토 후속(281877a) 1·2: init 은 uint32 라 부호 없이 비교한다.
+     */
     static Optional<String> invalid(ClipHeader h) {
+        String run = h.getRecordingRunId();
+        if (!asciiWithin(run)) {
+            return Optional.of("recording_run_id must be ASCII and at most " + MAX_ID_LENGTH + " characters");
+        }
+        String camera = h.getCameraId() + "-";
+        if (!run.startsWith(camera) || !RUN_SUFFIX.matcher(run.substring(camera.length())).matches()) {
+            return Optional.of("recording_run_id must be <camera_id>-<process_start_ms>-r<seq>");
+        }
+        for (String ep : h.getEpisodeIdsList()) {
+            if (!asciiWithin(ep)) {
+                return Optional.of("episode_ids must be ASCII and at most " + MAX_ID_LENGTH + " characters");
+            }
+        }
         if (h.getSegmentIndex() < 0) {
             return Optional.of("segment_index must be >= 0, got " + h.getSegmentIndex());
         }
@@ -48,7 +69,7 @@ public class SegmentIngest {
         if (h.getEndWallMs() <= h.getStartWallMs()) {
             return Optional.of("segment end_wall_ms must be after start_wall_ms");
         }
-        if (h.getSegmentInitSize() >= h.getTotalBytes()) {
+        if (Integer.toUnsignedLong(h.getSegmentInitSize()) >= h.getTotalBytes()) {
             return Optional.of("segment_init_size must be smaller than total_bytes");
         }
         if (TS.equals(h.getContentType()) && h.getSegmentInitSize() != 0) {
@@ -58,6 +79,10 @@ public class SegmentIngest {
             return Optional.of("video/mp4 segment needs segment_init_size");
         }
         return Optional.empty();
+    }
+
+    private static boolean asciiWithin(String id) {
+        return id.length() <= MAX_ID_LENGTH && id.chars().allMatch(c -> c >= 0x20 && c < 0x7f);
     }
 
     /** 공백·중복을 빼고 헤더 순서대로 최대 {@value #MAX_EPISODE_IDS}개(넘는 것은 버린다). */

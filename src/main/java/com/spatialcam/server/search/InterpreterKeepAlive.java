@@ -31,8 +31,11 @@ final class InterpreterKeepAlive implements AutoCloseable {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
                 ping.run();
+            } catch (VirtualMachineError e) {
+                throw e;   // 메모리 부족 등은 삼키지 않는다
             } catch (Throwable t) {
-                log.warn("search interpreter keep-alive failed: {}", t.getClass().getSimpleName());
+                // 질의·응답 본문은 이 호출에 없다(모델 목록 GET) — 예외 문자열을 남겨도 된다
+                log.warn("search interpreter keep-alive failed: {}", t.toString());
             }
         }, ms, ms, TimeUnit.MILLISECONDS);
     }
