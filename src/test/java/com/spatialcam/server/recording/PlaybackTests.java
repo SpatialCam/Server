@@ -149,6 +149,34 @@ class PlaybackTests {
         assertThat(Playback.of("ep", early, PROPS, received.plusSeconds(1)).items()).hasSize(1);
     }
 
+    /**
+     * 엣지가 체류를 "덮이지 않음"으로 보고 자기 클립을 따로 보내면서도, 그 체류 id 를 뒤 run 의 조각(주로 RUN_END)에 적어 보내는
+     * 경우(12-05 재동결 질의). 체류 5~15 s(ENDED 15 → 끝 17), 적힌 조각은 새 run 의 40~50 s 뿐.
+     * <ul>
+     *   <li>ENDED 가 있으면: 창 [1, 17) 과 겹치는 조각이 없어 run 을 건너뛰고 → null(피드 recording 없음, m3u8 404).
+     *       빈·음수 구간은 생기지 않는다.</li>
+     *   <li>ENDED 가 아직 없으면(이벤트가 조각보다 늦게 옴): 끝 = 적힌 마지막 조각 끝(진행 중 취급)이라 체류와 무관한 40~50 s 가
+     *       붙는다 — <b>현재 동작을 고정</b>하는 단언이다. ENDED 가 오면 다음 계산부터 첫 경우가 된다. 서버에서 막을지(거리 검사)
+     *       엣지에서 적지 않을지는 사용자 결정 대기 — 바꾸면 이 단언을 함께 바꾼다.</li>
+     * </ul>
+     */
+    @Test
+    void aStayListedOnlyOnALaterRunGetsNoRecordingOnceItsEndIsKnown() {
+        List<Segment> later = List.of(seg("r2", 0, 40, 50, 2));
+        Map<String, Long> lastWritten = Map.of("r2", T + 50_000);
+
+        assertThat(Playback.of("ep", raw(new EpisodeTimes(T + 5_000, T + 8_000, T + 15_000), Map.of("r2", later),
+                lastWritten), PROPS, NOW)).isNull();
+
+        Playback beforeEnded = Playback.of("ep", raw(new EpisodeTimes(T + 5_000, T + 8_000, null), Map.of("r2", later),
+                lastWritten), PROPS, NOW);
+        assertThat(beforeEnded.items()).extracting(i -> i.segment().runId() + "/" + i.segment().index())
+                .containsExactly("r2/0");
+        assertThat(beforeEnded.live()).isFalse();        // RUN_END 로 닫힌 run
+        assertThat(beforeEnded.inSec()).isEqualTo(0.0);  // 체류 시작 − PRE(2 s)가 조각보다 앞 → 0 으로 자름
+        assertThat(beforeEnded.outSec()).isEqualTo(10.0);
+    }
+
     /** 저장소가 주는 run 요약을 조각 목록에서 만든다(닫힘·마지막 수신·가장 늦은 start). */
     private static Raw raw(EpisodeTimes t, Map<String, List<Segment>> runs, Map<String, Long> lastWritten) {
         Map<String, RecordingStore.Run> out = new LinkedHashMap<>();
