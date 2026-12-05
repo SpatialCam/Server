@@ -1,0 +1,14 @@
+# 서버만 모니터링 없이 되돌리기(RUNBOOK 13-6) — mon-net 고정 주소를 받지 못해 서버가 뜨지 않을 때:
+#   dc -f deploy/compose.nomon.yaml up -d --no-deps server
+# (dc 가 이미 -f compose.prod.yaml 을 주므로 이 파일이 그 위에 덮인다. 검증: 같은 명령에 config 를 붙이면 server 망이 셋, 주소가 127.0.0.1)
+# 결과: management 는 컨테이너 안 loopback(127.0.0.1:8081)에만 — 서비스는 정상, alloy 의 server 스크랩만 up=0. 다른 서비스는 그대로.
+# 되돌린 상태를 끝내려면 이 파일 없이 `dc up -d --no-deps server`.
+services:
+  server:
+    environment:
+      MANAGEMENT_ADDRESS: 127.0.0.1
+    # 목록 전체를 바꾼다(!override) — compose.prod.yaml 의 server 망에서 mon-net 만 뺀 것. 그쪽 망이 바뀌면 여기도 같이
+    networks: !override
+      app-net: {}
+      db-net: {}
+      rag-net: {}

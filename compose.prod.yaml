@@ -176,6 +176,8 @@ services:
   alloy:
     # Grafana Alloy v1.22.0 — digest 고정. 설정·누가 무엇에 닿는가는 deploy/alloy/config.alloy
     image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+    # 일반 `dc up -d` 로는 뜨지 않는다 — IMDS 차단(13-4)·키 확인(13-1) 뒤 `dc --profile monitoring up -d alloy` 로만
+    profiles: ["monitoring"]
     restart: unless-stopped
     depends_on:
       - server
@@ -207,7 +209,14 @@ services:
       - alloydata:/var/lib/alloy/data          # remote_write WAL(전송 실패 때 버퍼). 이미지의 디렉터리 소유자(473) 그대로
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
-      - /:/host/root:ro,rslave
+      # 호스트 / 는 비재귀(그 파일 시스템만): /run(docker.sock 등 소켓)·/boot 같은 따로 붙은 마운트는 보이지 않는다(VM 실측:
+      # 재귀면 /run/docker.sock 이 보였고 비재귀면 없음). 그래서 config.alloy 의 filesystem 은 "/" 하나만 잰다
+      - type: bind
+        source: /
+        target: /host/root
+        read_only: true
+        bind:
+          recursive: disabled
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
     networks:
       mon-net:

@@ -398,6 +398,7 @@ command -v claude || echo "claude not on PATH"
 2. `.env` 에 다섯 키(값은 화면에 내지 않는다): `GRAFANA_CLOUD_PROM_URL`·`GRAFANA_CLOUD_PROM_USER`·`GRAFANA_CLOUD_TOKEN`,
    `MONITOR_DB_PASSWORD`(영숫자만 — `openssl rand -hex 24`), `QDRANT_READ_ONLY_API_KEY`(`openssl rand -hex 24`, QDRANT_API_KEY 와 다른 값).
    `MANAGEMENT_PORT`·`MANAGEMENT_ADDRESS` 는 넣지 않는다(compose 가 고정 — 비면 서버가 기동을 거부한다).
+   평가 뒤 분리 후보: alloy 만 읽는 `.env.monitoring`(0600) — 지금은 server 도 env_file 로 Grafana 토큰·모니터 비밀번호를 받는다.
 ```bash
 cut -d= -f1 .env | grep -E '^(GRAFANA_CLOUD_PROM_URL|GRAFANA_CLOUD_PROM_USER|GRAFANA_CLOUD_TOKEN|MONITOR_DB_PASSWORD|QDRANT_READ_ONLY_API_KEY)$' | wc -l   # 5
 grep -cE '^MANAGEMENT_' .env                                                                                                          # 0
@@ -433,19 +434,28 @@ docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '
 보내지 않지만(stat_statements include_query=false, pg_stat_activity_* 는 상태별 개수뿐) 모니터 비밀번호를 가진 쪽은 읽을 수 있다.
 
 **13-4. IMDS 차단 (alloy 전용 바깥 망 → 169.254.169.254)**
+규칙은 raw 표 PREROUTING 에 있고 docker 보다 먼저 시작한다(docker 를 다시 시작해도 남는다 — docker 체인에 기대지 않는다).
 ```bash
 sudo cp deploy/monitoring/imds-block.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now imds-block
-sudo iptables -S DOCKER-USER | grep 169.254.169.254              # -s 192.168.231.0/28 … -j DROP 한 줄
-dc create alloy                           # 컨테이너·망(mon-egress)만 만들고 시작하지 않는다 — 아래 시험이 그 망을 쓴다
+sudo iptables -t raw -S PREROUTING | grep 169.254.169.254        # -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP 한 줄
+# 호스트 / 를 alloy(uid·gid 473)가 읽는다 — 473 이 호스트의 docker 그룹이거나 사용자가 아니어야 한다
+getent group 473; getent passwd 473       # 둘 다 빈 출력(VM 실측: 없음)
+stat -c '%U:%G %a' /run/docker.sock       # root:docker 660 — 어차피 alloy 에는 비재귀 마운트라 /run 이 보이지 않는다
+dc --profile monitoring create alloy      # 컨테이너·망(mon-egress)만 만들고 시작하지 않는다 — 아래 시험이 그 망을 쓴다
 docker run --rm --network spatialcam-prod_mon-egress --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/ ; echo "exit=$?"   # 000, exit 28(막힘)
 docker run --rm --network spatialcam-prod_app-net    --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/   # 401(IMDSv2 — 닿음, server 영향 없음)
 ```
 적용 뒤 서버의 S3 접근이 그대로인지 7절 smoke check(클립 1건 업로드 → 대시보드 재생)로 실측한다.
+**재부팅·docker 재시작 뒤마다**(alloy 는 restart: unless-stopped 라 다시 뜬다):
+```bash
+systemctl is-active imds-block                                     # active
+sudo iptables -t raw -S PREROUTING | grep -c 169.254.169.254       # 1 (0 이면 dc stop alloy → sudo systemctl restart imds-block)
+```
 
 **13-5. alloy 기동**
 ```bash
 free -m                                    # available ≥ 1 GB 일 때만
-dc up -d alloy
+dc --profile monitoring up -d alloy        # 일반 `dc up -d` 로는 뜨지 않는다(profiles: monitoring)
 dc logs --since 3m alloy | grep -E 'level=(error|warn)' | grep -v 'udev' | head   # 없어야 한다(401 이면 토큰·Username, 5xx 면 URL)
 docker ps --no-trunc --format '{{.ID}} {{.Names}}' > ~/backups/container-ids-$(date -u +%Y%m%d).txt   # cgroup id ↔ 이름 대조표(재배포마다)
 docker stats --no-stream spatialcam-prod-alloy-1                  # 메모리 < 384m
@@ -456,11 +466,14 @@ Grafana Cloud → Explore: `up{job=~"spatialcam-.*"}` 다섯 job(server·postgre
 
 **13-6. 되돌리기** (모니터링만 따로 뺄 수 있다 — 서버·데이터에는 영향 없음)
 ```bash
-dc stop alloy && dc rm -f alloy            # 수집 중단. 볼륨 alloydata 는 WAL 뿐(지워도 된다: docker volume rm spatialcam-prod_alloydata)
+dc --profile monitoring stop alloy && dc --profile monitoring rm -f alloy            # 수집 중단. 볼륨 alloydata 는 WAL 뿐(지워도 된다: docker volume rm spatialcam-prod_alloydata)
 sudo systemctl disable --now imds-block && sudo rm /etc/systemd/system/imds-block.service && sudo systemctl daemon-reload
 # (선택) postgres preload 를 빼려면 compose 의 command 를 지우고 dc up -d --no-deps postgres. 확장·계정은 남아도 무해
 ```
-**서버만 되돌리기**(mon-net 주소 bind 실패로 서버가 뜨지 않을 때): compose 의 server 에서 `MANAGEMENT_ADDRESS` 줄과 `mon-net` 망을 지우고
-`dc up -d server` — management 는 기본값 127.0.0.1:8081(컨테이너 안 loopback)로 뜨고 서비스는 정상, 수집만 `up=0`.
+**서버만 되돌리기**(mon-net 주소를 못 받거나 bind 실패로 서버가 뜨지 않을 때) — 파일을 고치지 않는 한 줄:
+```bash
+dc -f deploy/compose.nomon.yaml up -d --no-deps server    # management 는 컨테이너 안 127.0.0.1:8081, server 는 mon-net 밖. 서비스 정상, 수집만 up=0
+```
+원인을 고친 뒤 원래대로: `dc up -d --no-deps server`.
 Grafana Cloud 토큰은 Access Policy 에서 폐기한다. 서버 이미지를 되돌려도(8081 없는 옛 이미지) 다른 기능에는 영향이 없다 — server 스크랩만 `up=0`.
 

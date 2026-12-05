@@ -82,7 +82,8 @@ prometheus.exporter.unix "host" {
 
   filesystem {
     fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tmpfs|tracefs)$"
-    mount_points_exclude = "^/(dev|proc|run|sys|snap|var/lib/docker/.+)($|/)"
+    // 호스트 / 를 비재귀로 마운트하므로(compose) 다른 마운트 지점은 루트 파일 시스템의 빈 디렉터리일 뿐 — 잘못된 값을 내지 않게 "/" 만
+    mount_points_exclude = "^/.+"
   }
 
   netdev {
