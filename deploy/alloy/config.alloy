@@ -12,7 +12,8 @@
 // MONITOR_DB_PASSWORD(URL 에 그대로 들어가므로 영숫자만 — openssl rand -hex 24), QDRANT_READ_ONLY_API_KEY.
 //
 // 2차 방어: 서버 지표에서만 금지 라벨을 뗀다(prometheus.relabel "server_labels" — node 의 device, pg 의 user 같은 정상 라벨까지
-// 떼면 시리즈가 겹쳐 duplicate sample 이 된다). 내보내기 직전("guard")에는 모든 job 에 지표 이름 허용 목록만 건다.
+// 떼면 시리즈가 겹쳐 duplicate sample 이 된다). 내보내기 직전("guard")에는 모든 job 에 지표 이름 허용 목록 + query 라벨 떼기.
+// 쿼리 원문(query)은 pg_query 가 op·table 로 줄이고 떼며, guard 가 한 번 더 뗀다.
 // 1차 방어는 서버 코드(MetricsConfig·AppMetrics — 태그 허용 목록, 템플릿 uri). 시리즈 수 계획: monitoring_plan_V21.md.
 
 // ---------------------------------------------------------------- 서버(Spring Boot actuator)
@@ -40,13 +41,17 @@ prometheus.relabel "server_labels" {
 prometheus.exporter.postgres "db" {
   data_source_names = [string.format("postgresql://spatialcam_monitor:%s@postgres:5432/spatialcam?sslmode=disable",
     sys.env("MONITOR_DB_PASSWORD"))]
-  // 쿼리별 평균·최대 시간. 쿼리 원문(include_query)은 보내지 않는다 — queryid 만. 대조는 EC2 에서 pg_stat_statements 를 직접 본다
+  // 쿼리별 평균·최대 시간. 원문은 Alloy 안에서만 읽고(include_query) 아래 pg_query 가 동사·테이블만 뽑은 뒤 버린다 — 나가는 것은
+  // queryid·op·table 뿐. 앱 쿼리는 $n 매개변수로 정규화돼 있고, utility 문은 track_utility=off 로 아예 기록되지 않는다(compose)
   enabled_collectors = ["database", "locks", "stat_bgwriter", "stat_database", "stat_statements", "stat_user_tables"]
   // pg_settings_*(설정값 약 300 시리즈 — 바뀌지 않는 값)는 보내지 않는다. 기본 지표의 pg_stat_activity_* 는 상태별 개수뿐(문장 없음)
   disable_settings_metrics = true
 
   stat_statements {
-    include_query = false
+    include_query = true
+    // 허용 목록 테이블의 첫 FROM 이 잘리지 않을 만큼(verify1204 실측: 최대 1,436자 — 대시보드 CTE, 가장 긴 문장 2,886자).
+    // 원문은 Alloy 메모리 안에만(문장 ≤ 100 × 4 KB) 있고 내보내지 않는다
+    query_length  = 4096
   }
 }
 
@@ -65,7 +70,76 @@ prometheus.scrape "postgres" {
   job_name        = "spatialcam-postgres"
   targets         = discovery.relabel.postgres_job.output
   scrape_interval = "60s"
-  forward_to      = [prometheus.relabel.guard.receiver]
+  forward_to      = [prometheus.relabel.pg_query.receiver]
+}
+
+// 쿼리 원문 → op(select·insert·update·delete·with·other) + table(허용 목록 안의 테이블 이름 · pg_catalog · other). 원문은 버린다.
+// - table 은 정규식이 허용 목록의 이름만 잡는다 — 목록 밖의 문자열(함수·별칭·리터럴)은 라벨이 될 수 없다. 목록 = V21 의 public
+//   테이블 전부(verify1204 pg_tables 실측). 새 테이블(V22~)은 여기에 더해야 이름이 나온다(그 전에는 other).
+// - SELECT·DELETE·WITH: 뒤에 허용 목록 이름이 오는 첫 FROM(IS DISTINCT FROM·extract(… FROM …) 는 건너뛴다). CTE 면 CTE 안,
+//   FROM (서브쿼리) 면 서브쿼리 안, SELECT 목록의 스칼라 서브쿼리가 먼저면 그 테이블. JOIN 의 다른 테이블은 보지 않는다.
+//   INSERT 는 INTO 뒤, UPDATE 는 UPDATE 뒤. 앞의 /* 주석 */ 과 "public". 접두·따옴표는 건너뛴다.
+// - include_query 를 켜면 exporter 가 원문을 pg_stat_statements_query_id{queryid, query}(값 1) 에 따로 낸다 — op·table 은 그
+//   시리즈에 붙고, 대시보드는 queryid 로 조인한다. 시리즈는 그 info 지표만큼 는다(exporter LIMIT 100 이하, verify1204 50).
+prometheus.relabel "pg_query" {
+  rule {
+    source_labels = ["query"]
+    regex         = "(?s).+"
+    target_label  = "op"
+    replacement   = "other"
+  }
+  rule {
+    source_labels = ["query"]
+    regex         = "(?s).+"
+    target_label  = "table"
+    replacement   = "other"
+  }
+  rule {
+    source_labels = ["query"]
+    regex         = "(?is)\\s*(?:/\\*.*?\\*/\\s*)*(select|insert|update|delete|with)\\b.*"
+    target_label  = "op"
+    replacement   = "$1"
+  }
+  rule {
+    source_labels = ["op"]
+    target_label  = "op"
+    action        = "lowercase"
+  }
+  // exporter 자신의 카탈로그 조회(pg_database·pg_stat_* 등) — 아래 앱 테이블 규칙이 맞으면 그쪽이 이긴다
+  rule {
+    source_labels = ["query"]
+    regex         = "(?is)\\s*(?:/\\*.*?\\*/\\s*)*(?:select|with)\\b.*?\\bfrom\\s+(?:pg_catalog\\.)?pg_[a-z0-9_]+\\b.*"
+    target_label  = "table"
+    replacement   = "pg_catalog"
+  }
+  rule {
+    source_labels = ["query"]
+    regex         = "(?is)\\s*(?:/\\*.*?\\*/\\s*)*(?:select|with|delete)\\b.*?\\bfrom\\s+(?:only\\s+)?\"?(?:public\"?\\.\"?)?(camera_profile_versions|cameras|clip_event_links|clips|event_index|event_participants|event_places|event_tag_overrides|events|flyway_schema_history|profiles|recording_segments|segment_episodes|unknowns|users)\\b.*"
+    target_label  = "table"
+    replacement   = "$1"
+  }
+  rule {
+    source_labels = ["query"]
+    regex         = "(?is)\\s*(?:/\\*.*?\\*/\\s*)*insert\\s+into\\s+\"?(?:public\"?\\.\"?)?(camera_profile_versions|cameras|clip_event_links|clips|event_index|event_participants|event_places|event_tag_overrides|events|flyway_schema_history|profiles|recording_segments|segment_episodes|unknowns|users)\\b.*"
+    target_label  = "table"
+    replacement   = "$1"
+  }
+  rule {
+    source_labels = ["query"]
+    regex         = "(?is)\\s*(?:/\\*.*?\\*/\\s*)*update\\s+(?:only\\s+)?\"?(?:public\"?\\.\"?)?(camera_profile_versions|cameras|clip_event_links|clips|event_index|event_participants|event_places|event_tag_overrides|events|flyway_schema_history|profiles|recording_segments|segment_episodes|unknowns|users)\\b.*"
+    target_label  = "table"
+    replacement   = "$1"
+  }
+  rule {
+    source_labels = ["table"]
+    target_label  = "table"
+    action        = "lowercase"
+  }
+  rule {
+    regex  = "query"
+    action = "labeldrop"
+  }
+  forward_to = [prometheus.relabel.guard.receiver]
 }
 
 // ---------------------------------------------------------------- Qdrant
@@ -170,6 +244,11 @@ prometheus.relabel "guard" {
   //   regex         = "spatialcam_search_stage_seconds_bucket"
   //   action        = "drop"
   // }
+  // 쿼리 원문 라벨은 어느 job 에서든 내보내지 않는다(pg_query 가 이미 떼지만 2차 방어 — 다른 job 에는 query 라벨이 없다, 리허설 라벨 목록 실측)
+  rule {
+    regex  = "query"
+    action = "labeldrop"
+  }
   // 지표 이름 허용 목록 — 여기 없는 이름은 보내지 않는다(새 지표는 여기에 더해야 나간다)
   rule {
     source_labels = ["__name__"]

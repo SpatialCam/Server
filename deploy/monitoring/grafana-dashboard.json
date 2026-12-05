@@ -269,7 +269,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -283,7 +284,8 @@
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "값 없음은 0 으로 보인다: 첫 엣지 업로드(수신) 뒤에 생기는 카운터 — 서버가 다시 뜬 뒤 업로드가 없으면 0."
     },
     {
       "type": "timeseries",
@@ -301,7 +303,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -315,7 +318,8 @@
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "값 없음은 0 으로 보인다: 첫 엣지 업로드 뒤에 생기는 값 — 업로드가 없으면 0."
     },
     {
       "type": "timeseries",
@@ -333,7 +337,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -347,7 +352,8 @@
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "값 없음은 0 으로 보인다: 첫 gRPC 호출 뒤에 생기는 카운터 — 엣지가 아직 붙지 않았으면 0."
     },
     {
       "type": "timeseries",
@@ -447,7 +453,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -470,7 +477,8 @@
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "값 없음은 0 으로 보인다: 거절·버림이 없으면 0."
     },
     {
       "type": "row",
@@ -902,7 +910,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -916,7 +925,8 @@
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "값 없음은 0 으로 보인다: 첫 인덱싱 결과 뒤에 생기는 카운터 — 서버가 다시 뜬 뒤 새 이벤트가 없으면 0."
     },
     {
       "type": "row",
@@ -933,7 +943,7 @@
     },
     {
       "type": "timeseries",
-      "title": "쿼리 평균 시간 상위 10 (queryid)",
+      "title": "쿼리 평균 시간 상위 10 (종류·테이블)",
       "id": 29,
       "datasource": {
         "type": "prometheus",
@@ -954,19 +964,19 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, rate(pg_stat_statements_seconds_total{env=\"$env\"}[5m]) / clamp_min(rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]), 1e-9))",
-          "legendFormat": "{{queryid}}",
+          "expr": "topk(10, (rate(pg_stat_statements_seconds_total{env=\"$env\"}[5m]) / clamp_min(rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]), 1e-9)) * on (queryid) group_left (op, table) max by (queryid, op, table) (pg_stat_statements_query_id{env=\"$env\"}))",
+          "legendFormat": "{{op}} {{table}} · {{queryid}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${ds}"
           }
         }
       ],
-      "description": "쿼리 원문은 보내지 않는다(include_query=false). queryid → 문장은 EC2 에서 pg_stat_statements 로 대조. 쿼리별 최대 시간은 exporter 가 내지 않으므로 EC2 에서 max_exec_time 을 본다"
+      "description": "범례: 종류(op) 테이블 · queryid. 종류·테이블은 Alloy 가 쿼리 원문에서 뽑은 것이고 원문은 보내지 않는다. table 은 허용 목록(앱 테이블)의 이름이 오는 첫 FROM·INTO·UPDATE 대상, 카탈로그 조회는 pg_catalog, 그 밖(함수만 부르는 문장·information_schema 등)은 other. 원문이 필요하면 EC2 에서 SELECT query FROM pg_stat_statements WHERE queryid = <값>. exporter 는 총 실행 시간 하위 10% 문장은 내지 않는다."
     },
     {
       "type": "timeseries",
-      "title": "쿼리 호출 상위 10 (/초)",
+      "title": "쿼리 호출 상위 10 (/초, 종류·테이블)",
       "id": 30,
       "datasource": {
         "type": "prometheus",
@@ -987,14 +997,15 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]))",
-          "legendFormat": "{{queryid}}",
+          "expr": "topk(10, rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]) * on (queryid) group_left (op, table) max by (queryid, op, table) (pg_stat_statements_query_id{env=\"$env\"}))",
+          "legendFormat": "{{op}} {{table}} · {{queryid}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "범례: 종류(op) 테이블 · queryid. 종류·테이블은 Alloy 가 쿼리 원문에서 뽑은 것이고 원문은 보내지 않는다. table 은 허용 목록(앱 테이블)의 이름이 오는 첫 FROM·INTO·UPDATE 대상, 카탈로그 조회는 pg_catalog, 그 밖(함수만 부르는 문장·information_schema 등)은 other. 원문이 필요하면 EC2 에서 SELECT query FROM pg_stat_statements WHERE queryid = <값>. exporter 는 총 실행 시간 하위 10% 문장은 내지 않는다."
     },
     {
       "type": "timeseries",
