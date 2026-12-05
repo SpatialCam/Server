@@ -329,6 +329,7 @@ docker exec spatialcam-prod-postgres-1 dropdb -U spatialcam restore_test
 
 `dc down`(볼륨 유지) → 인스턴스 **중지**(EBS·EIP 요금은 계속 — 계획 §11).
 완전히 정리할 때(사용자): 종료 방지 해제 → 인스턴스 종료 → **EIP 릴리스** → DLM 정책 비활성화 → 스냅샷·ECR 이미지·버킷 정리 → 도메인 자동 갱신 판단.
+모니터링(13절): Grafana Cloud 토큰 **폐기**(Access Policy 에서 삭제 — 인스턴스를 중지만 해도 토큰은 살아 있다), 필요하면 스택 삭제.
 
 ## 12. 임시 운영 세션 — Claude Code (배포 확인·k6 기간에만)
 
@@ -364,7 +365,7 @@ sudo -u claude-ops sh -c 'umask 077; read -r u; stty -echo; read -r p; stty echo
 (값은 셸 내장 `read`·`printf` 로만 다룬다. 평가 계정의 비밀번호는 에이전트가 읽을 수 있다는 전제다 — 관리자 계정을 쓰지 않고,
 시험이 끝나면 대시보드에서 그 비밀번호를 바꾼다.) 에이전트는 eval/load/README 의 EC2 명령(`docker run --env-file ~/load/eval.env …`)으로 돌린다 — 파일을 셸로 source 하거나
 cat 하지 않는다(docker 가 줄을 그대로 읽으므로 공백·특수문자가 있는 비밀번호도 된다). 배포마다 스크립트가 바뀌었으면 첫 `install` 줄만 다시.
-시작 전 메모리: `free -m` 의 available 이 **1 GB 이상**일 때만(compose mem_limit 합 ≈ 7.3 GB / 8 GiB, swap 2 GB). 모자라면 시작하지 않는다.
+시작 전 메모리: `free -m` 의 available 이 **1 GB 이상**일 때만(compose mem_limit 합 ≈ 7.6 GB / 8 GiB — alloy 384m 포함, swap 2 GB). 모자라면 시작하지 않는다.
 
 **규칙 (Jetson 과 같음 — 세션 첫 메시지로 그대로 준다)**:
 - 할 수 있는 것: `docker ps`·`docker logs`·`docker stats`, `curl` 로 상태 확인, `docker pull`(공개 이미지·k6), k6 실행(`eval/load/README.md` 의 EC2 절).
@@ -384,3 +385,74 @@ command -v claude || echo "claude not on PATH"
 ```
 로그인 토큰은 홈과 함께 파일째 지워졌다. 무효화는 claude.ai 계정 설정에서 이 기기의 로그인·Remote Control 세션을 지워서 한다.
 평가 계정 비밀번호도 이때 바꾼다.
+
+## 13. 모니터링 (Grafana Cloud — 수치만)
+
+구성·누가 무엇에 닿는가는 `compose.prod.yaml` 머리말과 `deploy/alloy/config.alloy`. 새로 여는 인바운드 포트는 없다(8081·12345 publish 안 함).
+서버 이미지는 b08e38b 이후 커밋이어야 한다(management 포트 8081). 순서: 13-1 → 13-2 → 13-3 → 13-4 → 13-5. 하나라도 어긋나면 멈추고 13-6.
+
+**13-1. 처음 한 번 (사용자)**
+1. Grafana Cloud 무료 스택(아시아 태평양 지역). Prometheus 카드의 remote_write URL·숫자 Username, Access Policy(범위 **metrics:write 만**, 만료일 지정) 토큰.
+2. `.env` 에 다섯 키(값은 화면에 내지 않는다): `GRAFANA_CLOUD_PROM_URL`·`GRAFANA_CLOUD_PROM_USER`·`GRAFANA_CLOUD_TOKEN`,
+   `MONITOR_DB_PASSWORD`(영숫자만 — `openssl rand -hex 24`), `QDRANT_READ_ONLY_API_KEY`(`openssl rand -hex 24`, QDRANT_API_KEY 와 다른 값).
+   `MANAGEMENT_PORT`·`MANAGEMENT_ADDRESS` 는 넣지 않는다(compose 가 고정 — 비면 서버가 기동을 거부한다).
+```bash
+cut -d= -f1 .env | grep -E '^(GRAFANA_CLOUD_PROM_URL|GRAFANA_CLOUD_PROM_USER|GRAFANA_CLOUD_TOKEN|MONITOR_DB_PASSWORD|QDRANT_READ_ONLY_API_KEY)$' | wc -l   # 5
+grep -cE '^MANAGEMENT_' .env                                                                                                          # 0
+```
+
+**13-2. 노출 확인 (서버 배포·재배포마다)**
+```bash
+dc up -d qdrant server          # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단
+# 서버는 mon-net 고정 주소(192.168.230.2)에 8081 을 bind 한다 — 그 주소를 못 받으면(망 서브넷 겹침 등) 서버 전체가 뜨지 않는다.
+# 로그에 "Address not available"·BindException 이면 13-6 의 "서버만 되돌리기"
+dc logs --since 3m server | grep -E 'Started ServerApplication|BindException|Address not available' | tail -3
+ss -ltnp | grep -c ':8081 '     # 0 — 호스트에 8081 이 없다
+curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/health       # 404 (nginx)
+curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/prometheus   # 404
+NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9   # curl 이 들어 있는 이미 받은 이미지
+docker run --rm --network spatialcam-prod_mon-net --entrypoint curl $NG -s http://192.168.230.2:8081/actuator/health  # {"status":"UP"}
+docker run --rm --network spatialcam-prod_app-net --entrypoint curl $NG -s -m 3 http://server:8081/actuator/health || echo "unreachable (ok)"
+```
+
+**13-3. Postgres — pg_stat_statements·모니터 계정**
+compose 의 postgres `command`(shared_preload_libraries)를 읽게 재시작한다 — 수 초 동안 서버 요청이 실패하고 Hikari 가 다시 붙는다.
+```bash
+dc up -d --no-deps postgres
+dc logs --since 2m server | grep -iE 'error|hikari' | tail -5     # 30 s 안에 조용해지는지
+sh deploy/monitoring-db.sh                 # pg_stat_statements ok · monitor role: login=true pg_monitor=true
+docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '\password spatialcam_monitor'   # .env 의 MONITOR_DB_PASSWORD 와 같은 값
+```
+
+**13-4. IMDS 차단 (alloy 전용 바깥 망 → 169.254.169.254)**
+```bash
+sudo cp deploy/monitoring/imds-block.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now imds-block
+sudo iptables -S DOCKER-USER | grep 169.254.169.254              # -s 192.168.231.0/28 … -j DROP 한 줄
+dc create alloy                           # 컨테이너·망(mon-egress)만 만들고 시작하지 않는다 — 아래 시험이 그 망을 쓴다
+docker run --rm --network spatialcam-prod_mon-egress --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/ ; echo "exit=$?"   # 000, exit 28(막힘)
+docker run --rm --network spatialcam-prod_app-net    --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/   # 401(IMDSv2 — 닿음, server 영향 없음)
+```
+적용 뒤 서버의 S3 접근이 그대로인지 7절 smoke check(클립 1건 업로드 → 대시보드 재생)로 실측한다.
+
+**13-5. alloy 기동**
+```bash
+free -m                                    # available ≥ 1 GB 일 때만
+dc up -d alloy
+dc logs --since 3m alloy | grep -E 'level=(error|warn)' | grep -v 'udev' | head   # 없어야 한다(401 이면 토큰·Username, 5xx 면 URL)
+docker ps --no-trunc --format '{{.ID}} {{.Names}}' > ~/backups/container-ids-$(date -u +%Y%m%d).txt   # cgroup id ↔ 이름 대조표(재배포마다)
+docker stats --no-stream spatialcam-prod-alloy-1                  # 메모리 < 384m
+```
+Grafana Cloud → Explore: `up{job=~"spatialcam-.*"}` 다섯 job(server·postgres·qdrant·host·containers) 모두 1,
+`count({__name__=~".+"})`(활성 시리즈)가 계획 수치 안인지(monitoring_plan_V21.md), `count({__name__=~"spatialcam_.*"})`,
+검색 한 번 뒤 `spatialcam_search_seconds_count`. 무료 한도가 빠듯하면 config.alloy 의 "검색 구간 히스토그램 버킷" rule 주석을 풀고 `dc restart alloy`.
+
+**13-6. 되돌리기** (모니터링만 따로 뺄 수 있다 — 서버·데이터에는 영향 없음)
+```bash
+dc stop alloy && dc rm -f alloy            # 수집 중단. 볼륨 alloydata 는 WAL 뿐(지워도 된다: docker volume rm spatialcam-prod_alloydata)
+sudo systemctl disable --now imds-block && sudo rm /etc/systemd/system/imds-block.service && sudo systemctl daemon-reload
+# (선택) postgres preload 를 빼려면 compose 의 command 를 지우고 dc up -d --no-deps postgres. 확장·계정은 남아도 무해
+```
+**서버만 되돌리기**(mon-net 주소 bind 실패로 서버가 뜨지 않을 때): compose 의 server 에서 `MANAGEMENT_ADDRESS` 줄과 `mon-net` 망을 지우고
+`dc up -d server` — management 는 기본값 127.0.0.1:8081(컨테이너 안 loopback)로 뜨고 서비스는 정상, 수집만 `up=0`.
+Grafana Cloud 토큰은 Access Policy 에서 폐기한다. 서버 이미지를 되돌려도(8081 없는 옛 이미지) 다른 기능에는 영향이 없다 — server 스크랩만 `up=0`.
+

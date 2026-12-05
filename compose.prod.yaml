@@ -13,6 +13,16 @@
 #   server ─db-net(internal)─▶ postgres    server ─rag-net(internal)─▶ embedding · qdrant    server ─app-net─▶ AWS S3(인스턴스 역할)
 #   postgres·embedding·qdrant 는 internal 망에만 있어 밖으로(인터넷·IMDS 169.254.169.254) 나가지 못한다.
 #
+# 모니터링(Grafana Cloud, 수치만) — 누가 무엇에 닿는가:
+#   alloy ─mon-net(internal, 192.168.230.0/28)─┬▶ server 192.168.230.2:8081 (actuator: health·prometheus, 인증 없음)
+#                                              ├▶ postgres:5432 (spatialcam_monitor = pg_monitor, 읽기 전용 통계)
+#                                              └▶ qdrant:6333/metrics (읽기 전용 API 키)
+#   alloy ─mon-egress(192.168.231.0/28, alloy 만)─▶ Grafana Cloud remote_write HTTPS 443. 이 서브넷 → IMDS 는 호스트 방화벽이 DROP
+#         (deploy/monitoring/imds-block.service — server 는 app-net 이라 영향 없이 인스턴스 역할로 S3 를 쓴다)
+#   server 의 8081 은 mon-net 주소에만 bind(MANAGEMENT_ADDRESS) — app-net·db-net·rag-net 의 이웃은 닿지 않는다. publish 하지 않는다.
+#   alloy 는 db-net·rag-net·app-net 에 없다 → embedding·server 8080/50051·인터넷 쪽 다른 컨테이너에 닿지 않는다.
+#   postgres·qdrant 가 mon-net 에서 새로 닿는 것은 alloy·server:8081 뿐이고 internal 망이라 여전히 밖으로 못 나간다.
+#
 # 클라이언트 IP 묶음 — 아래 셋은 함께 바꾼다(하나라도 빠지면 접속 불가이거나 모든 사용자가 한 IP 로 집계된다):
 #   1) server 포트는 127.0.0.1 에만 publish — 바깥에서 8080·50051 로 직접 올 수 없다.
 #   2) server 는 컨테이너 안에서 0.0.0.0 bind(SERVER_ADDRESS·GRPC_ADDRESS) — 그래야 publish 된 포트로 들어온다.
@@ -38,10 +48,15 @@ services:
       POSTGRES_DB: spatialcam
       POSTGRES_USER: spatialcam
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    # pg_stat_statements(쿼리별 평균·최대 시간 — 모니터링). 바꾸면 postgres 재시작이 필요하다(up -d --no-deps postgres).
+    # 확장 생성·모니터 계정은 Flyway 가 아니라 deploy/monitoring-db.sh(수동, 멱등) — 스키마가 아니라 운영 설정이다
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=top",
+              "-c", "pg_stat_statements.max=2000"]
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
       - db-net
+      - mon-net    # alloy 의 postgres exporter(spatialcam_monitor)만 — internal
     mem_limit: 1g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U spatialcam -d spatialcam"]
@@ -80,13 +95,18 @@ services:
       # ANTHROPIC_LOG 는 두지 않는다(SDK 가 요청·응답 본문을 로그에 남긴다). env_file 로도 넘어가지만 기본값을 여기서 고정한다.
       SEARCH_INTERPRETER: ${SEARCH_INTERPRETER:-rule}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # actuator(health·prometheus) = management 포트 8081(기본값 그대로 — .env 에 MANAGEMENT_PORT 를 두지 않는다. 비거나 8080 이면
+      # 서버가 기동을 거부한다: ManagementPortGuard). mon-net 의 자기 주소에만 bind — 0.0.0.0 금지. 아래 ports 에 넣지 않는다
+      MANAGEMENT_ADDRESS: 192.168.230.2
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:50051:50051"
     networks:
-      - app-net    # publish 포트·인터넷(AWS S3)
-      - db-net
-      - rag-net
+      app-net: {}    # publish 포트·인터넷(AWS S3)
+      db-net: {}
+      rag-net: {}
+      mon-net:
+        ipv4_address: 192.168.230.2   # MANAGEMENT_ADDRESS·deploy/alloy/config.alloy 와 같은 값
     mem_limit: 3g
     # SSE 연결이 남아 있으면 graceful shutdown 이 Spring 기본 30 s 까지 기다린다 — 그보다 길게(그 전에 SIGKILL 되지 않게)
     stop_grace_period: 40s
@@ -113,6 +133,9 @@ services:
     restart: unless-stopped
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?set QDRANT_API_KEY in .env}
+      # 읽기 전용 키: alloy 가 /metrics 를 긁을 때만 쓴다(쓰기 가능한 QDRANT_API_KEY 를 인터넷 쪽 컨테이너에 주지 않는다).
+      # 필수(:?) — 빈 읽기 전용 키를 qdrant 에 주지 않는다(빈 키 헤더가 읽기 권한으로 통하는 일이 없게)
+      QDRANT__SERVICE__READ_ONLY_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?set QDRANT_READ_ONLY_API_KEY in .env}
       QDRANT__TELEMETRY_DISABLED: "true"
     expose:
       - "6333"
@@ -120,6 +143,7 @@ services:
       - qdrantdata:/qdrant/storage
     networks:
       - rag-net
+      - mon-net    # alloy 의 /metrics 수집만 — internal
     mem_limit: 1g
     logging: *logging
 
@@ -145,6 +169,52 @@ services:
       - no-new-privileges:true
     logging: *logging
 
+  alloy:
+    # Grafana Alloy v1.22.0 — digest 고정. 설정·누가 무엇에 닿는가는 deploy/alloy/config.alloy
+    image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+    restart: unless-stopped
+    depends_on:
+      - server
+      - postgres
+      - qdrant
+    # UI(12345)는 컨테이너 loopback 에만 — publish 하지 않는다. 사용 통계 보고 끔
+    command: ["run", "--server.http.listen-addr=127.0.0.1:12345", "--storage.path=/var/lib/alloy/data",
+              "--disable-reporting", "/etc/alloy/config.alloy"]
+    # 비밀값(값은 .env). 설정 파일은 sys.env 로만 읽는다. Grafana·모니터 계정 값은 비어 있어도 compose 는 멈추지 않는다 — 계정을
+    # 만들기 전에도 서버 배포·재배포(dc up -d server …)가 되게. alloy 는 RUNBOOK 13절에서 키를 확인한 뒤에만 따로 띄운다
+    environment:
+      GRAFANA_CLOUD_PROM_URL: ${GRAFANA_CLOUD_PROM_URL:-}
+      GRAFANA_CLOUD_PROM_USER: ${GRAFANA_CLOUD_PROM_USER:-}
+      GRAFANA_CLOUD_TOKEN: ${GRAFANA_CLOUD_TOKEN:-}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:-}
+      QDRANT_READ_ONLY_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?set QDRANT_READ_ONLY_API_KEY in .env}
+    # 비-root(이미지의 alloy 사용자): 호스트 / 를 ro 로 보더라도 .env·TLS 개인 키(0600)는 읽지 못한다(VM 에서 확인).
+    # docker 소켓은 마운트하지 않는다(결정 A — 컨테이너는 이름 대신 cgroup id 로 보인다)
+    user: "473:473"
+    read_only: true
+    tmpfs:
+      - /tmp
+    # cgroup 네임스페이스를 호스트와 같게 — 컨테이너별 CPU·메모리(cAdvisor raw)를 읽는 데 필요. 쓰기 권한은 없다(ro·비-root)
+    cgroup: host
+    volumes:
+      - ./deploy/alloy:/etc/alloy:ro
+      - alloydata:/var/lib/alloy/data          # remote_write WAL(전송 실패 때 버퍼). 이미지의 디렉터리 소유자(473) 그대로
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    networks:
+      mon-net:
+        ipv4_address: 192.168.230.3
+      mon-egress:
+        ipv4_address: 192.168.231.2
+    mem_limit: 384m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *logging
+
 networks:
   app-net:
     # 게이트웨이 주소를 TRUSTED_PROXIES 에 적으므로 서브넷을 고정한다(바꾸면 위 server.environment 도)
@@ -158,7 +228,20 @@ networks:
   # RAG 내부망: 호스트 포트 publish 불가, 밖으로도 못 나감(가중치는 이미지에 포함)
   rag-net:
     internal: true
+  # 모니터링 내부망: alloy 가 server:8081·postgres·qdrant 에 닿는 길. 서브넷 고정(server 의 bind 주소·config.alloy 가 이 값을 쓴다).
+  # 192.168.230.0/28 — app-net(172.30.0.0/24), docker 기본 풀(172.17–31/16), AWS 기본 VPC(172.31.0.0/16)와 겹치지 않게
+  mon-net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.230.0/28
+  # alloy 전용 바깥 길(Grafana Cloud). 호스트 방화벽이 이 서브넷 → IMDS 를 막는다(deploy/monitoring/imds-block.service)
+  mon-egress:
+    ipam:
+      config:
+        - subnet: 192.168.231.0/28
 
 volumes:
   pgdata:
   qdrantdata:
+  alloydata:

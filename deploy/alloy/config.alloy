@@ -1,0 +1,159 @@
+// Grafana Alloy — 운영(EC2) 지표 수집. 수치만(로그·트레이스 없음). compose.prod.yaml 의 alloy 서비스가 읽는다(ro).
+//
+// 누가 무엇에 닿는가(compose.prod.yaml 의 망 설명과 같다):
+//   alloy ─mon-net(internal)─▶ server 192.168.230.2:8081(actuator, 인증 없음 — Authorization 헤더를 넣지 않는다: 잘못된 Bearer 면 401)
+//                          ├─▶ postgres:5432 (spatialcam_monitor, pg_monitor 역할 — 읽기 전용 통계)
+//                          └─▶ qdrant:6333/metrics (읽기 전용 API 키)
+//   alloy ─mon-egress──────▶ Grafana Cloud remote_write(HTTPS 443). 이 망의 IMDS(169.254.169.254)는 호스트 방화벽이 막는다
+//   호스트 /proc·/sys·/ 는 ro 로, 비-root(uid 473) 로 읽는다 — .env·TLS 개인 키(0600)는 읽지 못하고 statfs·cgroup 은 된다.
+//
+// 비밀값은 환경 변수로만(sys.env) — 이 파일·로그에 값이 없다. 키 이름: GRAFANA_CLOUD_PROM_URL·_USER·GRAFANA_CLOUD_TOKEN,
+// MONITOR_DB_PASSWORD(URL 에 그대로 들어가므로 영숫자만 — openssl rand -hex 24), QDRANT_READ_ONLY_API_KEY.
+//
+// 내보내기 직전 2차 방어(prometheus.relabel "guard"): 금지 라벨을 떼고, 아래 목록에 있는 지표 이름만 남긴다.
+// 1차 방어는 서버 코드(MetricsConfig·AppMetrics — 태그 허용 목록, 템플릿 uri). 시리즈 수 계획: monitoring_plan_V21.md.
+
+// ---------------------------------------------------------------- 서버(Spring Boot actuator)
+
+prometheus.scrape "server" {
+  job_name        = "spatialcam-server"
+  targets         = [{"__address__" = "192.168.230.2:8081", "service" = "server"}]
+  metrics_path    = "/actuator/prometheus"
+  scrape_interval = "60s"
+  scrape_timeout  = "10s"
+  forward_to      = [prometheus.relabel.guard.receiver]
+}
+
+// ---------------------------------------------------------------- Postgres (pg_stat_statements 포함)
+
+prometheus.exporter.postgres "db" {
+  data_source_names = [string.format("postgresql://spatialcam_monitor:%s@postgres:5432/spatialcam?sslmode=disable",
+    sys.env("MONITOR_DB_PASSWORD"))]
+  // 쿼리별 평균·최대 시간. 쿼리 원문(include_query)은 보내지 않는다 — queryid 만. 대조는 EC2 에서 pg_stat_statements 를 직접 본다
+  enabled_collectors = ["database", "locks", "stat_bgwriter", "stat_database", "stat_statements", "stat_user_tables"]
+
+  stat_statements {
+    include_query = false
+  }
+}
+
+prometheus.scrape "postgres" {
+  job_name        = "spatialcam-postgres"
+  targets         = prometheus.exporter.postgres.db.targets
+  scrape_interval = "60s"
+  forward_to      = [prometheus.relabel.guard.receiver]
+}
+
+// ---------------------------------------------------------------- Qdrant
+
+prometheus.scrape "qdrant" {
+  job_name        = "spatialcam-qdrant"
+  targets         = [{"__address__" = "qdrant:6333", "service" = "qdrant"}]
+  metrics_path    = "/metrics"
+  scrape_interval = "60s"
+
+  authorization {
+    type        = "Bearer"
+    credentials = sys.env("QDRANT_READ_ONLY_API_KEY")
+  }
+  forward_to = [prometheus.relabel.guard.receiver]
+}
+
+// ---------------------------------------------------------------- 호스트(node) — 필요한 수집기만
+
+prometheus.exporter.unix "host" {
+  procfs_path  = "/host/proc"
+  sysfs_path   = "/host/sys"
+  rootfs_path  = "/host/root"
+  set_collectors = ["cpu", "diskstats", "filesystem", "loadavg", "meminfo", "netdev", "pressure", "uname", "vmstat"]
+
+  filesystem {
+    fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tmpfs|tracefs)$"
+    mount_points_exclude = "^/(dev|proc|run|sys|snap|var/lib/docker/.+)($|/)"
+  }
+
+  netdev {
+    device_exclude = "^(lo|veth.*|br-.*|docker.*)$"
+  }
+}
+
+prometheus.scrape "host" {
+  job_name        = "spatialcam-host"
+  targets         = prometheus.exporter.unix.host.targets
+  scrape_interval = "60s"
+  forward_to      = [prometheus.relabel.guard.receiver]
+}
+
+// ---------------------------------------------------------------- 컨테이너별 CPU·메모리 (cAdvisor, docker 소켓 없음 — 결정 A)
+// 소켓이 없으니 컨테이너 이름이 아니라 cgroup 경로(/system.slice/docker-<id>.scope)가 라벨이다. id ↔ 이름 대조표는 배포 때
+// RUNBOOK 의 `docker ps --no-trunc --format '{{.ID}} {{.Names}}'` 로 남긴다(재배포하면 id 가 바뀐다).
+
+prometheus.exporter.cadvisor "containers" {
+  docker_only                 = false
+  store_container_labels      = false
+  raw_cgroup_prefix_allowlist = ["/system.slice/docker-"]
+  enabled_metrics             = ["cpu", "memory", "oom_event"]
+}
+
+prometheus.scrape "containers" {
+  job_name        = "spatialcam-containers"
+  targets         = prometheus.exporter.cadvisor.containers.targets
+  scrape_interval = "60s"
+  forward_to      = [prometheus.relabel.containers.receiver]
+}
+
+// docker 컨테이너 scope 만, 필요한 지표만
+prometheus.relabel "containers" {
+  rule {
+    source_labels = ["id"]
+    regex         = "/system\\.slice/docker-[0-9a-f]+\\.scope"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__name__"]
+    regex         = "container_(cpu_usage_seconds_total|cpu_cfs_throttled_seconds_total|memory_working_set_bytes|memory_rss|memory_usage_bytes|memory_failcnt|oom_events_total|spec_memory_limit_bytes|last_seen)"
+    action        = "keep"
+  }
+  forward_to = [prometheus.relabel.guard.receiver]
+}
+
+// ---------------------------------------------------------------- 내보내기 직전 2차 방어
+
+prometheus.relabel "guard" {
+  // 금지 라벨(서버 MetricsConfig.FORBIDDEN_TAGS 와 같은 취지 — 점(.)은 Prometheus 라벨에서 _ 로 바뀐다)
+  rule {
+    regex  = "(camera|camera_?id|event|event_?id|episode|episode_?id|user|user_?id|username|owner|owner_?id|account|account_?id|email|device|device_?id|serial|profile|profile_?id|person|person_?id|unknown|unknown_?id|track|track_?id|clip|clip_?id|segment|run|run_?id|key|object_?key|bucket|token|ip|client_?ip|remote_?addr|peer|net_peer_.*|net_sock_peer_.*|query|q|text|prompt|search)"
+    action = "labeldrop"
+  }
+  // 시리즈 절약(무료 한도가 빠듯할 때): 검색 구간 히스토그램 버킷만 버린다(sum·count·max 는 남아 구간별 평균·최대는 계속 보인다).
+  // 약 9 구간 × 61 버킷 ≈ 550 시리즈 감소. 켜려면 아래 rule 의 주석을 푼다
+  // rule {
+  //   source_labels = ["__name__"]
+  //   regex         = "spatialcam_search_stage_seconds_bucket"
+  //   action        = "drop"
+  // }
+  // 지표 이름 허용 목록 — 여기 없는 이름은 보내지 않는다(새 지표는 여기에 더해야 나간다)
+  rule {
+    source_labels = ["__name__"]
+    regex         = "(up|scrape_duration_seconds|scrape_samples_scraped|spatialcam_.*|jvm_.*|hikaricp_.*|http_server_requests_.*|http_client_requests_.*|grpc_server_.*|process_.*|system_.*|tomcat_.*|executor_.*|application_(ready|started)_time_seconds|logback_events_total|pg_.*|collection_.*|grpc_responses_.*|rest_responses_.*|app_info|memory_.*|node_.*|container_.*)"
+    action        = "keep"
+  }
+  forward_to = [prometheus.remote_write.cloud.receiver]
+}
+
+prometheus.remote_write "cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_PROM_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_PROM_USER")
+      password = sys.env("GRAFANA_CLOUD_TOKEN")
+    }
+  }
+
+  // 전송이 끊겨도 WAL(볼륨 alloydata)에 잠시 쌓았다가 다시 보낸다
+  wal {
+    truncate_frequency = "30m"
+    max_keepalive_time = "2h"
+  }
+}

@@ -1,0 +1,26 @@
+# 모니터링 에이전트(alloy) 전용 바깥 망(mon-egress 192.168.231.0/28)에서 인스턴스 메타데이터(IMDS)로 가는 길을 막는다.
+# IMDS hop limit 이 2 라 컨테이너도 인스턴스 역할(버킷 쓰기·삭제, ECR 읽기, SSM)을 얻을 수 있다 — server 는 S3 에 그것이 필요하지만
+# alloy 는 필요 없다. server 는 app-net(172.30.0.0/24)이라 이 규칙에 걸리지 않는다.
+#
+# 설치(EC2, RUNBOOK 13절):
+#   sudo cp deploy/monitoring/imds-block.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now imds-block
+# 되돌리기:
+#   sudo systemctl disable --now imds-block   (ExecStop 이 규칙을 지운다) && sudo rm /etc/systemd/system/imds-block.service
+#
+# DOCKER-USER 는 dockerd 가 만들고 다시 시작해도 비우지 않는 체인이다(사용자 규칙 자리). docker 뒤에 시작하고, 같은 규칙이 이미
+# 있으면 다시 넣지 않는다(-C 로 확인). IPv6 IMDS(fd00:ec2::254)는 docker 망이 IPv4 전용이라 해당 없다.
+[Unit]
+Description=Block IMDS from the monitoring agent network (spatialcam mon-egress)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP'
+ExecStop=/bin/sh -c 'while iptables -C DOCKER-USER -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP 2>/dev/null; do iptables -D DOCKER-USER -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP; done'
+
+[Install]
+WantedBy=multi-user.target
