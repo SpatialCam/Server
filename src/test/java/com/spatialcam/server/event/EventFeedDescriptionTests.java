@@ -74,6 +74,34 @@ class EventFeedDescriptionTests {
         assertThat(feed.get(0).description()).isEqualTo("사람이 넘어졌다.");
     }
 
+    @Test
+    void aPosterSigningFailureBlanksOnlyThePoster() {
+        // 체류 포스터(recording.posterUrl, 5738a0c)도 같은 규칙 — 서명 실패면 그 링크만 null, recording 의 나머지는 그대로
+        Instant at = Instant.parse("2026-11-24T10:00:00Z");
+        EventFeedStore store = mock(EventFeedStore.class);
+        when(store.recent(anyLong(), any(), anyInt())).thenReturn(List.of(new EventFeedStore.FeedRow("ended", "cam-1", 1, 0,
+                at, null, null, null, null, null, null, null, null, null, false, "LOITERING_PHASE_ENDED", 30.0, null, null,
+                null)));
+        when(store.companions(anyLong(), any())).thenReturn(Map.of());
+        RenderInputStore inputs = mock(RenderInputStore.class);
+        when(inputs.loadAll(any())).thenReturn(Map.of());
+        com.spatialcam.server.recording.RecordingService recordings = mock(com.spatialcam.server.recording.RecordingService.class);
+        when(recordings.forEvents(any())).thenReturn(Map.of("ended", new com.spatialcam.server.recording.RecordingService.Recording(
+                "/api/events/ended/hls/index.m3u8", false, 2.0, 30.0, "keyframes/started.jpg")));
+        ObjectStorage storage = mock(ObjectStorage.class);
+        when(storage.downloadUrl(any())).thenThrow(new ObjectStorageException("presign failed", new RuntimeException()));
+
+        List<EventFeedService.EventResult> feed = new EventFeedService(store, new ClipPlayStart(8, 3), storage, inputs,
+                mock(KoreanSentenceRenderer.class), recordings).recent(1, null, 20);
+
+        assertThat(feed).hasSize(1);
+        EventFeedService.EventResult.Recording rec = feed.get(0).recording();
+        assertThat(rec).isNotNull();
+        assertThat(rec.posterUrl()).isNull();
+        assertThat(rec.hls()).isEqualTo("/api/events/ended/hls/index.m3u8");
+        assertThat(rec.outSec()).isEqualTo(30.0);
+    }
+
     private static EventFeedStore.FeedRow row(String id, Instant at) {
         return new EventFeedStore.FeedRow(id, "cam-1", 2, 0, at, null, null, null, null, null, null, null, null, null, false, null, null, null, null, null);
     }

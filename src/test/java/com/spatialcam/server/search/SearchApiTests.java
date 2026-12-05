@@ -249,6 +249,41 @@ class SearchApiTests {
         assertThat(bobs.get(0)).containsEntry("cameraId", camB);
     }
 
+    /**
+     * 검색 결과(SearchItem 의 @JsonUnwrapped EventView)도 피드와 같은 recording 을 싣는다 — 체류 대표가 ENDED 여도 posterUrl = 같은
+     * 체류 STARTED 의 클립 대표 프레임(5738a0c).
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void searchItemsCarryTheStayPosterLikeTheFeed() throws Exception {
+        String started = save(loitering(camA, "2026-11-24T20:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-p"));
+        String ended = save(loitering(camA, "2026-11-24T20:30:00+09:00", LoiteringPhase.LOITERING_PHASE_ENDED, "ep-p"));
+        jdbc.sql("""
+                        insert into clips (event_id, camera_id, object_key, content_type, size_bytes, keyframe_key)
+                        values (:id, :camera, :key, 'video/mp4', 1234, :frame)
+                        """).param("id", started).param("camera", camA).param("key", "clips/" + started + ".mp4")
+                .param("frame", "keyframes/" + started + ".jpg").update();
+        long from = java.time.OffsetDateTime.parse("2026-11-24T19:59:50+09:00").toInstant().toEpochMilli();
+        long to = java.time.OffsetDateTime.parse("2026-11-24T20:31:00+09:00").toInstant().toEpochMilli();
+        String run = camA + "-1-r1";
+        jdbc.sql("""
+                        insert into recording_segments (camera_id, run_id, segment_index, start_wall_ms, end_wall_ms,
+                                                        segment_end, content_type, total_bytes, object_key)
+                        values (?, ?, 0, ?, ?, 2, 'video/mp2t', 1000, ?)
+                        """).params(camA, run, from, to, "segments/" + camA + "/" + run + "/0.ts").update();
+        jdbc.sql("insert into segment_episodes (camera_id, episode_id, run_id, segment_index) values (?, 'ep-p', ?, 0)")
+                .params(camA, run).update();
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice,
+                Map.of("query", "어제", "referenceTime", REF)).getBody().get("items");
+
+        Map<String, Object> stay = items.stream().filter(i -> "ep-p".equals(i.get("episodeKey"))).findFirst().orElseThrow();
+        assertThat(stay).containsEntry("eventId", ended).containsEntry("clip", null);
+        Map<String, Object> rec = (Map<String, Object>) stay.get("recording");
+        assertThat(rec).containsEntry("hls", "/api/events/" + ended + "/hls/index.m3u8");
+        assertThat((String) rec.get("posterUrl")).contains("keyframes/" + started + ".jpg").contains("X-Amz-Signature");
+    }
+
     @Test
     void userWithoutCamerasGetsNoMatchWithoutTouchingTheIndex() {
         String carol = login(newUser());

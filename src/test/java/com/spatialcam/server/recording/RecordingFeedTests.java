@@ -195,6 +195,70 @@ class RecordingFeedTests {
         assertThat(feed("").toString()).doesNotContain(bobStarted);
     }
 
+    /** 같은 계정의 카메라 2대가 같은 episode_id 문자열을 쓰고 각자 대표 프레임이 있으면, 각자 자기 것(카메라별 묶음 — forEvents). */
+    @Test
+    void twoCamerasOfOneOwnerSharingAnEpisodeIdKeepTheirOwnPosters() {
+        long t = base.toEpochMilli();
+        String ep = "ep-shared-" + UUID.randomUUID();
+        String camera2 = "cam-fold2-" + UUID.randomUUID();
+        jdbc.sql("insert into cameras (camera_id, secret_hash, owner_id, claimed_at) select ?, '{noop}unused', owner_id, now() from cameras where camera_id = ?")
+                .params(camera2, camera).update();
+        String one = saveOn(camera, process + "-0", Instant.ofEpochMilli(t + 8_000),
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 5_000) + "\"}");
+        String two = saveOn(camera2, camera2 + "-1-0", Instant.ofEpochMilli(t + 9_000),
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 6_000) + "\"}");
+        clip(one, camera, "keyframes/" + one + ".jpg", Instant.ofEpochMilli(t + 8_000));
+        clip(two, camera2, "keyframes/" + two + ".jpg", Instant.ofEpochMilli(t + 9_000));
+        segment(camera, process + "-r1", 0, t, t + 30_000, 2, List.of(ep));
+        segment(camera2, camera2 + "-1-r1", 0, t, t + 30_000, 2, List.of(ep));
+
+        List<Map<String, Object>> page = feed("");
+        assertThat(poster(page, one)).contains("keyframes/" + one + ".jpg").doesNotContain(two);
+        assertThat(poster(page, two)).contains("keyframes/" + two + ".jpg").doesNotContain(one);
+    }
+
+    /** 녹화 중(ENDED 없음, live)인 체류도 STARTED 의 대표 프레임을 포스터로 준다. */
+    @Test
+    void anOpenStayAlreadyHasItsPoster() {
+        long t = System.currentTimeMillis() - 15_000;
+        String ep = process + "-ep-live";
+        String started = save(process + "-0", LOITERING, 3, Instant.ofEpochMilli(t + 2_000), null,
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + t + "\"}");
+        clip(started, camera, "keyframes/" + started + ".jpg", Instant.ofEpochMilli(t + 2_000));
+        segment(camera, process + "-r1", 0, t - 2_000, t + 8_000, 1, List.of(ep));
+
+        Map<String, Object> rec = (Map<String, Object>) item(started).get("recording");
+        assertThat(rec).containsEntry("live", true);
+        assertThat((String) rec.get("posterUrl")).contains("keyframes/" + started + ".jpg");
+    }
+
+    /** STARTED 가 둘이고 이른 쪽 클립에 대표 프레임이 없으면 늦은 쪽 것(distinct on 순서 × keyframe_key is not null). */
+    @Test
+    void theEarliestStartedWithAFrameIsThePoster() {
+        long t = base.toEpochMilli();
+        String ep = process + "-ep1";
+        String early = save(process + "-0", LOITERING, 3, Instant.ofEpochMilli(t + 8_000), null,
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 5_000) + "\"}");
+        String late = save(process + "-1", LOITERING, 3, Instant.ofEpochMilli(t + 12_000), null,
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 5_000) + "\"}");
+        String ended = save(process + "-2", LOITERING, 3, Instant.ofEpochMilli(t + 26_000), null,
+                "{\"phase\":\"LOITERING_PHASE_ENDED\",\"episode_id\":\"" + ep + "\"}");
+        clip(early, camera, null, Instant.ofEpochMilli(t + 8_000));
+        clip(late, camera, "keyframes/" + late + ".jpg", Instant.ofEpochMilli(t + 12_000));
+        clip(ended, camera, "keyframes/" + ended + ".jpg", Instant.ofEpochMilli(t + 26_000));   // ENDED 자기 프레임은 쓰지 않는다
+        segment(camera, process + "-r1", 0, t, t + 30_000, 2, List.of(ep));
+
+        List<Map<String, Object>> page = feed("");
+        for (String id : List.of(early, late, ended)) {
+            assertThat(poster(page, id)).as(id).contains("keyframes/" + late + ".jpg");
+        }
+    }
+
+    private static String poster(List<Map<String, Object>> page, String eventId) {
+        Map<String, Object> item = page.stream().filter(e -> eventId.equals(e.get("eventId"))).findFirst().orElseThrow();
+        return (String) ((Map<String, Object>) item.get("recording")).get("posterUrl");
+    }
+
     private String bobName;
 
     private String otherUserName() {
