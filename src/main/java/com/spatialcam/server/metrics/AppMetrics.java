@@ -24,7 +24,8 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>업무 코드에서는 이 클래스만 부른다. 테스트·Spring 밖에서 만든 객체는 {@link #NOOP}(아무 데도 기록하지 않음)을 쓴다.
  *
- * <p><b>기록 실패는 업무를 막지 않는다</b>: 모든 public 메서드는 지표 쪽 예외를 여기서 삼키고 로그만 남긴다(처음 한 번 WARN, 이후 DEBUG).
+ * <p><b>기록 실패는 업무를 막지 않는다</b>: 모든 public 메서드는 지표 쪽 예외를 여기서 삼키고 로그만 남긴다(지표 이름마다 처음 한 번 WARN, 이후 DEBUG.
+ * 게이지·함수 카운터 등록 실패는 한 번뿐인 일이라 늘 WARN). 잡는 범위는 RuntimeException 만이다 — Error(OOM 등)는 그대로 올라간다.
  * 부르는 곳이 커밋 뒤·ack 앞(클립 수신)이나 finally(검색)라, 던지면 저장된 클립에 실패 응답이 가거나 검색 결과·원래 예외가 덮인다.
  */
 @Slf4j
@@ -35,7 +36,7 @@ public class AppMetrics {
     public enum IngestKind { EVENT, CLIP, SEGMENT }
 
     /**
-     * 수신 결과. STORED = 새로 저장, DUPLICATE = 재전송(이미 있음, ack), REJECTED = 거부(형식·권한 — 엣지 dead-letter),
+     * 수신 결과. STORED = 새로 저장, DUPLICATE = 재전송(이미 있음, ack), REJECTED = 거부(형식·권한 — 엣지가 dead-letter 하거나 보관),
      * FAILED = 서버 쪽 일시·결정적 실패(UNAVAILABLE·UNKNOWN), ABORTED = 클라이언트가 스트림을 끊음.
      *
      * <p>REJECTED 는 gRPC 상태 INVALID_ARGUMENT·PERMISSION_DENIED·UNAUTHENTICATED 전부(이벤트·클립·조각 같은 정의).
@@ -61,7 +62,8 @@ public class AppMetrics {
     static final String INDEXING = "spatialcam.rag.indexing";
 
     private final MeterRegistry registry;
-    private final java.util.concurrent.atomic.AtomicBoolean warned = new java.util.concurrent.atomic.AtomicBoolean();
+    /** WARN 을 이미 남긴 지표 이름(이름 수는 이 클래스의 상수 몇 개뿐이라 유한하다). */
+    private final java.util.Set<String> warned = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public AppMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -140,7 +142,7 @@ public class AppMetrics {
             // strongReference: 람다는 다른 곳에서 참조하지 않으므로 약한 참조면 GC 뒤 NaN 이 된다
             Gauge.builder(name, value).strongReference(true).description(description).register(registry);
         } catch (RuntimeException e) {
-            failed(name, e);
+            registrationFailed(name, e);
         }
     }
 
@@ -153,17 +155,22 @@ public class AppMetrics {
         try {
             io.micrometer.core.instrument.FunctionCounter.builder(name, owner, value).description(description).register(registry);
         } catch (RuntimeException e) {
-            failed(name, e);
+            registrationFailed(name, e);
         }
     }
 
-    /** 지표 쪽 실패 — 업무로 넘기지 않는다. 같은 원인이 반복돼 로그가 넘치지 않게 처음 한 번만 WARN. */
+    /** 지표 쪽 실패 — 업무로 넘기지 않는다. 같은 원인이 반복돼 로그가 넘치지 않게 지표 이름마다 처음 한 번만 WARN. */
     private void failed(String meter, RuntimeException e) {
-        if (warned.compareAndSet(false, true)) {
+        if (warned.add(meter)) {
             log.warn("metric {} could not be recorded (further failures at DEBUG): {}", meter, e.toString());
         } else {
             log.debug("metric {} could not be recorded: {}", meter, e.toString());
         }
+    }
+
+    /** 등록은 기동 때 한 번 — 실패하면 그 지표는 끝까지 없으므로 늘 WARN. */
+    private static void registrationFailed(String meter, RuntimeException e) {
+        log.warn("metric {} could not be registered: {}", meter, e.toString());
     }
 
     private static String tag(Enum<?> value) {

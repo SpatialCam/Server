@@ -6,11 +6,13 @@
 //                          └─▶ qdrant:6333/metrics (읽기 전용 API 키)
 //   alloy ─mon-egress──────▶ Grafana Cloud remote_write(HTTPS 443). 이 망의 IMDS(169.254.169.254)는 호스트 방화벽이 막는다
 //   호스트 /proc·/sys·/ 는 ro 로, 비-root(uid 473) 로 읽는다 — .env·TLS 개인 키(0600)는 읽지 못하고 statfs·cgroup 은 된다.
+//   mon-net 은 이웃끼리 서로의 포트(server 8080·50051·8081, postgres 5432, qdrant 6333·6334)에 닿는다 — 방어는 각 서비스의 인증.
 //
 // 비밀값은 환경 변수로만(sys.env) — 이 파일·로그에 값이 없다. 키 이름: GRAFANA_CLOUD_PROM_URL·_USER·GRAFANA_CLOUD_TOKEN,
 // MONITOR_DB_PASSWORD(URL 에 그대로 들어가므로 영숫자만 — openssl rand -hex 24), QDRANT_READ_ONLY_API_KEY.
 //
-// 내보내기 직전 2차 방어(prometheus.relabel "guard"): 금지 라벨을 떼고, 아래 목록에 있는 지표 이름만 남긴다.
+// 2차 방어: 서버 지표에서만 금지 라벨을 뗀다(prometheus.relabel "server_labels" — node 의 device, pg 의 user 같은 정상 라벨까지
+// 떼면 시리즈가 겹쳐 duplicate sample 이 된다). 내보내기 직전("guard")에는 모든 job 에 지표 이름 허용 목록만 건다.
 // 1차 방어는 서버 코드(MetricsConfig·AppMetrics — 태그 허용 목록, 템플릿 uri). 시리즈 수 계획: monitoring_plan_V21.md.
 
 // ---------------------------------------------------------------- 서버(Spring Boot actuator)
@@ -21,7 +23,16 @@ prometheus.scrape "server" {
   metrics_path    = "/actuator/prometheus"
   scrape_interval = "60s"
   scrape_timeout  = "10s"
-  forward_to      = [prometheus.relabel.guard.receiver]
+  forward_to      = [prometheus.relabel.server_labels.receiver]
+}
+
+// 서버 지표 전용: 금지 라벨(서버 MetricsConfig.FORBIDDEN_TAGS 와 같은 취지 — 점(.)은 Prometheus 라벨에서 _ 로 바뀐다)
+prometheus.relabel "server_labels" {
+  rule {
+    regex  = "(camera|camera_?id|event|event_?id|episode|episode_?id|user|user_?id|username|owner|owner_?id|account|account_?id|email|device|device_?id|serial|profile|profile_?id|person|person_?id|unknown|unknown_?id|track|track_?id|clip|clip_?id|segment|run|run_?id|key|object_?key|bucket|token|ip|client_?ip|remote_?addr|peer|net_peer_.*|net_sock_peer_.*|query|q|text|prompt|search)"
+    action = "labeldrop"
+  }
+  forward_to = [prometheus.relabel.guard.receiver]
 }
 
 // ---------------------------------------------------------------- Postgres (pg_stat_statements 포함)
@@ -31,6 +42,8 @@ prometheus.exporter.postgres "db" {
     sys.env("MONITOR_DB_PASSWORD"))]
   // 쿼리별 평균·최대 시간. 쿼리 원문(include_query)은 보내지 않는다 — queryid 만. 대조는 EC2 에서 pg_stat_statements 를 직접 본다
   enabled_collectors = ["database", "locks", "stat_bgwriter", "stat_database", "stat_statements", "stat_user_tables"]
+  // pg_settings_*(설정값 약 300 시리즈 — 바뀌지 않는 값)는 보내지 않는다. 기본 지표의 pg_stat_activity_* 는 상태별 개수뿐(문장 없음)
+  disable_settings_metrics = true
 
   stat_statements {
     include_query = false
@@ -102,16 +115,16 @@ prometheus.scrape "containers" {
   forward_to      = [prometheus.relabel.containers.receiver]
 }
 
-// docker 컨테이너 scope 만, 필요한 지표만
+// docker 컨테이너 scope 만, 필요한 지표만 — 이 job 의 up·scrape_* (id 라벨 없음)는 통과시킨다(수집 상태 확인용)
 prometheus.relabel "containers" {
   rule {
-    source_labels = ["id"]
-    regex         = "/system\\.slice/docker-[0-9a-f]+\\.scope"
+    source_labels = ["__name__", "id"]
+    regex         = "(up|scrape_.*);.*|[^;]*;/system\\.slice/docker-[0-9a-f]+\\.scope"
     action        = "keep"
   }
   rule {
     source_labels = ["__name__"]
-    regex         = "container_(cpu_usage_seconds_total|cpu_cfs_throttled_seconds_total|memory_working_set_bytes|memory_rss|memory_usage_bytes|memory_failcnt|oom_events_total|spec_memory_limit_bytes|last_seen)"
+    regex         = "up|scrape_.*|container_(cpu_usage_seconds_total|cpu_cfs_throttled_seconds_total|memory_working_set_bytes|memory_rss|memory_usage_bytes|memory_failcnt|oom_events_total|spec_memory_limit_bytes|last_seen)"
     action        = "keep"
   }
   forward_to = [prometheus.relabel.guard.receiver]
@@ -120,11 +133,6 @@ prometheus.relabel "containers" {
 // ---------------------------------------------------------------- 내보내기 직전 2차 방어
 
 prometheus.relabel "guard" {
-  // 금지 라벨(서버 MetricsConfig.FORBIDDEN_TAGS 와 같은 취지 — 점(.)은 Prometheus 라벨에서 _ 로 바뀐다)
-  rule {
-    regex  = "(camera|camera_?id|event|event_?id|episode|episode_?id|user|user_?id|username|owner|owner_?id|account|account_?id|email|device|device_?id|serial|profile|profile_?id|person|person_?id|unknown|unknown_?id|track|track_?id|clip|clip_?id|segment|run|run_?id|key|object_?key|bucket|token|ip|client_?ip|remote_?addr|peer|net_peer_.*|net_sock_peer_.*|query|q|text|prompt|search)"
-    action = "labeldrop"
-  }
   // 시리즈 절약(무료 한도가 빠듯할 때): 검색 구간 히스토그램 버킷만 버린다(sum·count·max 는 남아 구간별 평균·최대는 계속 보인다).
   // 약 9 구간 × 61 버킷 ≈ 550 시리즈 감소. 켜려면 아래 rule 의 주석을 푼다
   // rule {
@@ -135,7 +143,7 @@ prometheus.relabel "guard" {
   // 지표 이름 허용 목록 — 여기 없는 이름은 보내지 않는다(새 지표는 여기에 더해야 나간다)
   rule {
     source_labels = ["__name__"]
-    regex         = "(up|scrape_duration_seconds|scrape_samples_scraped|spatialcam_.*|jvm_.*|hikaricp_.*|http_server_requests_.*|http_client_requests_.*|grpc_server_.*|process_.*|system_.*|tomcat_.*|executor_.*|application_(ready|started)_time_seconds|logback_events_total|pg_.*|collection_.*|grpc_responses_.*|rest_responses_.*|app_info|memory_.*|node_.*|container_.*)"
+    regex         = "(up|scrape_duration_seconds|scrape_samples_scraped|spatialcam_.*|jvm_.*|hikaricp_.*|http_server_requests_.*|http_client_requests_.*|grpc_server_.*|process_.*|system_.*|tomcat_.*|executor_.*|application_(ready|started)_time_seconds|logback_events_total|pg_.*|collections?_.*|grpc_responses_.*|rest_responses_.*|app_info|memory_.*|node_.*|container_.*)"
     action        = "keep"
   }
   forward_to = [prometheus.remote_write.cloud.receiver]

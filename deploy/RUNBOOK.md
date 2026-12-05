@@ -275,6 +275,8 @@ aws ecr get-login-password --region ap-northeast-2 | docker login --username AWS
 dc pull server embedding                 # 임베딩 태그가 그대로면 받을 것이 없다
 dc up -d server embedding                # 서버 ≈ 1분 중단 — 엣지는 nginx error_page 덕에 14 로 받아 보관 후 재전송
 ```
+주의: `--no-deps` 가 아니라서 compose 의 postgres·qdrant 설정(command·망·환경)이 바뀐 묶음이면 그 둘도 재생성된다(postgres 는 수 초 중단).
+바뀐 줄 모르는 재생성을 피하려면 `dc up -d --no-deps server embedding`. 모니터링을 처음 넣는 묶음은 13절 순서를 따른다.
 옛 이미지 정리(디스크 40 GiB — `docker image prune` 은 태그가 붙은 옛 이미지를 지우지 않는다). 리포마다 최근 3개만 남긴다 —
 돌고 있는 컨테이너의 이미지는 docker 가 거부하므로 지워지지 않는다:
 ```bash
@@ -389,7 +391,7 @@ command -v claude || echo "claude not on PATH"
 ## 13. 모니터링 (Grafana Cloud — 수치만)
 
 구성·누가 무엇에 닿는가는 `compose.prod.yaml` 머리말과 `deploy/alloy/config.alloy`. 새로 여는 인바운드 포트는 없다(8081·12345 publish 안 함).
-서버 이미지는 b08e38b 이후 커밋이어야 한다(management 포트 8081). 순서: 13-1 → 13-2 → 13-3 → 13-4 → 13-5. 하나라도 어긋나면 멈추고 13-6.
+서버 이미지는 b08e38b 이후 커밋이어야 한다(management 포트 8081). 순서: 13-1 → 13-3 → 13-2 → 13-4 → 13-5 (postgres 를 먼저 — 13-2 의 `dc up` 이 postgres 를 몰래 재생성하지 않게). 하나라도 어긋나면 멈추고 13-6.
 
 **13-1. 처음 한 번 (사용자)**
 1. Grafana Cloud 무료 스택(아시아 태평양 지역). Prometheus 카드의 remote_write URL·숫자 Username, Access Policy(범위 **metrics:write 만**, 만료일 지정) 토큰.
@@ -403,10 +405,14 @@ grep -cE '^MANAGEMENT_' .env                                                    
 
 **13-2. 노출 확인 (서버 배포·재배포마다)**
 ```bash
-dc up -d qdrant server          # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단
-# 서버는 mon-net 고정 주소(192.168.230.2)에 8081 을 bind 한다 — 그 주소를 못 받으면(망 서브넷 겹침 등) 서버 전체가 뜨지 않는다.
-# 로그에 "Address not available"·BindException 이면 13-6 의 "서버만 되돌리기"
+dc up -d --no-deps qdrant server   # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단. postgres 는 13-3 에서 이미 재생성
+# 실패 두 가지 — 둘 다 13-6 의 "서버만 되돌리기":
+#  (a) `dc up` 자체가 "Address already in use" 로 실패: 고정 주소(.2·.3)를 다른 컨테이너가 가졌다. compose 의 mon-net ip_range
+#      (.8–.15 만 동적)가 막지만, 옛 compose 로 만든 망이 남아 있으면 생길 수 있다 → 아래 inspect 로 누가 가졌는지 본다
+#  (b) 컨테이너는 떴는데 앱이 8081 bind 실패: 로그에 BindException·"Address not available"
 dc logs --since 3m server | grep -E 'Started ServerApplication|BindException|Address not available' | tail -3
+for c in server postgres qdrant alloy; do docker inspect spatialcam-prod-$c-1 --format "$c {{with index .NetworkSettings.Networks \"spatialcam-prod_mon-net\"}}{{.IPAddress}}{{end}}" 2>/dev/null; done
+# server 192.168.230.2 · postgres·qdrant 192.168.230.8–15 · alloy 192.168.230.3 (만들기 전이면 빠짐)
 ss -ltnp | grep -c ':8081 '     # 0 — 호스트에 8081 이 없다
 curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/health       # 404 (nginx)
 curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/prometheus   # 404
@@ -423,6 +429,8 @@ dc logs --since 2m server | grep -iE 'error|hikari' | tail -5     # 30 s 안에 
 sh deploy/monitoring-db.sh                 # pg_stat_statements ok · monitor role: login=true pg_monitor=true
 docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '\password spatialcam_monitor'   # .env 의 MONITOR_DB_PASSWORD 와 같은 값
 ```
+주의: pg_monitor 는 `pg_stat_activity.query`(다른 세션이 지금 돌리는 SQL 문장 — 바인드 값이 아니라 문장)도 읽는다. alloy 설정은 그 문장을
+보내지 않지만(stat_statements include_query=false, pg_stat_activity_* 는 상태별 개수뿐) 모니터 비밀번호를 가진 쪽은 읽을 수 있다.
 
 **13-4. IMDS 차단 (alloy 전용 바깥 망 → 169.254.169.254)**
 ```bash
