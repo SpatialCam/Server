@@ -154,6 +154,67 @@ class HlsApiTests {
         assertThat(get(null, base + "index.m3u8", null, String.class).getStatusCode().value()).isEqualTo(401);
     }
 
+    /**
+     * fMP4(엣지 형식: 한 파일 = init(ftyp+moov) + 본문(styp+moof+mdat)): 재생 목록의 EXT-X-MAP·EXT-X-BYTERANGE 가 가리키는
+     * 두 구간을 프록시가 Range 로 정확히 나눠 준다. hls.js 는 init 을 "bytes=0-(init−1)", 본문을 끝을 적은 구간으로 받는다.
+     */
+    @Test
+    void fmp4InitAndBodyComeAsByteRangesOfOneObject() {
+        long t = base.toEpochMilli();
+        String ep = process + "-ep1";
+        String started = save(process + "-0", LOITERING, 3, Instant.ofEpochMilli(t + 8_000), null,
+                "{\"episode_id\":\"" + ep + "\",\"episode_start_wall_ms\":\"" + (t + 15_000) + "\"}");
+        save(process + "-1", LOITERING, 3, Instant.ofEpochMilli(t + 26_000), null,
+                "{\"phase\":\"LOITERING_PHASE_ENDED\",\"episode_id\":\"" + ep + "\"}");
+        String run = process + "-r1";
+        int init = 40;
+        byte[] file = new byte[1000];
+        for (int i = 0; i < file.length; i++) {
+            file[i] = (byte) (i * 7);
+        }
+        segment(camera, run, 1, t + 10_000, t + 20_000, 1, List.of(ep), "video/mp4", init);
+        segment(camera, run, 2, t + 20_000, t + 30_000, 2, List.of(ep), "video/mp4", init);
+        for (int i = 1; i <= 2; i++) {
+            storage.put("segments/" + camera + "/" + run + "/" + i + ".m4s", file, "video/mp4");
+        }
+        String base = "/api/events/" + started + "/hls/";
+
+        ResponseEntity<String> playlist = get(alice, base + "index.m3u8", null, String.class);
+        assertThat(playlist.getStatusCode().value()).isEqualTo(200);
+        assertThat(playlist.getBody())
+                .contains("#EXT-X-MAP:URI=\"seg/" + run + "/1.m4s\",BYTERANGE=\"40@0\"\n",
+                        "#EXT-X-BYTERANGE:960@40\nseg/" + run + "/1.m4s\n", "#EXT-X-BYTERANGE:960@40\nseg/" + run + "/2.m4s\n",
+                        "#EXT-X-ENDLIST")
+                .doesNotContain(".ts");
+
+        ResponseEntity<byte[]> whole = get(alice, base + "seg/" + run + "/1.m4s", null, byte[].class);
+        assertThat(whole.getStatusCode().value()).isEqualTo(200);
+        assertThat(whole.getHeaders().getContentType().toString()).isEqualTo("video/mp4");
+        assertThat(whole.getBody()).isEqualTo(file);
+
+        ResponseEntity<byte[]> initPart = get(alice, base + "seg/" + run + "/1.m4s", "bytes=0-39", byte[].class);
+        assertThat(initPart.getStatusCode().value()).isEqualTo(206);
+        assertThat(initPart.getHeaders().getFirst("Content-Range")).isEqualTo("bytes 0-39/1000");
+        assertThat(initPart.getHeaders().getContentType().toString()).isEqualTo("video/mp4");
+        assertThat(initPart.getBody()).isEqualTo(java.util.Arrays.copyOfRange(file, 0, init));
+
+        ResponseEntity<byte[]> body = get(alice, base + "seg/" + run + "/2.m4s", "bytes=40-999", byte[].class);
+        assertThat(body.getStatusCode().value()).isEqualTo(206);
+        assertThat(body.getHeaders().getFirst("Content-Range")).isEqualTo("bytes 40-999/1000");
+        assertThat(body.getBody()).isEqualTo(java.util.Arrays.copyOfRange(file, init, file.length));
+
+        ResponseEntity<byte[]> open = get(alice, base + "seg/" + run + "/2.m4s", "bytes=40-", byte[].class);
+        assertThat(open.getStatusCode().value()).isEqualTo(206);
+        assertThat(open.getHeaders().getFirst("Content-Range")).isEqualTo("bytes 40-999/1000");
+
+        ResponseEntity<byte[]> beyond = get(alice, base + "seg/" + run + "/1.m4s", "bytes=1000-", byte[].class);
+        assertThat(beyond.getStatusCode().value()).isEqualTo(416);
+        assertThat(beyond.getHeaders().getFirst("Content-Range")).isEqualTo("bytes */1000");
+
+        // fMP4 조각을 .ts 로 부르면 404(확장자는 행의 content_type 으로 정해진다)
+        assertThat(get(alice, base + "seg/" + run + "/1.ts", null, byte[].class).getStatusCode().value()).isEqualTo(404);
+    }
+
     private <T> ResponseEntity<T> get(String token, String path, String range, Class<T> type) {
         var req = http.get().uri(java.net.URI.create("http://localhost:" + port + path));
         if (token != null) {
@@ -175,11 +236,18 @@ class HlsApiTests {
     }
 
     private void segment(String cam, String run, int index, long start, long end, int segmentEnd, List<String> episodes) {
+        segment(cam, run, index, start, end, segmentEnd, episodes, "video/mp2t", 0);
+    }
+
+    private void segment(String cam, String run, int index, long start, long end, int segmentEnd, List<String> episodes,
+            String contentType, int initSize) {
+        String ext = "video/mp4".equals(contentType) ? ".m4s" : ".ts";
         jdbc.sql("""
                         insert into recording_segments (camera_id, run_id, segment_index, start_wall_ms, end_wall_ms,
-                                                        segment_end, content_type, total_bytes, object_key)
-                        values (?, ?, ?, ?, ?, ?, 'video/mp2t', 1000, ?)
-                        """).params(cam, run, index, start, end, segmentEnd, "segments/" + cam + "/" + run + "/" + index + ".ts")
+                                                        segment_end, content_type, init_size, total_bytes, object_key)
+                        values (?, ?, ?, ?, ?, ?, ?, ?, 1000, ?)
+                        """).params(cam, run, index, start, end, segmentEnd, contentType, initSize,
+                        "segments/" + cam + "/" + run + "/" + index + ext)
                 .update();
         for (String ep : episodes) {
             jdbc.sql("insert into segment_episodes (camera_id, episode_id, run_id, segment_index) values (?, ?, ?, ?)")
