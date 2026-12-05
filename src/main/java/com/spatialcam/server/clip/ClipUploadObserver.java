@@ -14,6 +14,9 @@ import com.spatialcam.edge.event.v1.ClipHeader;
 import com.spatialcam.server.device.DeviceContext;
 import com.spatialcam.server.device.DeviceContext.AuthenticatedDevice;
 import com.spatialcam.server.grpc.StorageFailures;
+import com.spatialcam.server.metrics.AppMetrics;
+import com.spatialcam.server.metrics.AppMetrics.IngestKind;
+import com.spatialcam.server.metrics.AppMetrics.IngestResult;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
@@ -49,6 +52,9 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
     private final Path stagingDir;
     private final long maxBytes;
     private final StreamObserver<Ack> response;
+    private final AppMetrics metrics;
+    /** 지표용 종류 — 헤더가 오면 정해진다(헤더 전 거부는 CLIP 으로 센다). */
+    private IngestKind kind = IngestKind.CLIP;
 
     private ClipHeader header;
     private Path staged;
@@ -58,11 +64,17 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
 
     ClipUploadObserver(ClipIngest ingest, SegmentIngest segments, Path stagingDir, long maxBytes,
                        StreamObserver<Ack> response) {
+        this(ingest, segments, stagingDir, maxBytes, response, AppMetrics.NOOP);
+    }
+
+    ClipUploadObserver(ClipIngest ingest, SegmentIngest segments, Path stagingDir, long maxBytes,
+                       StreamObserver<Ack> response, AppMetrics metrics) {
         this.ingest = ingest;
         this.segments = segments;
         this.stagingDir = stagingDir;
         this.maxBytes = maxBytes;
         this.response = response;
+        this.metrics = metrics;
     }
 
     @Override
@@ -89,6 +101,7 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
             reject("header sent twice");
             return;
         }
+        kind = SegmentIngest.isSegment(h) ? IngestKind.SEGMENT : IngestKind.CLIP;
         if (h.getEventId().isBlank()) {
             reject("event_id is empty");
             return;
@@ -154,6 +167,7 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
     @Override
     public void onError(Throwable t) {
         if (!done) {
+            metrics.ingest(kind, IngestResult.ABORTED);
             log.info("clip stream aborted by client (event_id={}, {}/{} bytes): {}",
                     eventId(), received, header == null ? "?" : header.getTotalBytes(),
                     Status.fromThrowable(t).getCode());
@@ -196,6 +210,8 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
                         header.getCameraId(), received, header.getContentType());
             }
             done = true;
+            metrics.ingest(kind, first ? IngestResult.STORED : IngestResult.DUPLICATE);
+            metrics.ingestBytes(kind, received);
             response.onNext(ACCEPTED);
             response.onCompleted();
         } catch (ClipOwnershipConflict e) {
@@ -233,6 +249,10 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
     }
 
     private void fail(Status status) {
+        // 형식·권한 거부(엣지 dead-letter)와 서버 쪽 실패(UNAVAILABLE 재시도·UNKNOWN)를 나눠 센다
+        Status.Code code = status.getCode();
+        metrics.ingest(kind, code == Status.Code.INVALID_ARGUMENT || code == Status.Code.PERMISSION_DENIED
+                ? IngestResult.REJECTED : IngestResult.FAILED);
         done = true;
         cleanup();
         response.onError(status.asRuntimeException());

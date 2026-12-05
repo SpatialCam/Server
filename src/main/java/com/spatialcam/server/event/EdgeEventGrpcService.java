@@ -15,6 +15,9 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.clip.ClipReceiver;
 import com.spatialcam.server.device.DeviceContext;
 import com.spatialcam.server.device.DeviceContext.AuthenticatedDevice;
+import com.spatialcam.server.metrics.AppMetrics;
+import com.spatialcam.server.metrics.AppMetrics.IngestKind;
+import com.spatialcam.server.metrics.AppMetrics.IngestResult;
 import com.spatialcam.server.unknown.UnknownIngest;
 
 import io.grpc.Status;
@@ -51,6 +54,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
     private final ClipReceiver clipReceiver;
     private final UnknownIngest unknownIngest;
     private final ApplicationEventPublisher events;
+    private final AppMetrics metrics;
 
     @Override
     public void sendMetadata(EventDTO request, StreamObserver<Ack> responseObserver) {
@@ -58,6 +62,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
         if (problem != null) {
             log.warn("rejected event id='{}' camera='{}': {}",
                     request.getEventId(), request.getCameraId(), problem);
+            metrics.ingest(IngestKind.EVENT, IngestResult.REJECTED);
             responseObserver.onError(
                     Status.INVALID_ARGUMENT.withDescription(problem).asRuntimeException());
             return;
@@ -70,6 +75,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
         if (denied.isPresent()) {
             log.warn("rejected event id='{}': {} (authenticated camera='{}')", request.getEventId(),
                     denied.get().getCode(), DeviceContext.current().map(AuthenticatedDevice::cameraId).orElse("-"));
+            metrics.ingest(IngestKind.EVENT, IngestResult.REJECTED);
             responseObserver.onError(denied.get().asRuntimeException());
             return;
         }
@@ -89,6 +95,7 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
         boolean inserted = store.saveIfAbsent(EventMapper.toRecord(event));  // 반환 = 커밋 완료
 
         if (inserted) {
+            metrics.ingest(IngestKind.EVENT, IngestResult.STORED);
             log.info("stored event id={} camera={} type={} wall_ms={}",
                     request.getEventId(), request.getCameraId(),
                     request.getTypeValue(), request.getWallTimeUnixMs());
@@ -108,10 +115,12 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
             if (owner.isPresent() && !owner.get().equals(request.getCameraId())) {
                 log.warn("rejected event id={} from camera={}: event_id belongs to another camera",
                         request.getEventId(), request.getCameraId());
+                metrics.ingest(IngestKind.EVENT, IngestResult.REJECTED);
                 responseObserver.onError(Status.PERMISSION_DENIED
                         .withDescription("event_id belongs to another camera").asRuntimeException());
                 return;
             }
+            metrics.ingest(IngestKind.EVENT, IngestResult.DUPLICATE);
             log.info("duplicate event id={} (already stored) -> ack", request.getEventId());
         }
 

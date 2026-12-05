@@ -142,6 +142,56 @@ class SearchServiceGateTests {
         assertThat(withCamera.parsed().people()).containsExactly("Jisu");
     }
 
+    /**
+     * 지표: 검색마다 결과 종류 하나(spatialcam.search{outcome}), 성공한 검색은 구간별 시간(spatialcam.search.stage{stage})과
+     * 해석기(spatialcam.search.interpreter{source,reason}). 태그 값은 고정 열거값 — 검색어가 실리지 않는다.
+     */
+    @Test
+    void searchesRecordTheirOutcomeStagesAndInterpreter() throws Exception {
+        AtomicInteger n = new AtomicInteger();
+        ScriptedEmbedder embedder = new ScriptedEmbedder(() -> {
+            switch (n.incrementAndGet()) {
+                case 1 -> throw new RagDependencyException("embedding", "embed-text", 503);
+                case 2 -> throw new IllegalStateException("unexpected");
+                case 3 -> {
+                    entered.countDown();
+                    await(release);
+                    return new float[4];
+                }
+                default -> {
+                    return new float[4];
+                }
+            }
+        });
+        SearchService service = service(embedder, new RagProperties.Query(1, Duration.ZERO));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        service.metrics(new com.spatialcam.server.metrics.AppMetrics(registry));
+
+        assertThatThrownBy(() -> service.search(1, QUERY, null)).isInstanceOf(SearchUnavailableException.class);
+        assertThatThrownBy(() -> service.search(1, QUERY, null)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> service.search(1, " ", null)).isInstanceOf(com.spatialcam.server.common.InvalidRequestException.class);
+        CompletableFuture<SearchService.Result> held = CompletableFuture.supplyAsync(() -> service.search(1, QUERY, null));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> service.search(1, QUERY, null)).isInstanceOfSatisfying(SearchUnavailableException.class,
+                e -> assertThat(e.kind()).isEqualTo(SearchUnavailableException.Kind.BUSY));
+        release.countDown();
+        assertThat(held.get(5, TimeUnit.SECONDS).noMatch()).isTrue();
+
+        for (String outcome : List.of("unavailable", "error", "invalid", "busy", "no_match")) {
+            assertThat(registry.get("spatialcam.search").tag("outcome", outcome).timer().count()).as(outcome).isEqualTo(1);
+        }
+        assertThat(registry.find("spatialcam.search").timers()).hasSize(5);
+        // 성공한 한 번의 구간만(실패한 검색은 구간을 남기지 않는다)
+        assertThat(registry.find("spatialcam.search.stage").timers())
+                .extracting(t -> t.getId().getTag("stage"))
+                .contains("names", "parse", "gate", "embed", "qdrant", "present");
+        registry.find("spatialcam.search.stage").timers().forEach(t -> assertThat(t.count()).isEqualTo(1));
+        // 해석기는 해석까지 간 검색마다(invalid 는 해석 전에 끝난다)
+        assertThat(registry.get("spatialcam.search.interpreter").tag("source", "rule").tag("reason", "none").counter().count())
+                .isEqualTo(4);
+        registry.getMeters().forEach(m -> assertThat(m.getId().getTags()).noneMatch(t -> t.getValue().contains(QUERY)));
+    }
+
     @Test
     void theClipPoolHasOneThreadPerSlot() {
         SearchService service = new SearchService(new RuleBasedQueryInterpreter(new QueryParser()), mock(SearchStore.class),

@@ -26,6 +26,7 @@ public class ClipReceiver {
     private final ClipIngest ingest;
     private final SegmentIngest segments;
     private final ClipProperties props;
+    private final com.spatialcam.server.metrics.AppMetrics metrics;
 
     /**
      * 스테이징 디렉터리 준비. 이전 프로세스가 수신 도중 죽어 남긴 조각 파일은 지운다
@@ -42,7 +43,8 @@ public class ClipReceiver {
     }
 
     public StreamObserver<ClipChunk> open(StreamObserver<Ack> response) {
-        return new ClipUploadObserver(ingest, segments, props.stagingDir(), props.maxSize().toBytes(), response);
+        return new ClipUploadObserver(ingest, segments, props.stagingDir(), props.maxSize().toBytes(), response,
+                metrics);
     }
 
     private static void deleteQuietly(Path p) {

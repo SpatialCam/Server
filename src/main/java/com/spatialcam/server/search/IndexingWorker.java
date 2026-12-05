@@ -160,6 +160,26 @@ public class IndexingWorker implements SmartLifecycle {
     /** 현재 CLIP 모델·차원 — health 에서(이미지 응답마다 모델 갱신). 장부 image_model 에 기록. */
     private String imageModel;
     private int clipDim;
+    /** 지표(인덱싱 결과 수). Spring 밖(단위 테스트)에서는 기록하지 않는다. */
+    private com.spatialcam.server.metrics.AppMetrics metrics = com.spatialcam.server.metrics.AppMetrics.NOOP;
+    /** 지난 sweep 이 가져온 할 일 수(배치 상한까지) — 지표용. 0 이면 밀린 일이 없다. */
+    private volatile int lastDue;
+
+    /**
+     * 지표 연결: 결과 카운터, 지난 sweep 의 할 일 수, 인덱서 상태(0 STARTING · 1 READY · 2 INDEXING_STOPPED — enum 순서).
+     * 게이지는 메모리 값만 읽는다(긁을 때 DB 를 조회하지 않음).
+     */
+    @Autowired(required = false)
+    void metrics(com.spatialcam.server.metrics.AppMetrics metrics) {
+        if (metrics == null) {
+            return;
+        }
+        this.metrics = metrics;
+        metrics.gauge("spatialcam.rag.indexing.due", "Tasks the last indexing sweep picked up (up to the batch size)",
+                () -> lastDue);
+        metrics.gauge("spatialcam.rag.state", "Indexer state: 0 starting, 1 ready, 2 indexing stopped",
+                () -> status.state().ordinal());
+    }
 
     /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시해야 한다(없으면 rag.enabled=true 기동이 "No default constructor" 로 실패). */
     @Autowired
@@ -387,6 +407,7 @@ public class IndexingWorker implements SmartLifecycle {
         try {
             List<Task> tasks = ledger.due(now, cfg.batchSize(), imagesActive ? cfg.imageBatchSize() : 0,
                     properties.maxAttempts(), cfg.images());
+            lastDue = tasks.size();
             if (tasks.isEmpty()) {
                 healthy();
                 return Cycle.IDLE;
@@ -495,6 +516,7 @@ public class IndexingWorker implements SmartLifecycle {
                 if (ledger.markTextIndexed(task.eventId(), rendered.hash(), version, textModel, task.textGeneration(),
                         clock.instant())) {
                     ledgerChanges++;
+                    metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.TEXT_INDEXED);
                 }
                 continue;
             }
@@ -802,6 +824,7 @@ public class IndexingWorker implements SmartLifecycle {
             if (ledger.markTextIndexed(task.eventId(), t.prepared().rendered.hash(), t.prepared().profileVersion,
                     textModel, task.textGeneration(), now)) {
                 ledgerChanges++;
+                metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.TEXT_INDEXED);
             } else {
                 log.debug("RAG index: event {} changed while indexing, will be redone", task.eventId());
             }
@@ -813,6 +836,7 @@ public class IndexingWorker implements SmartLifecycle {
             }
             if (ledger.markImageIndexed(task.eventId(), imageModel, task.keyframeAt(), now)) {
                 ledgerChanges++;
+                metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.IMAGE_INDEXED);
             }
         }
     }
@@ -876,6 +900,7 @@ public class IndexingWorker implements SmartLifecycle {
         if (attempts < properties.maxAttempts()) {
             if (ledger.recordFailure(task.eventId(), error, next, task.textGeneration())) {
                 ledgerChanges++;
+                metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.FAILED);
             }
             return;
         }
@@ -903,6 +928,7 @@ public class IndexingWorker implements SmartLifecycle {
             }
             if (ledger.postponeText(task.eventId(), "drop failed: " + e.getMessage(), next, task.textGeneration())) {
                 ledgerChanges++;
+                metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.POSTPONED);
             }
             return;
         }
@@ -911,6 +937,7 @@ public class IndexingWorker implements SmartLifecycle {
         dropWarned.remove(task.eventId());
         if (ledger.giveUpText(task.eventId(), error, next, task.textGeneration())) {
             ledgerChanges++;
+            metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.GAVE_UP);
             log.warn("RAG indexing gave up on event {} after {} attempts: {}", task.eventId(), attempts, error);
         } else {
             // 그 사이 태그가 바뀌었거나 이벤트가 사라짐 — 포기한 게 아니다(새 문장은 새로 시작). 지운 벡터는 새 문장이 다시 만든다
@@ -953,6 +980,7 @@ public class IndexingWorker implements SmartLifecycle {
         }
         if (ledger.markImageSkipped(task.eventId(), reason, task.keyframeAt())) {
             ledgerChanges++;
+            metrics.indexing(com.spatialcam.server.metrics.AppMetrics.IndexingResult.IMAGE_SKIPPED);
         }
         log.info("RAG image indexing skipped event {}: {}", task.eventId(), reason);
     }

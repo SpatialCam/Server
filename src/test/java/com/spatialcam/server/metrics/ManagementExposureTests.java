@@ -216,6 +216,61 @@ class ManagementExposureTests {
                 .as("uri labels are templates, not concrete paths").isEmpty();
     }
 
+    /**
+     * 직접 만든 지표가 실제 경로에서 올라가 긁힌다: 이벤트 수신(저장·재전송·거부), 대시보드 SSE 연결 수, 검색 결과 종류(이 시험은
+     * rag 꺼짐 → disabled), gRPC 요청 지표(Spring gRPC 관측).
+     */
+    @Test
+    void customMetricsReachTheScrape() throws Exception {
+        String camera = "cam-mc" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String secret = "c2VjcmV0LWZvci10ZXN0LTEy";
+        DeviceTestCredentials.provision(jdbc, passwordEncoder, camera, secret);
+        String before = get(management, "/actuator/prometheus", null).getBody();
+
+        EventDTO event = EventDTO.newBuilder().setEventId(camera + "-1762200000000-0").setCameraId(camera)
+                .setType(EventType.EVENT_TYPE_FALL).setTrackId(7).setWallTimeUnixMs(1_762_200_000_000L)
+                .setFall(FallData.newBuilder().setAspectBefore(2.5f).setAspectAfter(0.6f)).build();
+        var stub = EdgeEventServiceGrpc.newBlockingStub(channel).withInterceptors(DeviceTestCredentials.attach(camera, secret))
+                .withDeadlineAfter(10, TimeUnit.SECONDS);
+        stub.sendMetadata(event);
+        stub.sendMetadata(event);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> stub.sendMetadata(event.toBuilder().setEventId("").build()))
+                .isInstanceOf(io.grpc.StatusRuntimeException.class);
+
+        String token = signUpAndLogIn();
+        app.post().uri("/api/search").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "넘어진 사람")).retrieve().toBodilessEntity();
+
+        java.net.http.HttpClient sse = java.net.http.HttpClient.newHttpClient();
+        var opened = sse.sendAsync(java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + appPort + "/api/stream"))
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build(),
+                java.net.http.HttpResponse.BodyHandlers.ofInputStream());
+        try {
+            assertThat(opened.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+            String body = get(management, "/actuator/prometheus", null).getBody();
+
+            assertThat(value(body, "spatialcam_stream_connections{application=\"spatialcam-server\"}")).isGreaterThanOrEqualTo(1);
+            for (String result : List.of("stored", "duplicate", "rejected")) {
+                String series = "spatialcam_ingest_total{application=\"spatialcam-server\",kind=\"event\",result=\"" + result + "\"}";
+                assertThat(value(body, series) - value(before, series)).as(result).isEqualTo(1);
+            }
+            String disabled = "spatialcam_search_seconds_count{application=\"spatialcam-server\",outcome=\"disabled\"}";
+            // 검색 요청 하나에 검색 지표 하나(시험 HTTP 클라이언트가 503 을 다시 보낼 수 있어 요청 수와 맞춰 본다)
+            String requests = "http_server_requests_seconds_count{application=\"spatialcam-server\",error=\"none\","
+                    + "exception=\"none\",method=\"POST\",outcome=\"SERVER_ERROR\",status=\"503\",uri=\"/api/search\"}";
+            assertThat(value(body, disabled) - value(before, disabled)).isPositive()
+                    .isEqualTo(value(body, requests) - value(before, requests));
+            assertThat(body).contains("spatialcam_stream_send_queue", "spatialcam_stream_refused_total",
+                    "spatialcam_stream_dropped_total");
+        } finally {
+            if (opened.isDone() && !opened.isCompletedExceptionally()) {
+                opened.get().body().close();   // SSE 연결을 끊는다
+            } else {
+                opened.cancel(true);
+            }
+        }
+    }
+
     /** 시리즈 한 줄의 라벨 키들. */
     private static java.util.Set<String> labelKeys(String line) {
         int open = line.indexOf('{');
@@ -229,6 +284,12 @@ class ManagementExposureTests {
             keys.add(m.group(1));
         }
         return keys;
+    }
+
+    /** 긁은 본문에서 그 시리즈(이름과 라벨 그대로)의 값. 없으면 0. */
+    private static double value(String body, String series) {
+        return body.lines().filter(l -> l.startsWith(series + " ")).findFirst()
+                .map(l -> Double.parseDouble(l.substring(series.length() + 1).trim())).orElse(0.0);
     }
 
     private ResponseEntity<String> get(RestClient client, String path, String bearer) {

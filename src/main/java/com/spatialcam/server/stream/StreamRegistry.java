@@ -46,8 +46,11 @@ public class StreamRegistry {
     private final Map<Long, Set<SseEmitter>> byUser = new ConcurrentHashMap<>();
     private final AtomicInteger total = new AtomicInteger();
     private final ThreadPoolExecutor sender;
+    /** 지표: 상한으로 거절한 연결 수, 대기열이 넘쳐 버린 신호 수(누적). */
+    private final java.util.concurrent.atomic.AtomicLong refused = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong dropped = new java.util.concurrent.atomic.AtomicLong();
 
-    public StreamRegistry(StreamProperties props) {
+    public StreamRegistry(StreamProperties props, com.spatialcam.server.metrics.AppMetrics metrics) {
         this.props = props;
         AtomicInteger seq = new AtomicInteger();
         this.sender = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
@@ -57,7 +60,17 @@ public class StreamRegistry {
                     t.setDaemon(true);
                     return t;
                 },
-                (task, pool) -> log.warn("sse send queue full - dropping a signal (clients converge on reconnect)"));
+                (task, pool) -> {
+                    dropped.incrementAndGet();
+                    log.warn("sse send queue full - dropping a signal (clients converge on reconnect)");
+                });
+        // 긁을 때 읽는 값 — 메모리의 수만(사용자별 값은 내지 않는다)
+        metrics.gauge("spatialcam.stream.connections", "Open dashboard SSE connections", total::get);
+        metrics.gauge("spatialcam.stream.send.queue", "Signals waiting in the SSE send queue", () -> sender.getQueue().size());
+        metrics.counterFunction("spatialcam.stream.refused", "SSE connections refused by the per-user or total limit", refused,
+                java.util.concurrent.atomic.AtomicLong::get);
+        metrics.counterFunction("spatialcam.stream.dropped", "SSE signals dropped because the send queue was full", dropped,
+                java.util.concurrent.atomic.AtomicLong::get);
     }
 
     /**
@@ -70,6 +83,7 @@ public class StreamRegistry {
             if (mine.isEmpty()) {
                 byUser.remove(userId, mine);
             }
+            refused.incrementAndGet();
             throw new TooManyStreamsException();
         }
         SseEmitter emitter = new SseEmitter(timeout.toMillis());

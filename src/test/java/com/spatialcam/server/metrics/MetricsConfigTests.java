@@ -57,6 +57,23 @@ class MetricsConfigTests {
         assertThat(registry.get("jvm.custom").counter().getId().getTags()).hasSize(2);
     }
 
+    /** AppMetrics 의 모든 지표가 허용 목록 안에 있다(필터에 걸려 사라지지 않는다). */
+    @Test
+    void everyAppMetricPassesTheAllowlist() {
+        AppMetrics metrics = new AppMetrics(registry);
+        metrics.ingest(AppMetrics.IngestKind.CLIP, AppMetrics.IngestResult.STORED);
+        metrics.ingestBytes(AppMetrics.IngestKind.SEGMENT, 10);
+        metrics.search(AppMetrics.SearchOutcome.RESULTS, 1_000_000);
+        metrics.searchStage(AppMetrics.IngestKind.CLIP, 1_000_000);
+        metrics.interpreter(AppMetrics.IngestKind.CLIP, null);
+        metrics.indexing(AppMetrics.IndexingResult.TEXT_INDEXED);
+        assertThat(registry.getMeters()).extracting(m -> m.getId().getName()).containsExactlyInAnyOrder(
+                AppMetrics.INGEST, AppMetrics.INGEST_BYTES, AppMetrics.SEARCH, AppMetrics.SEARCH_STAGE,
+                AppMetrics.SEARCH_INTERPRETER, AppMetrics.INDEXING);
+        assertThat(registry.get(AppMetrics.INGEST).counter().getId().getTag("result")).isEqualTo("stored");
+        assertThat(registry.get(AppMetrics.SEARCH_INTERPRETER).counter().getId().getTag("reason")).isEqualTo("none");
+    }
+
     @Test
     void otherMetersAreUntouched() {
         registry.counter("spatialcam.ingest", "kind", "clip", "result", "accepted").increment();
