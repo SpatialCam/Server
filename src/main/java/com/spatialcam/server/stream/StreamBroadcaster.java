@@ -54,6 +54,8 @@ public class StreamBroadcaster {
     /** 조각 신호를 (카메라, episode) 마다 이만큼 모았다가 한 번 보낸다(밀린 조각 수백 개가 한꺼번에 와도 event.updated 는 체류당 한 번). */
     static final long SEGMENT_COALESCE_MS = 3000;
     private final java.util.Set<String> pendingSegments = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** 대표 프레임 신호의 묶음 — 조각 묶음과 키 공간을 나눈다(키 모양에 기대지 않게, 검토 S2). */
+    private final java.util.Set<String> pendingFrames = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.ScheduledExecutorService segmentTimer =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "sse-segment-coalesce");
@@ -106,19 +108,19 @@ public class StreamBroadcaster {
      */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(com.spatialcam.server.clip.StayFrameStored e) {
-        String key = "frame\n" + e.cameraId() + "\n" + e.eventId();
-        if (pendingSegments.add(key)) {
+        String key = e.cameraId() + "\n" + e.eventId();
+        if (pendingFrames.add(key)) {
             try {
                 segmentTimer.schedule(() -> flushFrame(key, e.cameraId(), e.eventId()), SEGMENT_COALESCE_MS,
                         java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (java.util.concurrent.RejectedExecutionException ex) {
-                pendingSegments.remove(key);   // 종료 중
+                pendingFrames.remove(key);   // 종료 중
             }
         }
     }
 
     private void flushFrame(String key, String cameraId, String eventId) {
-        pendingSegments.remove(key);
+        pendingFrames.remove(key);
         try {
             // 체류(type 1, episode 있음)가 아니면 없음. 이벤트 행의 카메라가 신호의 카메라와 같을 때만 — 대상은 그 카메라의 이벤트뿐
             var stay = recordings.episodesOf(List.of(eventId)).get(eventId);

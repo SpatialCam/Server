@@ -361,6 +361,24 @@ class StreamTests {
         }
     }
 
+    /** 트랜잭션 안에서 발행되고 커밋 → 커밋 뒤에 신호(AFTER_COMMIT 의 양성 쪽). */
+    @Test
+    void aCommittedFrameSignalsAfterCommit() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-tx-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = record(cameraA, cameraA + "-" + j + "-0", 1, 3, j, stay(ep, null));
+            String ended = record(cameraA, cameraA + "-" + j + "-1", 1, 3, j + 20_000, stay(ep, "LOITERING_PHASE_ENDED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            tx.executeWithoutResult(status ->
+                    publisher.publishEvent(new com.spatialcam.server.clip.StayFrameStored(started, cameraA)));
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + ended + "\"");
+        }
+    }
+
     /** 트랜잭션 안에서 발행됐는데 롤백 → 신호 없음(롤백된 클립으로 포스터 신호를 보내지 않는다). */
     @Test
     void aRolledBackFrameSignalsNothing() throws Exception {

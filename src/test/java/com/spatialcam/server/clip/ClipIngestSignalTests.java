@@ -1,6 +1,7 @@
 package com.spatialcam.server.clip;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isA;
@@ -63,11 +64,8 @@ class ClipIngestSignalTests {
     void aFailedRowSaveSendsNoSignal() {
         when(clips.upsert(any())).thenThrow(new IllegalStateException("db down"));
 
-        try {
-            ingest.commit(header(true), Path.of("unused"));
-        } catch (IllegalStateException expected) {
-            // 엣지가 재전송한다
-        }
+        assertThatThrownBy(() -> ingest.commit(header(true), Path.of("unused")))   // 엣지가 재전송한다
+                .isInstanceOf(IllegalStateException.class);
 
         verify(events, never()).publishEvent(any(Object.class));
         verify(storage).put(anyString(), any(byte[].class), anyString());   // 프레임 오브젝트는 올라갔지만 신호는 없다
