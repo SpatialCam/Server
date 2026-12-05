@@ -14,11 +14,25 @@ set -eu
 CONTAINER="${1:-spatialcam-prod-postgres-1}"
 
 # track_utility 가 off 가 아니면 여기서 멈춘다(확장·역할도 만들지 않고 비밀번호 안내도 내지 않는다)
-TU=$(docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -qtA -U spatialcam -d spatialcam -c "SHOW pg_stat_statements.track_utility" 2>/dev/null || true)
+TU=$(docker exec "$CONTAINER" psql -v ON_ERROR_STOP=1 -qtA -U spatialcam -d spatialcam -c "SHOW pg_stat_statements.track_utility" 2>/dev/null || true)
 if [ "$TU" != "off" ]; then
     echo "stop: pg_stat_statements.track_utility=${TU:-unknown} (need off)." >&2
     echo "  restart postgres with track_utility=off in compose first (dc up -d --no-deps postgres), then run this again." >&2
     echo "  if a password was already set while it was on: SELECT pg_stat_statements_reset(); then change the password." >&2
+    exit 1
+fi
+# off 이전에 남은 비밀번호 문장(재시작·재생성 뒤에도 남는다 — pg_stat_statements.save=on, pgdata). 확장이 아직 없으면(첫 실행) 0
+# 패턴은 PASSWORD 다음 따옴표 리터럴(ALTER/CREATE ROLE … PASSWORD '…') — 앱의 password_hash 컬럼·$n 매개변수 문장은 맞지 않는다
+HAS=$(docker exec "$CONTAINER" psql -v ON_ERROR_STOP=1 -qtA -U spatialcam -d spatialcam -c "SELECT to_regclass('pg_stat_statements') IS NOT NULL" 2>/dev/null || echo unknown)
+case "$HAS" in
+    f) PW=0 ;;   # 확장이 아직 없다(첫 실행) — 남은 문장도 없다. CASE 한 문장으로는 안 된다(없는 뷰는 파싱 단계에서 오류)
+    t) PW=$(docker exec "$CONTAINER" psql -v ON_ERROR_STOP=1 -qtA -U spatialcam -d spatialcam -c \
+           "SELECT count(*) FROM pg_stat_statements WHERE query ~* '\\mpassword\\M\\s*E?'''" 2>/dev/null || echo unknown) ;;
+    *) PW=unknown ;;
+esac
+if [ "$PW" != "0" ]; then
+    echo "stop: pg_stat_statements still holds ${PW} statement(s) mentioning a password (recorded before track_utility=off)." >&2
+    echo "  run: SELECT pg_stat_statements_reset();  then run this again, and set a NEW password with \\password (the old one may have been read)." >&2
     exit 1
 fi
 

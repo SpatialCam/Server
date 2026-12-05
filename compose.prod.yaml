@@ -67,6 +67,7 @@ services:
     # 컨테이너마다 고정된 cgroup 경로 /spatialcam.slice/spatialcam-<서비스>.slice/docker-<id>.scope — alloy(cAdvisor)가 docker
     # 소켓 없이 경로에서 서비스 이름을 읽는다(config.alloy containers). systemd cgroup 드라이버가 slice 를 자동으로 만든다(sudo 불필요).
     # mem_limit 등 상한은 그대로 docker-<id>.scope 에 걸린다(slice 에는 상한 없음, verify1204 실측). 바꾸면 그 서비스가 한 번 재생성된다
+    # slice 이름의 서비스 부분은 [a-z0-9]+ 만 — 하이픈이 있으면 systemd 가 중첩 slice(a.slice/a-b.slice)로 만들어 alloy keep 규칙이 버린다
     cgroup_parent: spatialcam-postgres.slice
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U spatialcam -d spatialcam"]

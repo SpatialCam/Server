@@ -410,6 +410,8 @@ Compose·Engine 확인(비재귀 bind `bind.recursive: disabled` 와 `!override`
 최소 버전은 확인하지 않았다):
 ```bash
 docker compose version; docker version --format '{{.Server.Version}}'
+docker info --format '{{.CgroupDriver}}'      # systemd — 아니면(cgroupfs) 멈춘다: 컨테이너는 뜨지만 cgroup_parent 경로가 달라
+                                              # alloy 의 keep 규칙에 안 맞아 컨테이너 지표가 조용히 사라진다(cgroupfs 는 미검증)
 dc config -q && dc -f deploy/compose.nomon.yaml config -q && echo CONFIG-OK
 dc config --services | grep -c '^alloy$'      # 0 — 프로필 없이 alloy 가 끼지 않는다
 NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9   # curl 이 들어 있는 이미 받은 이미지
@@ -434,7 +436,11 @@ server 도 env_file 로 같은 .env 를 읽지만 --no-deps 라 건드리지 않
 첫 적용(13-3 다음 — postgres 는 이미 재생성됨):
 ```bash
 dc up -d --no-deps qdrant embedding server   # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단
+dc up -d --no-deps nginx                     # cgroup_parent·conf(/actuator 404) — 443/80 수 초 중단. reload 로는 cgroup 이 안 바뀐다
 ```
+이 묶음(모니터링 첫 적용)은 cgroup_parent 로 config hash 가 바뀌어 **모든 서비스가 한 번 재생성**된다: postgres(13-3, 수 초),
+qdrant(수 초), embedding(모델 재적재 동안 검색 불가 — verify 33 s), server(8–49 s — 열린 SSE 가 있으면 graceful 대기),
+nginx(수 초), alloy(13-5 에서 처음 만든다). 하나라도 빠지면 13-5 의 CgroupParent 확인이 6 이 되지 않는다.
 매 재배포(8절의 `dc up -d server embedding` 뒤)마다 아래 확인:
 ```bash
 # 실패 두 가지 — 둘 다 13-6 의 "서버만 되돌리기"로 서비스를 먼저 살린다:
@@ -464,6 +470,8 @@ compose 의 postgres `command`(shared_preload_libraries)를 읽게 재시작한�
 dc up -d --no-deps postgres
 dc logs --since 2m server | grep -iE 'error|hikari' | tail -5     # 30 s 안에 조용해지는지
 docker exec spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -Atc 'show pg_stat_statements.track_utility'   # off — 아래 \password 가 통계에 남지 않게(먼저 확인)
+# monitoring-db.sh 는 off 가 아니거나, pg_stat_statements 에 password 문장이 이미 남아 있으면(재시작·재생성 뒤에도 남는다 — save=on)
+# 멈춘다. 남아 있으면: SELECT pg_stat_statements_reset(); 뒤 다시 실행하고 \password 로 **새** 비밀번호(옛 값은 읽혔을 수 있다)
 sh deploy/monitoring-db.sh                 # pg_stat_statements ok · monitor role: login=true pg_monitor=true
 docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '\password spatialcam_monitor'   # .env 의 MONITOR_DB_PASSWORD 와 같은 값
 ```
@@ -506,7 +514,6 @@ free -m                                    # available ≥ 1 GB 일 때만
 dcm up -d --no-deps alloy                  # 일반 `dc up -d` 로는 뜨지 않는다(profiles: monitoring)
 dcm logs --since 3m alloy | grep -E 'level=(error|warn)' | grep -v 'udev' | head   # 없어야 한다(401 이면 토큰·Username, 5xx 면 URL)
 docker exec spatialcam-prod-alloy-1 sh -c 'test -e /host/root/run/docker.sock && echo SOCK-VISIBLE || echo no-sock'   # no-sock
-docker info --format '{{.CgroupDriver}}'                          # systemd — cgroup_parent 가 /spatialcam.slice/spatialcam-<서비스>.slice 가 된다
 docker inspect -f '{{.Name}} {{.HostConfig.CgroupParent}}' $(docker ps -q) | grep -c 'spatialcam-.*\.slice'   # 6(alloy 포함)
 docker stats --no-stream spatialcam-prod-alloy-1                  # 메모리 < 384m
 ```
