@@ -226,7 +226,8 @@ public class EventFeedService {
                 loitering(r.type()) ? r.dwellSec() : null,
                 r.arrivedViaId() == null ? null : new EventResult.ArrivedVia(r.arrivedViaId(), r.arrivedViaTime()),
                 r.foldedInto(),
-                recording);
+                recording == null ? null : new EventResult.Recording(recording.hls(), recording.live(), recording.inSec(),
+                        recording.outSec(), link(recording.posterKey())));
     }
 
     private static boolean loitering(int type) {
@@ -277,18 +278,27 @@ public class EventFeedService {
      * @param arrivedVia  이 체류 시작(STARTED)으로 접힌 이동 멈춤(Transit SETTLED, {@link EventFolds}) — 없으면 null
      * @param foldedInto  이 이동 멈춤을 접은 체류 시작의 id — 없으면 null. 피드·사람별 목록에는 접힌 항목이 없으므로 단건 조회·검색
      *                    결과에서만 값이 있다
-     * @param recording   체류 전체 영상(연속 녹화 조각) — LOITERING 이고 재생할 조각이 있을 때만, 아니면 null
+     * @param recording   체류 전체 영상(연속 녹화 조각) — LOITERING 이고 재생할 조각이 있을 때만, 아니면 null. posterUrl = 같은 체류
+     *                    STARTED 의 클립 대표 프레임 링크(clip.keyframeUrl 과 같은 규칙) — STARTED·ENDED 카드가 같은 값
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, int classId,
                               Instant occurredAt, String description, String localId, String personName, Clip clip,
                               String snapshotUrl, boolean unread, List<Companion> companions, String phase,
-                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto,
-                              com.spatialcam.server.recording.RecordingService.Recording recording) {
+                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto, Recording recording) {
 
         /** 체류 단계·머문 시간만 바꾼 사본(검색이 episode 의 최신 값으로 맞출 때). */
         public EventResult withStay(String phase, Double dwellSec) {
             return new EventResult(eventId, cameraId, type, typeCode, classId, occurredAt, description, localId,
                     personName, clip, snapshotUrl, unread, companions, phase, dwellSec, arrivedVia, foldedInto, recording);
+        }
+
+        /**
+         * 체류 전체 영상 재생 정보 + 포스터 링크.
+         *
+         * @param posterUrl 같은 체류 STARTED 이벤트의 클립 대표 프레임(시간 제한 링크, clip.keyframeUrl 과 같은 규칙). STARTED 가 없거나
+         *                  대표 프레임이 없거나 서명 실패면 null
+         */
+        public record Recording(String hls, boolean live, double inSec, Double outSec, String posterUrl) {
         }
 
         /** 접힌 이동 멈춤 이벤트 — 화면의 "이동 후" 표시·그 이벤트 열기용. */

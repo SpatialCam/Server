@@ -61,6 +61,13 @@ public interface RecordingStore {
     record CameraEpisode(String cameraId, String episodeId) {
     }
 
+    /**
+     * episode → 그 체류 STARTED 이벤트의 자기 클립 대표 프레임 key(체류 영상의 포스터, 12-05 사용자 결정 — "자리 떠남" 카드 썸네일).
+     * STARTED 가 여럿이면 가장 이른 것 중 대표 프레임이 있는 것. 클립 행의 카메라 = 이벤트 카메라일 때만({@code ClipLinks} 와 같은
+     * 심층 방어). 없는 episode 는 빠진다.
+     */
+    Map<String, String> startedKeyframes(String cameraId, Collection<String> episodeIds);
+
     /** 그 카메라에서 이 episode 들에 속한 이벤트 id(조각 도착 → event.updated 신호 대상). */
     List<String> eventsOf(String cameraId, Collection<String> episodeIds);
 }

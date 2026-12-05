@@ -72,7 +72,8 @@ public class EventController {
      * @param foldedInto 이 항목이 접힌 SETTLED 면 그것을 접은 STARTED 의 eventId(단건 조회·검색에서만 보인다), 아니면 null
      * @param recording  체류 전체 영상(LOITERING 이고 연속 녹화 조각이 있을 때만, 아니면 null): {hls, live, inSec, outSec}.
      *                   hls = 같은 출처 재생 목록(쿠키 인증, hls.js), inSec/outSec = 그 목록 시간축의 체류 시작·끝(초),
-     *                   live(녹화 중)면 outSec null. 조각이 도착하면 event.updated
+     *                   live(녹화 중)면 outSec null, posterUrl = 같은 체류 STARTED 의 대표 프레임 링크(없으면 null).
+     *                   조각이 도착하면 event.updated
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, int classId, Instant occurredAt,
                             String description, String localId, String personName, ClipView clip, String snapshotUrl,
@@ -92,12 +93,17 @@ public class EventController {
                     e.arrivedVia() == null ? null : new ArrivedViaView(e.arrivedVia().eventId(), e.arrivedVia().occurredAt()),
                     e.foldedInto(),
                     e.recording() == null ? null : new RecordingView(e.recording().hls(), e.recording().live(),
-                            e.recording().inSec(), e.recording().outSec()));
+                            e.recording().inSec(), e.recording().outSec(), e.recording().posterUrl()));
         }
     }
 
-    /** 체류 전체 영상 재생 정보. */
-    public record RecordingView(String hls, boolean live, double inSec, Double outSec) {
+    /**
+     * 체류 전체 영상 재생 정보.
+     *
+     * @param posterUrl 같은 체류 STARTED 이벤트의 클립 대표 프레임 링크(clip.keyframeUrl 과 같은 시간 제한 링크) — "자리 떠남"(ENDED)
+     *                  카드처럼 자기 클립이 없는 항목의 썸네일·플레이어 포스터용(12-05 사용자 결정). 없으면 null. 필드 추가만
+     */
+    public record RecordingView(String hls, boolean live, double inSec, Double outSec, String posterUrl) {
     }
 
     /** 접힌 이동 멈춤 이벤트(TRANSIT SETTLED). */

@@ -37,8 +37,9 @@ public class RecordingService {
      * @param live    아직 녹화 중(재생 목록에 ENDLIST 없음)
      * @param inSec   재생 목록 시간축에서 체류 창의 시작(초)
      * @param outSec  창의 끝(초) — live 면 null
+     * @param posterKey 같은 체류 STARTED 의 클립 대표 프레임 key(링크는 피드가 만든다), 없으면 null
      */
-    public record Recording(String hls, boolean live, double inSec, Double outSec) {
+    public record Recording(String hls, boolean live, double inSec, Double outSec, String posterKey) {
     }
 
     /** 이벤트마다(LOITERING 이고 재생할 조각이 있는 것만). 한 페이지를 카메라별 몇 번의 조회로. */
@@ -60,10 +61,13 @@ public class RecordingService {
                     computed.put(ep, p);
                 }
             });
+            // 재생할 것이 있는 체류만 포스터를 찾는다 — 카메라당 한 번(피드 50건에 N+1 없음)
+            Map<String, String> posters = computed.isEmpty() ? Map.of() : store.startedKeyframes(camera, computed.keySet());
             for (Map.Entry<String, RecordingStore.CameraEpisode> e : list) {
                 Playback p = computed.get(e.getValue().episodeId());
                 if (p != null) {
-                    out.put(e.getKey(), new Recording(hlsPath(e.getKey()), p.live(), p.inSec(), p.outSec()));
+                    out.put(e.getKey(), new Recording(hlsPath(e.getKey()), p.live(), p.inSec(), p.outSec(),
+                            posters.get(e.getValue().episodeId())));
                 }
             }
         });

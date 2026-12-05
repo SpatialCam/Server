@@ -120,6 +120,29 @@ public class JdbcRecordingStore implements RecordingStore {
     }
 
     @Override
+    public Map<String, String> startedKeyframes(String cameraId, Collection<String> episodeIds) {
+        Map<String, String> out = new HashMap<>();
+        if (episodeIds.isEmpty()) {
+            return out;
+        }
+        // STARTED = ENDED 가 아닌 체류 이벤트(TIMES_CTE 의 started_ms 와 같은 판정 — UNSPECIFIED·모르는 값은 STARTED)
+        jdbc.sql("""
+                        select distinct on (e.payload ->> 'episode_id') e.payload ->> 'episode_id' as episode_id, c.keyframe_key
+                        from events e
+                        join clips c on c.event_id = e.event_id and c.camera_id = e.camera_id
+                        where e.camera_id = :camera and e.type = 1 and e.payload ->> 'episode_id' in (:episodes)
+                          and coalesce(e.payload ->> 'phase', '') not in ('LOITERING_PHASE_ENDED', '2')
+                          and c.keyframe_key is not null
+                        order by e.payload ->> 'episode_id', e.wall_time, e.event_id
+                        """)
+                .param("camera", cameraId).param("episodes", episodeIds)
+                .query(rs -> {
+                    out.put(rs.getString("episode_id"), rs.getString("keyframe_key"));
+                });
+        return out;
+    }
+
+    @Override
     public java.util.Optional<CameraEpisode> ownedEpisode(long ownerId, String eventId) {
         return jdbc.sql("""
                         select e.camera_id, e.payload ->> 'episode_id' as episode_id from events e
