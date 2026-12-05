@@ -50,9 +50,20 @@ prometheus.exporter.postgres "db" {
   }
 }
 
+// exporter 의 targets 에는 job 라벨(integrations/postgres·unix·cadvisor)이 이미 들어 있어 prometheus.scrape 의 job_name 이
+// 덮어쓰지 못한다(verify1204 리허설 실측 — up{job=~"spatialcam-.*"} 에 다섯 중 둘만 보였다). 그래서 exporter 셋은 여기서 job 을
+// 바꾼다. 수집 대상·나머지 라벨은 그대로이고, 뒤의 relabel(server_labels·containers·guard)은 job 값을 보지 않는다.
+discovery.relabel "postgres_job" {
+  targets = prometheus.exporter.postgres.db.targets
+  rule {
+    target_label = "job"
+    replacement  = "spatialcam-postgres"
+  }
+}
+
 prometheus.scrape "postgres" {
   job_name        = "spatialcam-postgres"
-  targets         = prometheus.exporter.postgres.db.targets
+  targets         = discovery.relabel.postgres_job.output
   scrape_interval = "60s"
   forward_to      = [prometheus.relabel.guard.receiver]
 }
@@ -91,9 +102,18 @@ prometheus.exporter.unix "host" {
   }
 }
 
+// job 라벨 — 위 postgres_job 과 같은 이유
+discovery.relabel "host_job" {
+  targets = prometheus.exporter.unix.host.targets
+  rule {
+    target_label = "job"
+    replacement  = "spatialcam-host"
+  }
+}
+
 prometheus.scrape "host" {
   job_name        = "spatialcam-host"
-  targets         = prometheus.exporter.unix.host.targets
+  targets         = discovery.relabel.host_job.output
   scrape_interval = "60s"
   forward_to      = [prometheus.relabel.guard.receiver]
 }
@@ -109,9 +129,18 @@ prometheus.exporter.cadvisor "containers" {
   enabled_metrics             = ["cpu", "memory", "oom_event"]
 }
 
+// job 라벨 — 위 postgres_job 과 같은 이유
+discovery.relabel "containers_job" {
+  targets = prometheus.exporter.cadvisor.containers.targets
+  rule {
+    target_label = "job"
+    replacement  = "spatialcam-containers"
+  }
+}
+
 prometheus.scrape "containers" {
   job_name        = "spatialcam-containers"
-  targets         = prometheus.exporter.cadvisor.containers.targets
+  targets         = discovery.relabel.containers_job.output
   scrape_interval = "60s"
   forward_to      = [prometheus.relabel.containers.receiver]
 }

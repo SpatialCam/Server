@@ -447,7 +447,8 @@ dc up -d --no-deps qdrant embedding server   # qdrant 는 읽기 전용 키를 �
 #  (b) 컨테이너는 떴는데 앱이 8081 bind 실패: 로그에 BindException·"Address not available"
 dc logs --since 3m server | grep -E 'Started ServerApplication|BindException|Address not available' | tail -3
 for c in server postgres qdrant alloy; do docker inspect spatialcam-prod-$c-1 --format "$c {{with index .NetworkSettings.Networks \"spatialcam-prod_mon-net\"}}{{.IPAddress}}{{end}}" 2>/dev/null; done
-# server 192.168.230.2 · postgres·qdrant 192.168.230.8–14 · alloy 192.168.230.3 (만들기 전이면 빠짐)
+# server 192.168.230.2 · alloy 192.168.230.3 (만들기 전이면 빠짐) · postgres·qdrant 는 192.168.230.8–14 안이면 된다 — 동적 배정이라
+# docker 재시작·재생성 때 둘이 서로 바뀔 수 있다(VM 실측 .8↔.9). 고정 주소 .2·.3 과 겹치지만 않으면 정상
 ss -ltnp | grep -c ':8081 '     # 0 — 호스트에 8081 이 없다
 curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/health       # 404 (nginx)
 curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/prometheus   # 404
@@ -481,13 +482,16 @@ docker inspect spatialcam-prod-alloy-1 --format '{{json .HostConfig.Mounts}}' | 
 NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
 docker run --rm --network spatialcam-prod_mon-egress --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/ ; echo "exit=$?"   # 000, exit 28(막힘)
 docker run --rm --network spatialcam-prod_app-net    --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/   # 401(IMDSv2 — 닿음, server 영향 없음)
-sudo iptables -t raw -L PREROUTING -v -n | grep 169.254.169.254   # 패킷 수가 위 시험만큼 늘었는지
+sudo iptables -t raw -L PREROUTING -v -n | grep 169.254.169.254   # 패킷 수가 위 mon-egress 시험만큼 늘었는지(VM 실측: curl -m 3 한 번에 +3)
 ```
 적용 뒤 서버의 S3 접근이 그대로인지 7절 smoke check(클립 1건 업로드 → 대시보드 재생)로 실측한다.
-**재부팅·docker 재시작 뒤마다**(alloy 는 restart: unless-stopped 라 다시 뜬다):
+**재부팅·docker 재시작 뒤마다**(alloy 는 restart: unless-stopped 라 한 번이라도 시작했으면 다시 뜬다. `--no-start` 로 만들기만 한 alloy 는
+뜨지 않는다 — VM 실측):
 ```bash
 systemctl is-active imds-block                                     # active
 sudo iptables -t raw -S PREROUTING | grep -c 169.254.169.254       # 1 (0 이면 docker stop spatialcam-prod-alloy-1 → sudo systemctl restart imds-block)
+for c in server postgres qdrant alloy; do docker inspect spatialcam-prod-$c-1 --format "$c {{with index .NetworkSettings.Networks \"spatialcam-prod_mon-net\"}}{{.IPAddress}}{{end}}" 2>/dev/null; done
+# server .2 · alloy .3 · postgres·qdrant 는 .8–.14 안(서로 바뀌어도 정상 — 13-2 와 같은 판정)
 ```
 
 **13-5. alloy 기동**
@@ -502,6 +506,10 @@ docker stats --no-stream spatialcam-prod-alloy-1                  # 메모리 < 
 Grafana Cloud → Explore: `up{job=~"spatialcam-.*"}` 다섯 job(server·postgres·qdrant·host·containers) 모두 1,
 `count({__name__=~".+"})`(활성 시리즈)가 계획 수치 안인지(monitoring_plan_V21.md), `count({__name__=~"spatialcam_.*"})`,
 검색 한 번 뒤 `spatialcam_search_seconds_count`. 무료 한도가 빠듯하면 config.alloy 의 "검색 구간 히스토그램 버킷" rule 주석을 풀고 `dcm restart alloy`.
+alloy 로그에 "statistics indicate some data was not written" 이 매분 나는지도 본다 — 리허설의 Prometheus 3.8 수신기에서는 났지만 데이터는
+빠짐없이 들어갔다(응답 헤더 집계 차이로 판단). Grafana Cloud 에서 나면 Explore 의 job 별 시리즈 수를 대조표와 맞춰 본다.
+대시보드: Grafana → Dashboards → New → Import → `deploy/monitoring/grafana-dashboard.json`, 데이터 소스(변수 ds)는 그 스택의 Prometheus.
+지표 이름은 리허설 수신기에서 대조했다(트래픽이 있어야 생기는 수신·gRPC·인덱싱 지표는 첫 업로드 뒤에 채워진다).
 
 **13-6. 되돌리기** (모니터링만 따로 뺄 수 있다 — 서버·데이터에는 영향 없음)
 ```bash
