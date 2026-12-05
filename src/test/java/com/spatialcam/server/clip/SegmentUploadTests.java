@@ -22,6 +22,9 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -153,6 +156,42 @@ class SegmentUploadTests {
         assertThat(objectBytes("segments/cam-test/" + mp4Run + "/0.m4s")).isEqualTo(data);
         assertThat(jdbc.sql("select init_size from recording_segments where run_id = ?").param(mp4Run)
                 .query(Integer.class).single()).isEqualTo(800);
+    }
+
+    /**
+     * 사용자 결정 12-05(빈 곳 1 = 로그만): fMP4 배치가 segment_init_size 와 어긋나도 수신·저장은 그대로이고 WARN 한 줄만 남는다.
+     * 맞는 조각(ftyp … moof)과 TS 조각에는 그 WARN 이 없다. 로그에는 box 이름만 — 파일 바이트는 나가지 않는다.
+     */
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void fmp4LayoutMismatchIsLoggedButStillStored(CapturedOutput output) throws Exception {
+        byte[] zeros = new byte[3000];
+        String bad = runId() + "-r7";
+        upload(segment(bad, 4, zeros.length).setContentType("video/mp4").setSegmentInitSize(800).build(), zeros, zeros.length);
+        assertThat(objectBytes("segments/cam-test/" + bad + "/4.m4s")).isEqualTo(zeros);
+        assertThat(output.getOut()).contains("fMP4 segment layout mismatch (camera=cam-test, run=" + bad
+                + ", index=4): expected ftyp at 0, got no box type — stored anyway");
+
+        byte[] good = new byte[3000];
+        box(good, 0, 24, "ftyp");
+        box(good, 24, 800 - 24, "moov");
+        box(good, 800, 3000 - 800, "moof");
+        String fine = runId() + "-r8";
+        upload(segment(fine, 0, good.length).setContentType("video/mp4").setSegmentInitSize(800).build(), good, good.length);
+        String ts = runId() + "-r9";
+        upload(segment(ts, 0, zeros.length).build(), zeros, zeros.length);
+        assertThat(jdbc.sql("select count(*) from recording_segments where run_id in (?, ?)").params(fine, ts)
+                .query(Integer.class).single()).isEqualTo(2);
+        assertThat(output.getOut()).doesNotContain("run=" + fine + ",").doesNotContain("run=" + ts + ",");
+    }
+
+    private static void box(byte[] file, int at, int size, String type) {
+        file[at] = (byte) (size >>> 24);
+        file[at + 1] = (byte) (size >>> 16);
+        file[at + 2] = (byte) (size >>> 8);
+        file[at + 3] = (byte) size;
+        byte[] t = type.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        System.arraycopy(t, 0, file, at + 4, 4);
     }
 
     /** INVALID_ARGUMENT 목록(proto 주석) — 무엇도 저장되지 않는다. */

@@ -1,6 +1,10 @@
 package com.spatialcam.server.clip;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -115,11 +119,67 @@ public class SegmentIngest {
         };
     }
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SegmentIngest.class);
+
+    /** init 뒤 첫 box 로 받아들이는 것 — 실제 엣지(3a3f902)는 styp 없이 moof 로 시작한다(12-05 실수신). */
+    static final Set<String> BODY_BOXES = Set.of("moof", "styp");
+
+    /**
+     * fMP4 조각의 가벼운 형식 확인(사용자 결정 12-05: 로그만 — 거부하지 않고, 스키마도 바꾸지 않는다). 재생 목록의 EXT-X-MAP·BYTERANGE 는
+     * segment_init_size 를 그대로 믿으므로, 그 값이 실제 파일과 어긋나면 수신은 성공해도 재생만 깨진다 — 그것을 서버 로그에서 찾을 수
+     * 있게 한다. 확인: 0 위치 box = ftyp, segment_init_size 위치 box = moof 또는 styp. 파일 앞 8 바이트와 init 위치 8 바이트만 읽는다.
+     *
+     * @return 어긋남 설명(기대·실제 box 이름만 — 파일 바이트는 넣지 않는다), 맞으면 empty
+     */
+    static Optional<String> fmp4Mismatch(Path file, long initSize) {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
+            String head = boxType(ch, 0);
+            if (!"ftyp".equals(head)) {
+                return Optional.of("expected ftyp at 0, got " + describe(head));
+            }
+            if (initSize + 8 > ch.size()) {
+                return Optional.of("segment_init_size " + initSize + " leaves no box header before end (" + ch.size() + " bytes)");
+            }
+            String body = boxType(ch, initSize);
+            if (!BODY_BOXES.contains(body)) {
+                return Optional.of("expected moof or styp at segment_init_size " + initSize + ", got " + describe(body));
+            }
+            return Optional.empty();
+        } catch (IOException e) {
+            return Optional.of("could not read staged segment: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** box 헤더(크기 4 + 종류 4)의 종류 4 바이트, 8 바이트를 못 읽으면 null. */
+    private static String boxType(FileChannel ch, long at) throws IOException {
+        ByteBuffer b = ByteBuffer.allocate(8);
+        while (b.hasRemaining()) {
+            if (ch.read(b, at + b.position()) < 0) {
+                return null;
+            }
+        }
+        return new String(b.array(), 4, 4, java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    /** 로그에 쓸 box 이름 — 영문·숫자 4 글자(box 종류 모양)일 때만 그대로, 아니면 바이트를 내지 않고 "no box type". */
+    private static String describe(String type) {
+        if (type == null) {
+            return "end of file";
+        }
+        return type.chars().allMatch(c -> (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                ? "'" + type + "'" : "no box type";
+    }
+
     /**
      * @param header 검증을 통과한 조각 헤더(total_bytes = 파일 크기 확인됨)
      * @return true = 최초 수신, false = 재전송
      */
     public boolean commit(ClipHeader header, Path staged) {
+        if (FMP4.equals(header.getContentType())) {
+            fmp4Mismatch(staged, Integer.toUnsignedLong(header.getSegmentInitSize())).ifPresent(why -> log.warn(
+                    "fMP4 segment layout mismatch (camera={}, run={}, index={}): {} — stored anyway, playback may break",
+                    header.getCameraId(), header.getRecordingRunId(), header.getSegmentIndex(), why));
+        }
         String contentType = header.getContentType().isBlank() ? "application/octet-stream" : header.getContentType();
         String objectKey = "segments/" + header.getCameraId().replace('/', '_') + "/" + header.getRecordingRunId() + "/"
                 + header.getSegmentIndex() + extensionOf(contentType);
@@ -140,8 +200,7 @@ public class SegmentIngest {
             try {
                 events.publishEvent(new SegmentStored(header.getCameraId(), episodes));
             } catch (RuntimeException e) {
-                org.slf4j.LoggerFactory.getLogger(SegmentIngest.class)
-                        .warn("segment signal failed (camera={}): {}", header.getCameraId(), e.getClass().getSimpleName());
+                log.warn("segment signal failed (camera={}): {}", header.getCameraId(), e.getClass().getSimpleName());
             }
         }
         return first;
