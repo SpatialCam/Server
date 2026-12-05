@@ -53,6 +53,9 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
 	// JWT: Spring Security 의 resource server 지원(Nimbus) — 서명·검증을 직접 구현하지 않는다
 	implementation 'org.springframework.boot:spring-boot-starter-security-oauth2-resource-server'
+	// 지표(Grafana Cloud 수집용): 별도 management 포트(8081, 공개 안 함)에 health·prometheus 만 연다 — MetricsConfig·application.properties
+	implementation 'org.springframework.boot:spring-boot-starter-actuator'
+	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 
 	testImplementation 'org.springframework.boot:spring-boot-starter-flyway-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-grpc-server-test'

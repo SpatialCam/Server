@@ -1,0 +1,223 @@
+package com.spatialcam.server.metrics;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.client.RestClient;
+
+import com.spatialcam.edge.event.v1.EdgeEventServiceGrpc;
+import com.spatialcam.edge.event.v1.EventDTO;
+import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.edge.event.v1.FallData;
+import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.device.DeviceTestCredentials;
+
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+
+/**
+ * 지표·health 의 노출 범위와 라벨 규칙(MetricsConfig).
+ *
+ * <p>앱 보안 체인의 마지막 규칙이 permitAll(대시보드 정적 파일)이라, actuator 가 앱 포트에 매핑되면 nginx location / 를 타고 공개된다.
+ * 그래서 (a) 앱 포트에는 actuator 가 없고 (b) management 포트에만 있으며 (c) 실제 요청을 흘린 뒤의 지표 본문에 그 요청의
+ * id·사용자 이름·검색어가 없다는 것을 실제 Tomcat·Netty·Postgres 로 확인한다. 앱 포트와 gRPC 포트는 서로 다른 고정 포트가 아니라
+ * 테스트마다 비어 있는 포트 — management 포트도 RANDOM_PORT 가 0 으로 바꿔 준다(local.management.port).
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY=",
+        // 운영 jar 처럼 정적 대시보드(index.html)가 있는 상태 — 시험 클래스패스에는 dist 가 없으므로 이 시험만 대역을 둔다
+        "spring.web.resources.static-locations=classpath:/metrics-static/"
+})
+@Import(TestcontainersConfiguration.class)
+class ManagementExposureTests {
+
+    private static final int GRPC_PORT = freePort();
+    static final String PASSWORD = "quiet-metric-harbor";
+
+    @DynamicPropertySource
+    static void grpcPort(DynamicPropertyRegistry registry) {
+        registry.add("spring.grpc.server.port", () -> GRPC_PORT);
+    }
+
+    @Value("${local.server.port}")
+    int appPort;
+
+    @Value("${local.management.port}")
+    int managementPort;
+
+    @Value("${management.server.address}")
+    String managementAddress;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    PasswordEncoder passwordEncoder;
+
+    RestClient app;
+    RestClient management;
+    ManagedChannel channel;
+
+    @BeforeEach
+    void setUp() {
+        app = client(appPort);
+        management = client(managementPort);
+        channel = ManagedChannelBuilder.forAddress("127.0.0.1", GRPC_PORT).usePlaintext().build();
+    }
+
+    @AfterEach
+    void tearDown() throws InterruptedException {
+        channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    /** 기본 bind 는 loopback — 운영 compose 만 MANAGEMENT_ADDRESS=0.0.0.0(publish 없음). */
+    @Test
+    void managementBindsToLoopbackByDefault() {
+        assertThat(managementAddress).isEqualTo("127.0.0.1");
+        assertThat(managementPort).isNotEqualTo(appPort).isNotEqualTo(GRPC_PORT);
+    }
+
+    /**
+     * (a) 앱 포트: actuator 경로는 지표도 health 도 아니다. 정적 대시보드가 있는 상태에서도 그 index.html 로 새지 않고 404
+     * (모르는 경로를 index.html 로 돌려주는 SPA fallback 이 없다). 인증된 요청이어도 같다(permitAll 이 아니라 매핑 자체가 없다).
+     */
+    @Test
+    void theAppPortHasNoActuator() {
+        ResponseEntity<String> dashboard = get(app, "/", null);
+        assertThat(dashboard.getStatusCode().value()).as("static dashboard is served").isEqualTo(200);
+        assertThat(dashboard.getBody()).contains("dashboard-stub");
+
+        String token = signUpAndLogIn();
+        for (String path : List.of("/actuator", "/actuator/", "/actuator/prometheus", "/actuator/health",
+                "/actuator/metrics", "/actuator/env", "/actuator/heapdump", "/prometheus", "/health")) {
+            for (String bearer : new String[] {null, token}) {
+                ResponseEntity<String> res = get(app, path, bearer);
+                assertThat(res.getStatusCode().value()).as("app %s (auth=%s)", path, bearer != null).isEqualTo(404);
+                assertThat(String.valueOf(res.getBody())).as(path)
+                        .doesNotContain("jvm_", "# TYPE", "\"status\":\"UP\"", "<html");
+            }
+        }
+    }
+
+    /** (b) management 포트: health·prometheus 만. health 는 상태만(구성 요소·상세 없음), 나머지 actuator 는 없다. */
+    @Test
+    void theManagementPortServesOnlyHealthAndPrometheus() {
+        ResponseEntity<String> metrics = get(management, "/actuator/prometheus", null);
+        assertThat(metrics.getStatusCode().value()).isEqualTo(200);
+        assertThat(metrics.getHeaders().getContentType().toString()).startsWith("text/plain");
+        assertThat(metrics.getBody()).contains("jvm_memory_used_bytes", "hikaricp_connections",
+                "application=\"spatialcam-server\"");
+
+        ResponseEntity<String> health = get(management, "/actuator/health", null);
+        assertThat(health.getStatusCode().value()).isEqualTo(200);
+        assertThat(health.getBody()).isEqualTo("{\"status\":\"UP\"}");
+
+        for (String path : List.of("/actuator", "/actuator/metrics", "/actuator/env", "/actuator/beans",
+                "/actuator/heapdump", "/actuator/threaddump", "/actuator/loggers", "/actuator/configprops",
+                "/actuator/mappings", "/")) {
+            assertThat(get(management, path, null).getStatusCode().value()).as("management %s", path).isEqualTo(404);
+        }
+
+        // 앱 보안 체인이 management 자식 컨텍스트에도 걸린다(그래서 /actuator/** 는 마지막 규칙 permitAll 로 열린다 — 막는 것은 네트워크).
+        // 앱 API 는 이 포트에 없다: 토큰 없이는 체인이 401, 토큰이 있으면 매핑이 없어 404.
+        assertThat(get(management, "/api/events", null).getStatusCode().value()).isEqualTo(401);
+        assertThat(get(management, "/api/events", signUpAndLogIn()).getStatusCode().value()).isEqualTo(404);
+    }
+
+    /**
+     * (c) 실제 요청(REST 의 id 경로·검색어 본문·쿼리 문자열·매핑 없는 경로, gRPC 수신)을 흘린 뒤 긁은 본문에 그 값들이 없다.
+     * HTTP 지표의 uri 는 템플릿이다.
+     */
+    @Test
+    void scrapedMetricsCarryNoIdsNamesOrQueries() {
+        String marker = UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String camera = "cam-mx" + marker;
+        String secret = "c2VjcmV0LWZvci10ZXN0LTEy";
+        DeviceTestCredentials.provision(jdbc, passwordEncoder, camera, secret);
+        String eventId = camera + "-1762200000000-0";
+        String episode = "ep-mx" + marker;
+        String query = "qry" + marker;
+        String username = "u" + marker;
+        String token = signUp(username);
+
+        assertThat(EdgeEventServiceGrpc.newBlockingStub(channel).withInterceptors(DeviceTestCredentials.attach(camera, secret))
+                .withDeadlineAfter(10, TimeUnit.SECONDS)
+                .sendMetadata(EventDTO.newBuilder().setEventId(eventId).setCameraId(camera)
+                        .setType(EventType.EVENT_TYPE_FALL).setTrackId(7).setWallTimeUnixMs(1_762_200_000_000L)
+                        .setFall(FallData.newBuilder().setAspectBefore(2.5f).setAspectAfter(0.6f)).build())
+                .getAccepted()).isTrue();
+
+        get(app, "/api/events/" + eventId, token);
+        get(app, "/api/events/" + eventId + "/hls/index.m3u8", token);
+        get(app, "/api/events/" + eventId + "/hls/seg/" + episode + "/0.m4s", token);
+        get(app, "/api/events?cameraId=" + camera + "&q=" + query, token);
+        get(app, "/api/unknowns/" + eventId + "/frame", token);
+        get(app, "/zz-" + marker + "/" + eventId, null);
+        app.post().uri("/api/search").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("query", query)).retrieve().toEntity(String.class);
+
+        String body = get(management, "/actuator/prometheus", null).getBody();
+        assertThat(body).contains("http_server_requests_seconds_count")
+                .contains("uri=\"/api/events/{eventId}\"")
+                .contains("uri=\"/api/events/{eventId}/hls/index.m3u8\"");
+        assertThat(body).doesNotContain(marker, camera, eventId, episode, query, username);
+        assertThat(body.lines().filter(l -> l.contains("uri=\"")).filter(l -> l.matches(".*uri=\"[^\"{]*[0-9a-f]{10}.*")))
+                .as("uri labels are templates, not concrete paths").isEmpty();
+    }
+
+    private ResponseEntity<String> get(RestClient client, String path, String bearer) {
+        RestClient.RequestHeadersSpec<?> spec = client.get().uri(path);
+        if (bearer != null) {
+            spec = spec.header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer);
+        }
+        return spec.retrieve().toEntity(String.class);
+    }
+
+    private String signUpAndLogIn() {
+        return signUp("u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+    }
+
+    private String signUp(String name) {
+        assertThat(app.post().uri("/api/auth/signup").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", name, "password", PASSWORD, "privacyConsent", true))
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(201);
+        ResponseEntity<Map> res = app.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", name, "password", PASSWORD)).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        return (String) res.getBody().get("access_token");
+    }
+
+    private static RestClient client(int port) {
+        return RestClient.builder().baseUrl("http://127.0.0.1:" + port)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
+    }
+
+    private static int freePort() {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
