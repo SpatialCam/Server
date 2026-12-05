@@ -361,6 +361,117 @@ class StreamTests {
         }
     }
 
+    // ------------------------------------------------ 체류 이벤트 행 도착 → 같은 체류의 다른 카드 (StayEventRecorded, 검토 S1)
+
+    /** 엣지 수신 경로 그대로 체류 이벤트를 보낸다. */
+    private String sendStay(String camera, String id, com.spatialcam.edge.event.v1.LoiteringPhase phase, String ep,
+                            long wallMs, long startMs) {
+        com.spatialcam.edge.event.v1.LoiteringData.Builder l = com.spatialcam.edge.event.v1.LoiteringData.newBuilder()
+                .setPhase(phase).setEpisodeId(ep).setDwellSec((wallMs - startMs) / 1000f);
+        l.setEpisodeStartWallMs(startMs);
+        DeviceTestCredentials.runAs(camera, () -> grpc.sendMetadata(EventDTO.newBuilder().setEventId(id).setCameraId(camera)
+                .setType(EventType.EVENT_TYPE_LOITERING).setWallTimeUnixMs(wallMs).setLoitering(l).build(),
+                new NoopObserver()));
+        return id;
+    }
+
+    /**
+     * STARTED 행이 (클립·ENDED 보다) 늦게 도착 → ENDED 카드에 event.updated(이미 와 있던 STARTED 클립의 포스터를 받게). STARTED 자신은
+     * event.created 만. 같은 episode_id 를 쓰는 bob 의 카메라로는 가지 않는다.
+     */
+    @Test
+    void aLateStartedRowRefreshesTheEndedCardOnlyOnThatCamera() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-row-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String ended = record(cameraA, cameraA + "-" + j + "-1", 1, 3, j, stay(ep, "LOITERING_PHASE_ENDED"));
+            record(cameraB, cameraB + "-" + j + "-0", 1, 4, j, stay(ep, "LOITERING_PHASE_ENDED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            b.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            String started = sendStay(cameraA, cameraA + "-" + j + "-0",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, ep, j - 20_000, j - 20_500);
+
+            String[] created = a.nextEvent(ARRIVES);
+            assertThat(created).isNotNull();
+            assertThat(created[0]).isEqualTo(StreamBroadcaster.EVENT_CREATED);
+            assertThat(created[1]).contains(started);
+            String[] updated = a.nextEvent(ARRIVES);
+            assertThat(updated).isNotNull();
+            assertThat(updated[0]).isEqualTo(StreamBroadcaster.EVENT_UPDATED);
+            assertThat(updated[1]).contains("\"eventId\":\"" + ended + "\"").doesNotContain(started);
+            assertThat(a.nextEvent(AFTER_COALESCE)).isNull();
+            assertThat(b.nextEvent(SILENCE)).isNull();
+        }
+    }
+
+    /** ENDED 행 도착 → STARTED 카드에 event.updated, 그 응답의 recording 은 live 에서 끝남(outSec 있음)으로 바뀌어 있다. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void anEndedRowRefreshesTheStartedCardIntoAFinishedRecording() throws Exception {
+        long now = System.currentTimeMillis();
+        String ep = "ep-end-" + UUID.randomUUID();
+        String run = cameraA + "-" + now + "-r1";
+        jdbc.sql("""
+                        insert into recording_segments (camera_id, run_id, segment_index, start_wall_ms, end_wall_ms,
+                                                        segment_end, content_type, total_bytes, object_key)
+                        values (?, ?, 0, ?, ?, 1, 'video/mp2t', 1000, ?)
+                        """).params(cameraA, run, now - 30_000, now - 2_000, "segments/" + cameraA + "/" + run + "/0.ts").update();
+        jdbc.sql("insert into segment_episodes (camera_id, episode_id, run_id, segment_index) values (?, ?, ?, 0)")
+                .params(cameraA, ep, run).update();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = sendStay(cameraA, cameraA + "-" + now + "-0",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, ep, now - 25_000, now - 25_500);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).contains(started);
+            assertThat(a.nextEvent(AFTER_COALESCE)).as("no sibling yet").isNull();
+            Map<String, Object> before = (Map<String, Object>) one(started).get("recording");
+            assertThat(before).containsEntry("live", true).containsEntry("outSec", null);
+
+            String ended = sendStay(cameraA, cameraA + "-" + now + "-1",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_ENDED, ep, now - 10_000, now - 25_500);
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).contains(ended);
+            String[] updated = a.nextEvent(ARRIVES);
+            assertThat(updated).isNotNull();
+            assertThat(updated[0]).isEqualTo(StreamBroadcaster.EVENT_UPDATED);
+            assertThat(updated[1]).contains("\"eventId\":\"" + started + "\"");
+            Map<String, Object> after = (Map<String, Object>) one(started).get("recording");
+            assertThat(after).containsEntry("live", false);
+            assertThat(((Number) after.get("outSec")).doubleValue()).isPositive();
+        }
+    }
+
+    /** 체류가 아닌 이벤트·episode 없는 체류 → event.created 만, 추가 신호 없음. 롤백된 발행 → 신호 없음. */
+    @Test
+    void nonStaysAndRolledBackStayRowsSignalNothingMore() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-quiet-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String sibling = record(cameraA, cameraA + "-" + j + "-9", 1, 3, j, stay(ep, null));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            seedFall(cameraA);
+            DeviceTestCredentials.runAs(cameraA, () -> grpc.sendMetadata(EventDTO.newBuilder().setEventId(cameraA + "-" + j + "-8")
+                    .setCameraId(cameraA).setType(EventType.EVENT_TYPE_LOITERING).setWallTimeUnixMs(j).build(), new NoopObserver()));
+            tx.executeWithoutResult(status -> {
+                publisher.publishEvent(new com.spatialcam.server.event.StayEventRecorded(cameraA + "-" + j + "-7", cameraA, ep));
+                status.setRollbackOnly();
+            });
+
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).isNotNull();
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).isNotNull();
+            assertThat(a.nextEvent(AFTER_COALESCE)).as("nothing for %s", sibling).isNull();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> one(String eventId) {
+        ResponseEntity<Map> res = http.get().uri("/api/events/" + eventId)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).retrieve().toEntity(Map.class);
+        assertThat(res.getStatusCode().value()).as("event %s", res.getBody()).isEqualTo(200);
+        return res.getBody();
+    }
+
     /** 트랜잭션 안에서 발행되고 커밋 → 커밋 뒤에 신호(AFTER_COMMIT 의 양성 쪽). */
     @Test
     void aCommittedFrameSignalsAfterCommit() throws Exception {

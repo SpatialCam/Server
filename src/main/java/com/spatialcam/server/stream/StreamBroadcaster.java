@@ -56,6 +56,8 @@ public class StreamBroadcaster {
     private final java.util.Set<String> pendingSegments = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** 대표 프레임 신호의 묶음 — 조각 묶음과 키 공간을 나눈다(키 모양에 기대지 않게, 검토 S2). */
     private final java.util.Set<String> pendingFrames = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** 체류 이벤트 도착의 묶음 — (카메라, episode) → 그 묶음에 도착한 이벤트 id(이미 event.created 를 받았으니 제외). */
+    private final java.util.Map<String, java.util.Set<String>> pendingStays = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ScheduledExecutorService segmentTimer =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "sse-segment-coalesce");
@@ -135,6 +137,50 @@ public class StreamBroadcaster {
             }
         } catch (RuntimeException ex) {
             log.warn("sse stay frame signal for camera={} dropped: {}", cameraId, ex.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 체류 이벤트 행 도착 → 같은 (카메라, episode) 의 다른 이벤트에 event.updated(검토 S1): 늦게 온 STARTED 행 → ENDED 카드의 포스터,
+     * ENDED 행 → STARTED 카드의 끝난 recording. 커밋 뒤에만, 수신 경로에서는 예약만 하고 {@link #SEGMENT_COALESCE_MS} 동안 한 번으로
+     * 모은다(밀린 backlog 가 한 체류의 이벤트를 몰아 보내도 체류당 한 번). 묶음에 도착한 이벤트들은 event.created 를 받았으므로 뺀다.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(com.spatialcam.server.event.StayEventRecorded e) {
+        String key = e.cameraId() + "\n" + e.episodeId();
+        boolean[] fresh = {false};
+        pendingStays.compute(key, (k, arrived) -> {
+            if (arrived == null) {
+                fresh[0] = true;
+                arrived = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            }
+            arrived.add(e.eventId());
+            return arrived;
+        });
+        if (fresh[0]) {
+            try {
+                segmentTimer.schedule(() -> flushStay(key, e.cameraId(), e.episodeId()), SEGMENT_COALESCE_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException ex) {
+                pendingStays.remove(key);   // 종료 중
+            }
+        }
+    }
+
+    private void flushStay(String key, String cameraId, String episode) {
+        java.util.Set<String> arrived = pendingStays.remove(key);   // 먼저 뗀다: 조회 중에 온 이벤트는 다음 묶음으로
+        if (arrived == null) {
+            return;
+        }
+        try {
+            List<Named> signals = recordings.eventsOf(cameraId, List.of(episode)).stream()
+                    .filter(id -> !arrived.contains(id))
+                    .map(id -> new Named(EVENT_UPDATED, new EventUpdatedSignal(id, cameraId))).toList();
+            if (!signals.isEmpty()) {
+                toOwnerOf(cameraId, signals.toArray(Named[]::new));
+            }
+        } catch (RuntimeException ex) {
+            log.warn("sse stay signal for camera={} dropped: {}", cameraId, ex.getClass().getSimpleName());
         }
     }
 
