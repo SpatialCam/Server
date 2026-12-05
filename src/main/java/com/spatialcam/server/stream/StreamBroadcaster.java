@@ -99,6 +99,43 @@ public class StreamBroadcaster {
         }
     }
 
+    /**
+     * 대표 프레임 있는 클립 저장 → 그 이벤트가 체류면 같은 (카메라, episode) 의 다른 이벤트에 event.updated(포스터가 생겼다 — 늦게 온
+     * STARTED 클립). 커밋 뒤에만(롤백된 클립은 신호 없음; 트랜잭션 밖 auto-commit 저장은 바로). 조각 신호처럼 수신 경로에서는 예약만
+     * 하고, 같은 (카메라, 이벤트) 의 재전송은 {@link #SEGMENT_COALESCE_MS} 동안 한 번으로 모은다. 체류 판정·조회는 타이머 스레드에서.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(com.spatialcam.server.clip.StayFrameStored e) {
+        String key = "frame\n" + e.cameraId() + "\n" + e.eventId();
+        if (pendingSegments.add(key)) {
+            try {
+                segmentTimer.schedule(() -> flushFrame(key, e.cameraId(), e.eventId()), SEGMENT_COALESCE_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException ex) {
+                pendingSegments.remove(key);   // 종료 중
+            }
+        }
+    }
+
+    private void flushFrame(String key, String cameraId, String eventId) {
+        pendingSegments.remove(key);
+        try {
+            // 체류(type 1, episode 있음)가 아니면 없음. 이벤트 행의 카메라가 신호의 카메라와 같을 때만 — 대상은 그 카메라의 이벤트뿐
+            var stay = recordings.episodesOf(List.of(eventId)).get(eventId);
+            if (stay == null || !stay.cameraId().equals(cameraId)) {
+                return;
+            }
+            List<Named> signals = recordings.eventsOf(cameraId, List.of(stay.episodeId())).stream()
+                    .filter(id -> !id.equals(eventId))   // 자기 자신은 ClipStored 가 이미 알렸다
+                    .map(id -> new Named(EVENT_UPDATED, new EventUpdatedSignal(id, cameraId))).toList();
+            if (!signals.isEmpty()) {
+                toOwnerOf(cameraId, signals.toArray(Named[]::new));
+            }
+        } catch (RuntimeException ex) {
+            log.warn("sse stay frame signal for camera={} dropped: {}", cameraId, ex.getClass().getSimpleName());
+        }
+    }
+
     /** 클라이언트에게 보내는 내용 — 식별자만 (내용은 REST 로 다시 받는다). */
     public record UnknownSignal(String eventId, String cameraId) {
     }

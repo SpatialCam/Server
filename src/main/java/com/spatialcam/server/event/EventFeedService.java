@@ -92,8 +92,9 @@ public class EventFeedService {
                 : store.companions(ownerId, rows.stream().map(EventFeedStore.FeedRow::eventId).toList());
         Map<String, String> descriptions = descriptions(rows);
         Map<String, com.spatialcam.server.recording.RecordingService.Recording> recording = recordings(rows);
+        java.util.function.Function<String, String> link = pageLinks();
         return rows.stream().map(r -> toResult(r, companions.getOrDefault(r.eventId(), List.of()),
-                descriptions.get(r.eventId()), recording.get(r.eventId()))).toList();
+                descriptions.get(r.eventId()), recording.get(r.eventId()), link)).toList();
     }
 
     /**
@@ -112,9 +113,10 @@ public class EventFeedService {
                 : store.companions(ownerId, rows.keySet());
         Map<String, String> descriptions = descriptions(rows.values());
         Map<String, com.spatialcam.server.recording.RecordingService.Recording> recording = recordings(rows.values());
+        java.util.function.Function<String, String> link = pageLinks();
         return eventIds.stream().filter(rows::containsKey).distinct()
                 .map(id -> toResult(rows.get(id), companions.getOrDefault(id, List.of()), descriptions.get(id),
-                        recording.get(id))).toList();
+                        recording.get(id), link)).toList();
     }
 
     /**
@@ -213,13 +215,14 @@ public class EventFeedService {
     }
 
     private EventResult toResult(EventFeedStore.FeedRow r, List<EventFeedStore.CompanionRow> companions,
-                                 String description, com.spatialcam.server.recording.RecordingService.Recording recording) {
+                                 String description, com.spatialcam.server.recording.RecordingService.Recording recording,
+                                 java.util.function.Function<String, String> link) {
         EventResult.Clip clip = r.clipKey() == null ? null : new EventResult.Clip(
-                link(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(), link(r.keyframeKey()),
+                link.apply(r.clipKey()), r.clipContentType(), r.clipStartTime(), r.clipEventTime(), link.apply(r.keyframeKey()),
                 playStart.seconds(r.type(), r.phase(), r.occurredAt(), r.clipStartTime(), r.clipEndTime()));
         return new EventResult(r.eventId(), r.cameraId(), typeName(r.type()), r.type(), r.classId(), r.occurredAt(),
                 description, r.localId(), r.personName(), clip,
-                link(r.snapshotKey()), r.unread(),
+                link.apply(r.snapshotKey()), r.unread(),
                 companions.stream().map(c -> new EventResult.Companion(c.classId(), c.localId(), c.profileId(),
                         c.personName())).toList(),
                 loitering(r.type()) ? com.spatialcam.server.search.JdbcRenderInputStore.phase(r.phase()).name() : null,
@@ -227,11 +230,21 @@ public class EventFeedService {
                 r.arrivedViaId() == null ? null : new EventResult.ArrivedVia(r.arrivedViaId(), r.arrivedViaTime()),
                 r.foldedInto(),
                 recording == null ? null : new EventResult.Recording(recording.hls(), recording.live(), recording.inSec(),
-                        recording.outSec(), link(recording.posterKey())));
+                        recording.outSec(), link.apply(recording.posterKey())));
     }
 
     private static boolean loitering(int type) {
         return type == EventType.EVENT_TYPE_LOITERING.getNumber();
+    }
+
+    /**
+     * 한 응답(페이지) 안에서 같은 key 는 한 번만 서명한다 — 체류 포스터는 STARTED 의 clip.keyframeUrl·STARTED poster·ENDED poster 로
+     * 같은 key 가 세 번 나오는데, 매번 서명하면 URL 이 달라 브라우저가 같은 사진을 따로 받는다. 서명 실패(null)는 기억하지 않는다.
+     * 요청마다 새로 만든다(링크 수명 10분 — 페이지를 넘어 재사용하지 않는다).
+     */
+    private java.util.function.Function<String, String> pageLinks() {
+        Map<String, String> signed = new java.util.HashMap<>();
+        return key -> key == null ? null : signed.computeIfAbsent(key, this::link);
     }
 
     /**

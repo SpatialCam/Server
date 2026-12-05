@@ -65,6 +65,9 @@ public interface RecordingStore {
      * episode → 그 체류 STARTED 이벤트의 자기 클립 대표 프레임 key(체류 영상의 포스터, 12-05 사용자 결정 — "자리 떠남" 카드 썸네일).
      * STARTED 가 여럿이면 가장 이른 것 중 대표 프레임이 있는 것. 클립 행의 카메라 = 이벤트 카메라일 때만({@code ClipLinks} 와 같은
      * 심층 방어). 없는 episode 는 빠진다.
+     *
+     * <p>한계(12-05 사용자 결정 — 문서화): STARTED 가 병합 클립의 extra 이벤트(clip_event_links)로만 클립을 가지면 포스터는 null 이다
+     * (자기 클립 행만 본다). STARTED 클립이 늦게 오면 StayFrameStored 신호로 같은 체류 카드가 다시 받는다.
      */
     Map<String, String> startedKeyframes(String cameraId, Collection<String> episodeIds);
 

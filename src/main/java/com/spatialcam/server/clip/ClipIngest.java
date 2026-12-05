@@ -83,6 +83,11 @@ public class ClipIngest {
         for (String linked : extraEventIds(header)) {
             signal(linked, header.getCameraId());
         }
+        // 대표 프레임이 생겼다 → 같은 체류의 다른 카드(포스터)도 알린다. 체류인지는 받는 쪽이 수신 경로 밖에서 본다.
+        // 병합 클립의 extra 이벤트는 포스터 대상이 아니다(포스터는 STARTED 이벤트 자기 클립만 — 문서화된 한계)
+        if (keyframeKey != null) {
+            publishSafely(new StayFrameStored(eventId, cameraId), eventId);
+        }
         return first;
     }
 
@@ -101,8 +106,12 @@ public class ClipIngest {
     }
 
     private void signal(String eventId, String cameraId) {
+        publishSafely(new ClipStored(eventId, cameraId), eventId);
+    }
+
+    private void publishSafely(Object event, String eventId) {
         try {
-            events.publishEvent(new ClipStored(eventId, cameraId));
+            events.publishEvent(event);
         } catch (RuntimeException e) {
             log.warn("clip change signal failed (event_id={}): {}", eventId, e.toString());
         }

@@ -287,13 +287,98 @@ class StreamTests {
     }
 
     private String record(String id, int type, int track, long judgedMs, String payload) {
+        return record(cameraA, id, type, track, judgedMs, payload);
+    }
+
+    private String record(String camera, String id, int type, int track, long judgedMs, String payload) {
         tx.executeWithoutResult(s -> {
-            assertThat(events.saveIfAbsent(new com.spatialcam.server.event.EventRecord(id, cameraA, type, track, 0, null,
+            assertThat(events.saveIfAbsent(new com.spatialcam.server.event.EventRecord(id, camera, type, track, 0, null,
                     null, null, null, null, false, payload, java.time.Instant.ofEpochMilli(judgedMs - 1000), new byte[] {1},
                     List.of(), List.of(), judgedMs))).isTrue();
-            publisher.publishEvent(new com.spatialcam.server.event.EventRecorded(id, cameraA, type));
+            publisher.publishEvent(new com.spatialcam.server.event.EventRecorded(id, camera, type));
         });
         return id;
+    }
+
+    // ------------------------------------------------ 늦게 온 STARTED 클립 → 같은 체류 카드의 포스터 (StayFrameStored, 12-05)
+
+    /** 묶음 지연(3 s)을 넘겨 기다려야 "안 온다" 를 말할 수 있다. */
+    static final Duration AFTER_COALESCE = Duration.ofMillis(StreamBroadcaster.SEGMENT_COALESCE_MS + 1500);
+
+    private static String stay(String ep, String phase) {
+        return "{\"episode_id\":\"" + ep + "\"" + (phase == null ? "" : ",\"phase\":\"" + phase + "\"") + "}";
+    }
+
+    /**
+     * STARTED 클립(대표 프레임)이 ENDED 뒤에 도착 → ENDED 카드에 event.updated(포스터가 생겼다). 재전송이 몰려도 묶음 하나에 한 번.
+     * 다른 계정(bob)의 카메라가 같은 episode_id 문자열을 써도 그쪽으로는 가지 않는다.
+     */
+    @Test
+    void aLateStartedFrameSignalsTheEndedCardOnceAndOnlyOnThatCamera() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-late-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String started = record(cameraA, cameraA + "-" + j + "-0", 1, 3, j, stay(ep, "LOITERING_PHASE_STARTED"));
+            String ended = record(cameraA, cameraA + "-" + j + "-1", 1, 3, j + 20_000, stay(ep, "LOITERING_PHASE_ENDED"));
+            String bobs = record(cameraB, cameraB + "-" + j + "-0", 1, 4, j, stay(ep, "LOITERING_PHASE_ENDED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            b.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            for (int i = 0; i < 5; i++) {   // 같은 클립 재전송 폭주
+                publisher.publishEvent(new com.spatialcam.server.clip.StayFrameStored(started, cameraA));
+            }
+
+            String[] first = a.nextEvent(ARRIVES);
+            assertThat(first).isNotNull();
+            assertThat(first[0]).isEqualTo(StreamBroadcaster.EVENT_UPDATED);
+            assertThat(first[1]).contains("\"eventId\":\"" + ended + "\"").doesNotContain(started);
+            assertThat(a.nextEvent(AFTER_COALESCE)).as("one signal for the burst").isNull();
+            assertThat(b.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).as("bob's %s", bobs).isNull();
+        }
+    }
+
+    /** 체류가 아닌 이벤트의 클립, 또는 이벤트의 카메라와 다른 카메라 이름으로 온 신호 → 추가 신호 없음. */
+    @Test
+    void framesOfNonStaysOrForeignCamerasSignalNothingMore() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-none-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice); SseTestClient b = SseTestClient.open(port, bob)) {
+            String fall = record(cameraA, cameraA + "-" + j + "-0", 2, 3, j, null);
+            String started = record(cameraA, cameraA + "-" + j + "-1", 1, 4, j, stay(ep, null));
+            record(cameraA, cameraA + "-" + j + "-2", 1, 4, j + 10_000, stay(ep, "LOITERING_PHASE_ENDED"));
+            record(cameraB, cameraB + "-" + j + "-0", 1, 5, j, stay(ep, null));
+            for (int i = 0; i < 3; i++) {
+                a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            }
+            b.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            publisher.publishEvent(new com.spatialcam.server.clip.StayFrameStored(fall, cameraA));
+            publisher.publishEvent(new com.spatialcam.server.clip.StayFrameStored(started, cameraB));   // 행의 카메라 ≠ 신호의 카메라
+
+            assertThat(a.nextEvent(AFTER_COALESCE)).isNull();
+            assertThat(b.nextEvent(SILENCE)).isNull();
+        }
+    }
+
+    /** 트랜잭션 안에서 발행됐는데 롤백 → 신호 없음(롤백된 클립으로 포스터 신호를 보내지 않는다). */
+    @Test
+    void aRolledBackFrameSignalsNothing() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-rb-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = record(cameraA, cameraA + "-" + j + "-0", 1, 3, j, stay(ep, null));
+            record(cameraA, cameraA + "-" + j + "-1", 1, 3, j + 20_000, stay(ep, "LOITERING_PHASE_ENDED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            tx.executeWithoutResult(status -> {
+                publisher.publishEvent(new com.spatialcam.server.clip.StayFrameStored(started, cameraA));
+                status.setRollbackOnly();
+            });
+
+            assertThat(a.nextEvent(AFTER_COALESCE)).isNull();
+        }
     }
 
     @Test
