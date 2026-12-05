@@ -93,6 +93,28 @@ class ClipUploadMetricsTests {
         assertThat(registry.find("spatialcam.ingest").counters()).hasSize(1);
     }
 
+    /** 지표 기록이 던져도(레지스트리 고장) 저장된 클립은 ack 를 받는다 — 커밋 뒤에 실패 응답이 가면 엣지가 저장된 클립을 버린다. */
+    @Test
+    void aBrokenRegistryDoesNotTurnAStoredClipIntoAFailure() {
+        SimpleMeterRegistry broken = new SimpleMeterRegistry();
+        broken.config().meterFilter(new io.micrometer.core.instrument.config.MeterFilter() {
+            @Override
+            public io.micrometer.core.instrument.Meter.Id map(io.micrometer.core.instrument.Meter.Id id) {
+                throw new IllegalStateException("registry broken");
+            }
+        });
+        when(clips.commit(any(), any())).thenReturn(true);
+        Recorder response = new Recorder();
+        ClipUploadObserver observer = new ClipUploadObserver(clips, segments, staging, 1 << 20, response, new AppMetrics(broken));
+        DeviceTestCredentials.runAs(CAMERA, () -> {
+            observer.onNext(ClipChunk.newBuilder().setHeader(clip(10)).build());
+            observer.onNext(ClipChunk.newBuilder().setData(ByteString.copyFrom(new byte[10])).build());
+            observer.onCompleted();
+        });
+        assertThat(response.acks).isEqualTo(1);
+        assertThat(response.error).isNull();
+    }
+
     private void upload(ClipHeader header, int bytes) {
         Recorder response = new Recorder();
         ClipUploadObserver observer = new ClipUploadObserver(clips, segments, staging, 1 << 20, response, metrics);
@@ -122,12 +144,17 @@ class ClipUploadMetricsTests {
     }
 
     private static final class Recorder implements StreamObserver<Ack> {
+        int acks;
+        Throwable error;
+
         @Override
         public void onNext(Ack value) {
+            acks++;
         }
 
         @Override
         public void onError(Throwable t) {
+            error = t;
         }
 
         @Override

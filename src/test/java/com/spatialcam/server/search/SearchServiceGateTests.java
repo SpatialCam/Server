@@ -192,6 +192,31 @@ class SearchServiceGateTests {
         registry.getMeters().forEach(m -> assertThat(m.getId().getTags()).noneMatch(t -> t.getValue().contains(QUERY)));
     }
 
+    /** 지표 기록이 던져도 검색 결과·원래 예외가 그대로다(finally 의 기록이 덮지 않는다). */
+    @Test
+    void aBrokenRegistryChangesNoSearchResult() {
+        AtomicInteger n = new AtomicInteger();
+        ScriptedEmbedder embedder = new ScriptedEmbedder(() -> {
+            if (n.incrementAndGet() == 1) {
+                throw new RagDependencyException("embedding", "embed-text", 503);
+            }
+            return new float[4];
+        });
+        SearchService service = service(embedder, new RagProperties.Query(1, Duration.ZERO));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry broken = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        broken.config().meterFilter(new io.micrometer.core.instrument.config.MeterFilter() {
+            @Override
+            public io.micrometer.core.instrument.Meter.Id map(io.micrometer.core.instrument.Meter.Id id) {
+                throw new IllegalStateException("registry broken");
+            }
+        });
+        service.metrics(new com.spatialcam.server.metrics.AppMetrics(broken));
+
+        assertThatThrownBy(() -> service.search(1, QUERY, null)).isInstanceOfSatisfying(SearchUnavailableException.class,
+                e -> assertThat(e.kind()).isEqualTo(SearchUnavailableException.Kind.UNAVAILABLE));
+        assertThat(service.search(1, QUERY, null).noMatch()).isTrue();
+    }
+
     @Test
     void theClipPoolHasOneThreadPerSlot() {
         SearchService service = new SearchService(new RuleBasedQueryInterpreter(new QueryParser()), mock(SearchStore.class),

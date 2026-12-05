@@ -22,7 +22,8 @@ import org.springframework.context.annotation.Configuration;
  *   <li>{@link #FORBIDDEN_TAGS} 는 어느 지표에 붙어도 내보내기 전에 떼어 낸다(이름이 정확히 같을 때). 내장 지표가 쓰는 name·id·uri·path
  *       는 넣지 않는다.</li>
  *   <li>이 서버가 만드는 {@code spatialcam.*} 지표는 <b>허용 목록</b>: 태그 키가 {@link #APP_TAG_KEYS} 밖이면 지표째 버린다. 값은
- *       {@link AppMetrics} 가 enum 상수로만 받는다(요청에서 온 문자열 금지).</li>
+ *       {@link AppMetrics} 가 enum 상수로만 받는다(요청에서 온 문자열 금지). 주의: 금지 이름 태그는 이 판정 전에(map 단계) 떼어지므로,
+ *       금지 이름만 덧붙은 지표는 버려지지 않고 그 태그 없이 통과한다(값은 나가지 않지만 다른 값끼리 합산된다).</li>
  * </ol>
  */
 @Configuration(proxyBeanMethods = false)

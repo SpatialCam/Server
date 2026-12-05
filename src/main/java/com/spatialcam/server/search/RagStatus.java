@@ -19,7 +19,6 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class RagStatus {
 
-    /** 순서가 지표 값이다(spatialcam.rag.state = ordinal, IndexingWorker) — 새 상태는 끝에 더한다. */
     public enum State { STARTING, READY, INDEXING_STOPPED }
 
     private final AtomicReference<State> state = new AtomicReference<>(State.STARTING);

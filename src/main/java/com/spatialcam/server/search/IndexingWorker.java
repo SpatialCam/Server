@@ -162,11 +162,11 @@ public class IndexingWorker implements SmartLifecycle {
     private int clipDim;
     /** 지표(인덱싱 결과 수). Spring 밖(단위 테스트)에서는 기록하지 않는다. */
     private com.spatialcam.server.metrics.AppMetrics metrics = com.spatialcam.server.metrics.AppMetrics.NOOP;
-    /** 지난 sweep 이 가져온 할 일 수(배치 상한까지) — 지표용. 0 이면 밀린 일이 없다. */
+    /** 지난 sweep 이 가져온 할 일 수(배치 상한까지) — 지표용. 0 이면 밀린 일이 없다. due 조회가 성공했을 때만 갱신한다(실패하면 직전 값). */
     private volatile int lastDue;
 
     /**
-     * 지표 연결: 결과 카운터, 지난 sweep 의 할 일 수, 인덱서 상태(0 STARTING · 1 READY · 2 INDEXING_STOPPED — enum 순서).
+     * 지표 연결: 결과 카운터, 지난 sweep 의 할 일 수, 인덱서 상태(0 STARTING · 1 READY · 2 INDEXING_STOPPED — {@link #stateValue}).
      * 게이지는 메모리 값만 읽는다(긁을 때 DB 를 조회하지 않음).
      */
     @Autowired(required = false)
@@ -178,7 +178,7 @@ public class IndexingWorker implements SmartLifecycle {
         metrics.gauge("spatialcam.rag.indexing.due", "Tasks the last indexing sweep picked up (up to the batch size)",
                 () -> lastDue);
         metrics.gauge("spatialcam.rag.state", "Indexer state: 0 starting, 1 ready, 2 indexing stopped",
-                () -> status.state().ordinal());
+                () -> stateValue(status.state()));
     }
 
     /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시해야 한다(없으면 rag.enabled=true 기동이 "No default constructor" 로 실패). */
@@ -201,6 +201,15 @@ public class IndexingWorker implements SmartLifecycle {
         this.properties = properties;
         this.status = status;
         this.clock = clock;
+    }
+
+    /** 지표 값(대시보드 쿼리가 이 숫자를 쓴다 — enum 순서가 아니라 여기서 고정). 새 상태는 새 숫자. */
+    static int stateValue(RagStatus.State state) {
+        return switch (state) {
+            case STARTING -> 0;
+            case READY -> 1;
+            case INDEXING_STOPPED -> 2;
+        };
     }
 
     // ---------------------------------------------------------------- 깨우기·수명

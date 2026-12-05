@@ -15,6 +15,9 @@ import org.springframework.core.env.ConfigurableEnvironment;
  * <p>규칙: management 포트가 없음(빈 값 포함) → 거부. 앱 포트와 같은 양수 → 거부. {@code -1}(management 끔) 허용.
  * 둘 다 {@code 0}(시험의 무작위 포트 — 서로 다른 포트가 된다) 허용.
  *
+ * <p>한계: server.port 와만 비교한다. HTTP_PORT·MANAGEMENT_PORT 를 서로 바꿔 넣는 실수(앱이 8081, actuator 가 8080)는 잡지 못한다 —
+ * 그때 바깥 방어는 nginx 의 /actuator 404 다. management 주소(MANAGEMENT_ADDRESS)도 검사하지 않는다(0.0.0.0 금지는 compose 와 리뷰가 지킨다).
+ *
  * <p>컨텍스트를 만들기 전(EnvironmentPostProcessor)에 본다 — 웹 서버가 한 번이라도 열리기 전에 멈춘다.
  * 등록: META-INF/spring.factories.
  */

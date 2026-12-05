@@ -14,6 +14,8 @@ import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
 
 import org.springframework.stereotype.Component;
 
+import lombok.extern.slf4j.Slf4j;
+
 /**
  * 이 서버가 직접 만드는 지표(검색 단계·수신·SSE·인덱싱). 이름은 모두 {@code spatialcam.} 으로 시작한다.
  *
@@ -21,7 +23,11 @@ import org.springframework.stereotype.Component;
  * 문자열(카메라·이벤트 id, 검색어, 사용자 이름)이 태그가 될 길이 없다. 값은 소문자 상수 이름(STORED → stored).
  *
  * <p>업무 코드에서는 이 클래스만 부른다. 테스트·Spring 밖에서 만든 객체는 {@link #NOOP}(아무 데도 기록하지 않음)을 쓴다.
+ *
+ * <p><b>기록 실패는 업무를 막지 않는다</b>: 모든 public 메서드는 지표 쪽 예외를 여기서 삼키고 로그만 남긴다(처음 한 번 WARN, 이후 DEBUG).
+ * 부르는 곳이 커밋 뒤·ack 앞(클립 수신)이나 finally(검색)라, 던지면 저장된 클립에 실패 응답이 가거나 검색 결과·원래 예외가 덮인다.
  */
+@Slf4j
 @Component
 public class AppMetrics {
 
@@ -31,6 +37,10 @@ public class AppMetrics {
     /**
      * 수신 결과. STORED = 새로 저장, DUPLICATE = 재전송(이미 있음, ack), REJECTED = 거부(형식·권한 — 엣지 dead-letter),
      * FAILED = 서버 쪽 일시·결정적 실패(UNAVAILABLE·UNKNOWN), ABORTED = 클라이언트가 스트림을 끊음.
+     *
+     * <p>REJECTED 는 gRPC 상태 INVALID_ARGUMENT·PERMISSION_DENIED·UNAUTHENTICATED 전부(이벤트·클립·조각 같은 정의).
+     * {@code kind=event,result=failed} 는 나오지 않는다 — 이벤트 저장 중 서버 쪽 예외는 전역 gRPC 처리로 가므로
+     * {@code grpc_server_seconds_count{grpc_status_code=…}} 로 본다. ABORTED 도 스트림(클립·조각)에만 있다.
      */
     public enum IngestResult { STORED, DUPLICATE, REJECTED, FAILED, ABORTED }
 
@@ -51,48 +61,73 @@ public class AppMetrics {
     static final String INDEXING = "spatialcam.rag.indexing";
 
     private final MeterRegistry registry;
+    private final java.util.concurrent.atomic.AtomicBoolean warned = new java.util.concurrent.atomic.AtomicBoolean();
 
     public AppMetrics(MeterRegistry registry) {
         this.registry = registry;
     }
 
     public void ingest(IngestKind kind, IngestResult result) {
-        Counter.builder(INGEST).description("Edge uploads by kind and result")
-                .tag("kind", tag(kind)).tag("result", tag(result)).register(registry).increment();
+        try {
+            Counter.builder(INGEST).description("Edge uploads by kind and result")
+                    .tag("kind", tag(kind)).tag("result", tag(result)).register(registry).increment();
+        } catch (RuntimeException e) {
+            failed(INGEST, e);
+        }
     }
 
-    /** 저장된 업로드의 크기(클립·조각). */
+    /** 받아들인 업로드의 크기(클립·조각 — 새로 저장과 재전송 모두. 재전송도 바이트를 받았다). */
     public void ingestBytes(IngestKind kind, long bytes) {
-        DistributionSummary.builder(INGEST_BYTES).description("Stored upload sizes").baseUnit("bytes")
-                .tag("kind", tag(kind)).register(registry).record(bytes);
+        try {
+            DistributionSummary.builder(INGEST_BYTES).description("Accepted upload sizes (stored or retransmitted)").baseUnit("bytes")
+                    .tag("kind", tag(kind)).register(registry).record(bytes);
+        } catch (RuntimeException e) {
+            failed(INGEST_BYTES, e);
+        }
     }
 
     /** 검색 한 번 전체(검증부터 응답 항목까지). 백분위 계산용 히스토그램을 함께 낸다(시리즈 수: 결과 종류 × 버킷). */
     public void search(SearchOutcome outcome, long nanos) {
-        Timer.builder(SEARCH).description("Search requests end to end")
-                .tag("outcome", tag(outcome))
-                .publishPercentileHistogram().minimumExpectedValue(Duration.ofMillis(1)).maximumExpectedValue(Duration.ofSeconds(10))
-                .register(registry).record(nanos, TimeUnit.NANOSECONDS);
+        try {
+            Timer.builder(SEARCH).description("Search requests end to end")
+                    .tag("outcome", tag(outcome))
+                    .publishPercentileHistogram().minimumExpectedValue(Duration.ofMillis(1)).maximumExpectedValue(Duration.ofSeconds(10))
+                    .register(registry).record(nanos, TimeUnit.NANOSECONDS);
+        } catch (RuntimeException e) {
+            failed(SEARCH, e);
+        }
     }
 
     /** 검색 구간 하나(SearchService.Stage). 성공한 검색의 구간만 기록한다. */
     public void searchStage(Enum<?> stage, long nanos) {
-        Timer.builder(SEARCH_STAGE).description("Time spent in each search stage")
-                .tag("stage", tag(stage))
-                .publishPercentileHistogram().minimumExpectedValue(Duration.ofMillis(1)).maximumExpectedValue(Duration.ofSeconds(10))
-                .register(registry).record(nanos, TimeUnit.NANOSECONDS);
+        try {
+            Timer.builder(SEARCH_STAGE).description("Time spent in each search stage")
+                    .tag("stage", tag(stage))
+                    .publishPercentileHistogram().minimumExpectedValue(Duration.ofMillis(1)).maximumExpectedValue(Duration.ofSeconds(10))
+                    .register(registry).record(nanos, TimeUnit.NANOSECONDS);
+        } catch (RuntimeException e) {
+            failed(SEARCH_STAGE, e);
+        }
     }
 
     /** 검색어 해석기(rule·llm·fallback)와 fallback 사유. 사유가 없으면 "none". */
     public void interpreter(Enum<?> source, Enum<?> fallbackReason) {
-        Counter.builder(SEARCH_INTERPRETER).description("Search query interpretations by source")
-                .tag("source", tag(source)).tag("reason", fallbackReason == null ? "none" : tag(fallbackReason))
-                .register(registry).increment();
+        try {
+            Counter.builder(SEARCH_INTERPRETER).description("Search query interpretations by source")
+                    .tag("source", tag(source)).tag("reason", fallbackReason == null ? "none" : tag(fallbackReason))
+                    .register(registry).increment();
+        } catch (RuntimeException e) {
+            failed(SEARCH_INTERPRETER, e);
+        }
     }
 
     public void indexing(IndexingResult result) {
-        Counter.builder(INDEXING).description("Indexing ledger updates by result")
-                .tag("result", tag(result)).register(registry).increment();
+        try {
+            Counter.builder(INDEXING).description("Indexing ledger updates by result")
+                    .tag("result", tag(result)).register(registry).increment();
+        } catch (RuntimeException e) {
+            failed(INDEXING, e);
+        }
     }
 
     /**
@@ -101,8 +136,12 @@ public class AppMetrics {
      * @param value 긁을 때마다 불린다 — 가볍고 예외 없는 읽기만(메모리의 카운터·크기). DB 조회 금지.
      */
     public void gauge(String name, String description, Supplier<Number> value) {
-        // strongReference: 람다는 다른 곳에서 참조하지 않으므로 약한 참조면 GC 뒤 NaN 이 된다
-        Gauge.builder(name, value).strongReference(true).description(description).register(registry);
+        try {
+            // strongReference: 람다는 다른 곳에서 참조하지 않으므로 약한 참조면 GC 뒤 NaN 이 된다
+            Gauge.builder(name, value).strongReference(true).description(description).register(registry);
+        } catch (RuntimeException e) {
+            failed(name, e);
+        }
     }
 
     /**
@@ -111,7 +150,20 @@ public class AppMetrics {
      * @param owner 값을 가진 오래 사는 객체(빈의 필드 등) — Micrometer 는 약한 참조로 잡으므로 람다가 아니라 그 객체를 넘긴다
      */
     public <T> void counterFunction(String name, String description, T owner, java.util.function.ToDoubleFunction<T> value) {
-        io.micrometer.core.instrument.FunctionCounter.builder(name, owner, value).description(description).register(registry);
+        try {
+            io.micrometer.core.instrument.FunctionCounter.builder(name, owner, value).description(description).register(registry);
+        } catch (RuntimeException e) {
+            failed(name, e);
+        }
+    }
+
+    /** 지표 쪽 실패 — 업무로 넘기지 않는다. 같은 원인이 반복돼 로그가 넘치지 않게 처음 한 번만 WARN. */
+    private void failed(String meter, RuntimeException e) {
+        if (warned.compareAndSet(false, true)) {
+            log.warn("metric {} could not be recorded (further failures at DEBUG): {}", meter, e.toString());
+        } else {
+            log.debug("metric {} could not be recorded: {}", meter, e.toString());
+        }
     }
 
     private static String tag(Enum<?> value) {

@@ -249,10 +249,10 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
     }
 
     private void fail(Status status) {
-        // 형식·권한 거부(엣지 dead-letter)와 서버 쪽 실패(UNAVAILABLE 재시도·UNKNOWN)를 나눠 센다
+        // 형식·권한·인증 거부(엣지 dead-letter)와 서버 쪽 실패(UNAVAILABLE 재시도·UNKNOWN)를 나눠 센다 — 이벤트 수신과 같은 정의
         Status.Code code = status.getCode();
         metrics.ingest(kind, code == Status.Code.INVALID_ARGUMENT || code == Status.Code.PERMISSION_DENIED
-                ? IngestResult.REJECTED : IngestResult.FAILED);
+                || code == Status.Code.UNAUTHENTICATED ? IngestResult.REJECTED : IngestResult.FAILED);
         done = true;
         cleanup();
         response.onError(status.asRuntimeException());
