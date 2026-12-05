@@ -479,7 +479,8 @@ docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '
 보내지 않지만(stat_statements 원문은 alloy 안에서 op·table 라벨로 줄이고 버린다, pg_stat_activity_* 는 상태별 개수뿐) 모니터 비밀번호를
 가진 쪽은 읽을 수 있다.
 쿼리 패널의 table 라벨은 config.alloy `pg_query` 의 허용 목록(V21 의 public 테이블)에 있는 이름만 나온다 — **Flyway 로 테이블을 더하면
-그 목록에도 더한다**(안 하면 other). 원문 대조: `SELECT query FROM pg_stat_statements WHERE queryid = <값>`(EC2 에서).
+그 목록에도 더한다**(안 하면 other). 갱신 직후 5분은 같은 queryid 에 op·table 라벨이 둘일 수 있다 — 대시보드 식(`topk by (queryid) (1, …)`)은 이를 견딘다
+(직접 조인하는 쿼리를 쓸 때는 `max by` 가 아니라 이 형태로). 원문 대조: `SELECT query FROM pg_stat_statements WHERE queryid = <값>`(EC2 에서).
 
 **13-4. IMDS 차단 (alloy 의 두 망 → 169.254.169.254)**
 규칙은 raw 표 PREROUTING 에 있고, 정상 부팅에서는 docker 보다 먼저 시작한다. docker 는 raw 표의 PREROUTING 을 비우지 않으므로

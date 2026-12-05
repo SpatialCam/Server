@@ -964,7 +964,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, (rate(pg_stat_statements_seconds_total{env=\"$env\"}[5m]) / clamp_min(rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]), 1e-9)) * on (queryid) group_left (op, table) max by (queryid, op, table) (pg_stat_statements_query_id{env=\"$env\"}))",
+          "expr": "topk(10, (rate(pg_stat_statements_seconds_total{env=\"$env\"}[5m]) / clamp_min(rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]), 1e-9)) * on (queryid) group_left (op, table) topk by (queryid) (1, pg_stat_statements_query_id{env=\"$env\"}))",
           "legendFormat": "{{op}} {{table}} · {{queryid}}",
           "datasource": {
             "type": "prometheus",
@@ -972,7 +972,7 @@
           }
         }
       ],
-      "description": "범례: 종류(op) 테이블 · queryid. 종류·테이블은 Alloy 가 쿼리 원문에서 뽑은 것이고 원문은 보내지 않는다. table 은 허용 목록(앱 테이블)의 이름이 오는 첫 FROM·INTO·UPDATE 대상, 카탈로그 조회는 pg_catalog, 그 밖(함수만 부르는 문장·information_schema 등)은 other. 원문이 필요하면 EC2 에서 SELECT query FROM pg_stat_statements WHERE queryid = <값>. exporter 는 총 실행 시간 하위 10% 문장은 내지 않는다."
+      "description": "범례: 종류(op) 테이블 · queryid. 종류·테이블은 Alloy 가 쿼리 원문에서 뽑은 것이고 원문은 보내지 않는다. table 은 허용 목록(앱 테이블)의 이름이 오는 첫 FROM·INTO·UPDATE 대상, 카탈로그 조회는 pg_catalog, 그 밖(함수만 부르는 문장·information_schema 등)은 other. 원문이 필요하면 EC2 에서 SELECT query FROM pg_stat_statements WHERE queryid = <값>. exporter 는 총 실행 시간 하위 10% 문장은 내지 않는다. 오른쪽은 topk by (queryid) (1, …) — 허용 목록을 바꾸면 같은 queryid 의 op·table 이 5분 동안 둘이 되는데, max by 로는 그 구간이 든 범위 전체가 오류(duplicate series)로 빈다."
     },
     {
       "type": "timeseries",
@@ -997,7 +997,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]) * on (queryid) group_left (op, table) max by (queryid, op, table) (pg_stat_statements_query_id{env=\"$env\"}))",
+          "expr": "topk(10, rate(pg_stat_statements_calls_total{env=\"$env\"}[5m]) * on (queryid) group_left (op, table) topk by (queryid) (1, pg_stat_statements_query_id{env=\"$env\"}))",
           "legendFormat": "{{op}} {{table}} · {{queryid}}",
           "datasource": {
             "type": "prometheus",
@@ -1005,7 +1005,7 @@
           }
         }
       ],
-      "description": "범례: 종류(op) 테이블 · queryid. 종류·테이블은 Alloy 가 쿼리 원문에서 뽑은 것이고 원문은 보내지 않는다. table 은 허용 목록(앱 테이블)의 이름이 오는 첫 FROM·INTO·UPDATE 대상, 카탈로그 조회는 pg_catalog, 그 밖(함수만 부르는 문장·information_schema 등)은 other. 원문이 필요하면 EC2 에서 SELECT query FROM pg_stat_statements WHERE queryid = <값>. exporter 는 총 실행 시간 하위 10% 문장은 내지 않는다."
+      "description": "범례: 종류(op) 테이블 · queryid. 종류·테이블은 Alloy 가 쿼리 원문에서 뽑은 것이고 원문은 보내지 않는다. table 은 허용 목록(앱 테이블)의 이름이 오는 첫 FROM·INTO·UPDATE 대상, 카탈로그 조회는 pg_catalog, 그 밖(함수만 부르는 문장·information_schema 등)은 other. 원문이 필요하면 EC2 에서 SELECT query FROM pg_stat_statements WHERE queryid = <값>. exporter 는 총 실행 시간 하위 10% 문장은 내지 않는다. 오른쪽은 topk by (queryid) (1, …) — 허용 목록을 바꾸면 같은 queryid 의 op·table 이 5분 동안 둘이 되는데, max by 로는 그 구간이 든 범위 전체가 오류(duplicate series)로 빈다."
     },
     {
       "type": "timeseries",
