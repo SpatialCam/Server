@@ -332,7 +332,7 @@ docker exec spatialcam-prod-postgres-1 dropdb -U spatialcam restore_test
 
 `dcm down`(볼륨 유지 — 프로필 없는 `dc down` 은 alloy 를 남기고 mon-net 을 못 지운다, VM 실측) → 인스턴스 **중지**(EBS·EIP 요금은 계속 — 계획 §11).
 완전히 정리할 때(사용자): 종료 방지 해제 → 인스턴스 종료 → **EIP 릴리스** → DLM 정책 비활성화 → 스냅샷·ECR 이미지·버킷 정리 → 도메인 자동 갱신 판단.
-모니터링(13절): Grafana Cloud 토큰 **폐기**(Access Policy 에서 삭제 — 인스턴스를 중지만 해도 토큰은 살아 있다), 필요하면 스택 삭제.
+모니터링(13절): Grafana Cloud 토큰 **폐기**(Access Policy 에서 삭제 — 인스턴스를 중지만 해도 토큰은 살아 있다. verify1204 도 같은 서버용 토큰을 쓰므로 그쪽 alloy 도 내린 뒤에), 필요하면 스택 삭제.
 
 ## 12. 임시 운영 세션 — Claude Code (배포 확인·k6 기간에만)
 
@@ -420,6 +420,8 @@ NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e
 2. `.env` 에 다섯 키(값은 화면에 내지 않는다): `GRAFANA_CLOUD_PROM_URL`·`GRAFANA_CLOUD_PROM_USER`·`GRAFANA_CLOUD_TOKEN`,
    `MONITOR_DB_PASSWORD`(영숫자만 — `openssl rand -hex 24`), `QDRANT_READ_ONLY_API_KEY`(`openssl rand -hex 24`, QDRANT_API_KEY 와 다른 값).
    `MANAGEMENT_PORT`·`MANAGEMENT_ADDRESS` 는 넣지 않는다(compose 가 고정 — 비면 서버가 기동을 거부한다).
+   `SPATIALCAM_ENV` 도 두지 않는다 — 비면 모든 시리즈가 env="prod"(config.alloy external_labels). 같은 스택으로 보내는 시험 서버
+   (verify1204)는 자기 compose override 에서 SPATIALCAM_ENV=verify1204 를 준다. 대시보드는 변수 env 로 고른다.
    평가 뒤 분리 후보: alloy 만 읽는 `.env.monitoring`(0600) — 지금은 server 도 env_file 로 Grafana 토큰·모니터 비밀번호를 받는다.
 ```bash
 cut -d= -f1 .env | grep -E '^(GRAFANA_CLOUD_PROM_URL|GRAFANA_CLOUD_PROM_USER|GRAFANA_CLOUD_TOKEN|MONITOR_DB_PASSWORD|QDRANT_READ_ONLY_API_KEY)$' | wc -l   # 5
@@ -524,4 +526,4 @@ dc -f deploy/compose.nomon.yaml up -d --no-deps server    # management 는 컨�
 ```
 이 상태에서는 server 를 건드리는 모든 dc 명령에 `-f deploy/compose.nomon.yaml` 을 붙인다(8절 재배포 포함). 원인을 고친 뒤 원래대로:
 `dc up -d --no-deps server`.
-Grafana Cloud 토큰은 Access Policy 에서 폐기한다. 서버 이미지를 되돌려도(8081 없는 옛 이미지) 다른 기능에는 영향이 없다 — server 스크랩만 `up=0`.
+Grafana Cloud 토큰은 Access Policy 에서 폐기한다 — 단 verify1204 가 같은 서버용 토큰을 쓰는 동안에는 폐기하지 않는다(alloy 만 내린다). 서버 이미지를 되돌려도(8081 없는 옛 이미지) 다른 기능에는 영향이 없다 — server 스크랩만 `up=0`.

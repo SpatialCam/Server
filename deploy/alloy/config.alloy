@@ -189,6 +189,10 @@ prometheus.remote_write "cloud" {
     }
   }
 
+  // 모든 시리즈에 env 라벨 — 운영과 시험 서버(verify1204)가 같은 Grafana Cloud 스택으로 보내도 섞이지 않게(대시보드 변수 env).
+  // 운영은 SPATIALCAM_ENV 를 두지 않는다 → "prod". 시험 서버는 compose override 에서 SPATIALCAM_ENV=verify1204
+  external_labels = {"env" = coalesce(sys.env("SPATIALCAM_ENV"), "prod")}
+
   // 전송이 끊겨도 WAL(볼륨 alloydata)에 잠시 쌓았다가 다시 보낸다
   wal {
     truncate_frequency = "30m"
