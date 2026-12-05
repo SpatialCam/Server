@@ -1,4 +1,5 @@
-# 모니터링 에이전트(alloy) 전용 바깥 망(mon-egress 192.168.231.0/28)에서 인스턴스 메타데이터(IMDS)로 가는 길을 막는다.
+# 모니터링 에이전트(alloy)의 두 망(mon-net 192.168.230.0/28·mon-egress 192.168.231.0/28 = 192.168.230.0/23)에서 인스턴스
+# 메타데이터(IMDS)로 가는 길을 막는다. mon-net 도 넣는 까닭: alloy 가 mon-net 주소를 출발지로 묶어 mon-egress 로 내보내는 우회.
 # IMDS hop limit 이 2 라 컨테이너도 인스턴스 역할(버킷 쓰기·삭제, ECR 읽기, SSM)을 얻을 수 있다 — server 는 S3 에 그것이 필요하지만
 # alloy 는 필요 없다. server 는 app-net(172.30.0.0/24)이라 이 규칙에 걸리지 않는다.
 #
@@ -8,12 +9,14 @@
 # 되돌리기:
 #   sudo systemctl disable --now imds-block   (ExecStop 이 규칙을 지운다) && sudo rm /etc/systemd/system/imds-block.service
 #
-# raw 테이블 PREROUTING: docker 는 raw 표의 PREROUTING 을 비우거나 다시 만들지 않는다 — docker 를 멈추고·다시 시작해도 규칙이 남는다.
-# docker 보다 먼저 시작해(Before=) 부팅 때 alloy 가 다시 뜨기 전에 규칙이 있다(fail-closed). 컨테이너 → IMDS 는 브리지 안 전달이 아니라
-# 호스트를 거치는 라우팅이라 br_netfilter 없이도 호스트의 PREROUTING 을 지난다 [리허설에서 실측]. 같은 규칙이 이미 있으면 다시 넣지
-# 않는다(-C). IPv6 IMDS(fd00:ec2::254)는 docker 망이 IPv4 전용이라 해당 없다.
+# raw 표 PREROUTING: docker 는 raw 표의 PREROUTING 을 비우지 않는다 — docker 를 멈추고·다시 시작해도 규칙이 남는다.
+# 정상 부팅에서는 docker 보다 먼저 시작한다(Before=). 이 유닛이 실패해도 docker 는 뜬다(Requires 를 걸지 않음 — 차단 때문에 서비스가
+# 멈추지 않게) → 그때는 규칙 없이 alloy 가 다시 뜬다(fail-open). RUNBOOK 13-4 의 확인을 재부팅·docker 재시작마다 한다.
+# 컨테이너 → IMDS 는 브리지 안 전달이 아니라 호스트를 거치는 라우팅이라 br_netfilter 없이도 호스트 PREROUTING 을 지난다 [리허설에서
+# 실측]. 같은 규칙이 이미 있으면 다시 넣지 않는다(-C). -w 5: xtables 잠금을 5초까지 기다린다(docker 와 동시 실행).
+# IPv6 IMDS(fd00:ec2::254)는 docker 망이 IPv4 전용이라 해당 없다. 서브넷을 바꾸면 compose.prod.yaml·RUNBOOK 13절도 같이.
 [Unit]
-Description=Block IMDS from the monitoring agent network (spatialcam mon-egress)
+Description=Block IMDS from the monitoring agent networks (spatialcam mon-net, mon-egress)
 Before=docker.service
 DefaultDependencies=no
 After=network-pre.target
@@ -22,8 +25,8 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'iptables -t raw -C PREROUTING -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -t raw -I PREROUTING -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP'
-ExecStop=/bin/sh -c 'while iptables -t raw -C PREROUTING -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP 2>/dev/null; do iptables -t raw -D PREROUTING -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP; done'
+ExecStart=/bin/sh -c 'iptables -w 5 -t raw -C PREROUTING -s 192.168.230.0/23 -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -w 5 -t raw -I PREROUTING -s 192.168.230.0/23 -d 169.254.169.254/32 -j DROP'
+ExecStop=/bin/sh -c 'while iptables -w 5 -t raw -C PREROUTING -s 192.168.230.0/23 -d 169.254.169.254/32 -j DROP 2>/dev/null; do iptables -w 5 -t raw -D PREROUTING -s 192.168.230.0/23 -d 169.254.169.254/32 -j DROP || break; done'
 
 [Install]
 WantedBy=multi-user.target

@@ -176,7 +176,9 @@ services:
   alloy:
     # Grafana Alloy v1.22.0 — digest 고정. 설정·누가 무엇에 닿는가는 deploy/alloy/config.alloy
     image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
-    # 일반 `dc up -d` 로는 뜨지 않는다 — IMDS 차단(13-4)·키 확인(13-1) 뒤 `dc --profile monitoring up -d alloy` 로만
+    # 일반 `dc up -d` 로는 뜨지 않는다 — IMDS 차단(13-4)·키 확인(13-1) 뒤 `dcm up -d --no-deps alloy`(RUNBOOK 13절, dcm = dc --profile
+    # monitoring). 서비스 이름을 지정하면 프로필 없이도 켜지므로 프로필은 실수 방지일 뿐이다. --no-deps 없이 만들면 아래 depends_on 이
+    # 설정이 바뀐 server·postgres 를 재생성하고 멈춘 채로 둘 수 있다(VM 실측)
     profiles: ["monitoring"]
     restart: unless-stopped
     depends_on:
@@ -187,7 +189,8 @@ services:
     command: ["run", "--server.http.listen-addr=127.0.0.1:12345", "--storage.path=/var/lib/alloy/data",
               "--disable-reporting", "/etc/alloy/config.alloy"]
     # 비밀값(값은 .env). 설정 파일은 sys.env 로만 읽는다. Grafana·모니터 계정 값은 비어 있어도 compose 는 멈추지 않는다 — 계정을
-    # 만들기 전에도 서버 배포·재배포(dc up -d server …)가 되게. alloy 는 RUNBOOK 13절에서 키를 확인한 뒤에만 따로 띄운다
+    # 만들기 전에도 서버 배포·재배포(dc up -d server …)가 되게. QDRANT_READ_ONLY_API_KEY 만은 필수(:?) — qdrant 도 같은 값을 쓰므로
+    # 비어 있으면 qdrant 가 빈 읽기 전용 키로 뜬다. alloy 는 RUNBOOK 13절에서 키를 확인한 뒤에만 따로 띄운다
     environment:
       GRAFANA_CLOUD_PROM_URL: ${GRAFANA_CLOUD_PROM_URL:-}
       GRAFANA_CLOUD_PROM_USER: ${GRAFANA_CLOUD_PROM_USER:-}
@@ -245,7 +248,9 @@ networks:
     internal: true
   # 모니터링 내부망: alloy 가 server:8081·postgres·qdrant 에 닿는 길. 서브넷 고정(server 의 bind 주소·config.alloy 가 이 값을 쓴다).
   # 192.168.230.0/28 — app-net(172.30.0.0/24), docker 기본 풀(172.17–31/16), AWS 기본 VPC(172.31.0.0/16)와 겹치지 않게
-  # ip_range: 동적 배정(postgres·qdrant)은 .8–.15 에서만 — 고정 주소(server .2, alloy .3)를 먼저 뜬 컨테이너가 가져가면 server 가
+  # 서브넷을 바꾸면: server·alloy 고정 주소, MANAGEMENT_ADDRESS, config.alloy 의 server 주소, deploy/monitoring/imds-block.service
+  # (출발지 192.168.230.0/23), RUNBOOK 13절의 확인 값도 같이.
+  # ip_range: 동적 배정(postgres·qdrant)은 .8–.14 에서만(.15 는 브로드캐스트, VM 실측 첫 배정 .8) — 고정 주소(server .2, alloy .3)를 먼저 뜬 컨테이너가 가져가면 server 가
   # "Address already in use" 로 시작하지 못한다(일회용 compose 로 재현: depends_on 으로 먼저 뜬 qdrant 가 .2 를 받았다)
   mon-net:
     internal: true
@@ -253,12 +258,14 @@ networks:
       config:
         - subnet: 192.168.230.0/28
           ip_range: 192.168.230.8/29
+          gateway: 192.168.230.1       # ip_range 밖이어도 된다(VM 실측) — 고정 주소 .2·.3 과 겹치지 않게 명시
   # alloy 전용 바깥 길(Grafana Cloud). 호스트 방화벽이 이 서브넷 → IMDS 를 막는다(deploy/monitoring/imds-block.service)
   mon-egress:
     ipam:
       config:
         - subnet: 192.168.231.0/28
           ip_range: 192.168.231.8/29   # 위와 같은 이유(지금은 alloy .2 하나뿐이지만 나중에 붙는 컨테이너가 .2 를 가져가지 않게)
+          gateway: 192.168.231.1
 
 volumes:
   pgdata:

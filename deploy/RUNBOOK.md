@@ -133,6 +133,7 @@ nginx 설정이 바뀌었으면 8절 마지막 줄(nginx -t → reload).
 ```bash
 cd ~/spatialcam/app
 dc() { docker compose -f compose.prod.yaml --env-file .env --env-file release.env "$@"; }
+dcm() { dc --profile monitoring "$@"; }   # 모니터링(alloy) 포함 — alloy 를 부르거나 스택 전체(down)를 다룰 때(13절)
 ```
 (세션마다 다시 정의한다. 원하면 `~/.bashrc` 에 넣는다.)
 
@@ -329,7 +330,7 @@ docker exec spatialcam-prod-postgres-1 dropdb -U spatialcam restore_test
 
 ## 11. 시연 후
 
-`dc down`(볼륨 유지) → 인스턴스 **중지**(EBS·EIP 요금은 계속 — 계획 §11).
+`dcm down`(볼륨 유지 — 프로필 없는 `dc down` 은 alloy 를 남기고 mon-net 을 못 지운다, VM 실측) → 인스턴스 **중지**(EBS·EIP 요금은 계속 — 계획 §11).
 완전히 정리할 때(사용자): 종료 방지 해제 → 인스턴스 종료 → **EIP 릴리스** → DLM 정책 비활성화 → 스냅샷·ECR 이미지·버킷 정리 → 도메인 자동 갱신 판단.
 모니터링(13절): Grafana Cloud 토큰 **폐기**(Access Policy 에서 삭제 — 인스턴스를 중지만 해도 토큰은 살아 있다), 필요하면 스택 삭제.
 
@@ -391,7 +392,28 @@ command -v claude || echo "claude not on PATH"
 ## 13. 모니터링 (Grafana Cloud — 수치만)
 
 구성·누가 무엇에 닿는가는 `compose.prod.yaml` 머리말과 `deploy/alloy/config.alloy`. 새로 여는 인바운드 포트는 없다(8081·12345 publish 안 함).
-서버 이미지는 b08e38b 이후 커밋이어야 한다(management 포트 8081). 순서: 13-1 → 13-3 → 13-2 → 13-4 → 13-5 (postgres 를 먼저 — 13-2 의 `dc up` 이 postgres 를 몰래 재생성하지 않게). 하나라도 어긋나면 멈추고 13-6.
+서버 이미지는 b08e38b 이후 커밋이어야 한다(management 포트 8081). **8절의 받기·ECR 로그인·`dc pull server embedding` 까지 한 뒤** 시작한다.
+순서(첫 적용): 13-1 → 13-3 → 13-2 → 13-4 → 13-5 (postgres 를 먼저 — 13-2 의 `dc up` 이 postgres 를 몰래 재생성하지 않게). 하나라도
+어긋나면 멈추고 13-6.
+
+규칙:
+- alloy 를 부르는 명령은 모두 `dcm`(= `dc --profile monitoring`, 4절)으로, `up`·`create` 에는 늘 `--no-deps`. alloy 는 server·postgres·
+  qdrant 에 depends_on 이 있어서, --no-deps 없이 `create alloy` 하면 설정이 바뀐 의존 컨테이너(.env 가 바뀐 server 등)를 **재생성하고
+  멈춘 채로 둔다**(VM 일회용 실측: postgres·server 가 Recreated → created). 프로필 없는 `dc stop|logs|restart alloy` 는 동작하지만
+  (서비스를 이름으로 지정하면 프로필이 켜진다) `dc down` 은 alloy 를 남긴다.
+- 서버만 되돌린(nomon) 상태에서는 server 를 건드리는 **모든** dc 명령에 `-f deploy/compose.nomon.yaml` 을 붙인다 — 빠뜨리면 mon-net
+  으로 돌아가 다시 실패한다.
+- 서브넷 192.168.230.0/28(mon-net)·192.168.231.0/28(mon-egress)을 바꾸면 compose 의 server·alloy 고정 주소, config.alloy 의 server
+  주소, imds-block.service, 이 절의 grep 값을 같이 바꾼다.
+
+Compose·Engine 확인(비재귀 bind `bind.recursive: disabled` 와 `!override` 를 쓴다 — VM 에서 Compose v5.1.4·Engine 29.5.3 으로 확인,
+최소 버전은 확인하지 않았다):
+```bash
+docker compose version; docker version --format '{{.Server.Version}}'
+dc config -q && dc -f deploy/compose.nomon.yaml config -q && echo CONFIG-OK
+dc config --services | grep -c '^alloy$'      # 0 — 프로필 없이 alloy 가 끼지 않는다
+NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9   # curl 이 들어 있는 이미 받은 이미지
+```
 
 **13-1. 처음 한 번 (사용자)**
 1. Grafana Cloud 무료 스택(아시아 태평양 지역). Prometheus 카드의 remote_write URL·숫자 Username, Access Policy(범위 **metrics:write 만**, 만료일 지정) 토큰.
@@ -403,21 +425,32 @@ command -v claude || echo "claude not on PATH"
 cut -d= -f1 .env | grep -E '^(GRAFANA_CLOUD_PROM_URL|GRAFANA_CLOUD_PROM_USER|GRAFANA_CLOUD_TOKEN|MONITOR_DB_PASSWORD|QDRANT_READ_ONLY_API_KEY)$' | wc -l   # 5
 grep -cE '^MANAGEMENT_' .env                                                                                                          # 0
 ```
+**토큰 교체**(만료·유출): Grafana 에서 새 토큰 → `.env` 의 `GRAFANA_CLOUD_TOKEN` 만 바꿈 → `dcm up -d --no-deps alloy`(alloy 만 재생성 —
+server 도 env_file 로 같은 .env 를 읽지만 --no-deps 라 건드리지 않는다. 다음 server 재배포 때 함께 반영) → 옛 토큰 폐기.
 
-**13-2. 노출 확인 (서버 배포·재배포마다)**
+**13-2. 노출 확인**
+첫 적용(13-3 다음 — postgres 는 이미 재생성됨):
 ```bash
-dc up -d --no-deps qdrant server   # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단. postgres 는 13-3 에서 이미 재생성
-# 실패 두 가지 — 둘 다 13-6 의 "서버만 되돌리기":
-#  (a) `dc up` 자체가 "Address already in use" 로 실패: 고정 주소(.2·.3)를 다른 컨테이너가 가졌다. compose 의 mon-net ip_range
-#      (.8–.15 만 동적)가 막지만, 옛 compose 로 만든 망이 남아 있으면 생길 수 있다 → 아래 inspect 로 누가 가졌는지 본다
+dc up -d --no-deps qdrant embedding server   # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단
+```
+매 재배포(8절의 `dc up -d server embedding` 뒤)마다 아래 확인:
+```bash
+# 실패 두 가지 — 둘 다 13-6 의 "서버만 되돌리기"로 서비스를 먼저 살린다:
+#  (a) `dc up` 자체가 "Address already in use" 로 실패: 고정 주소(.2·.3)를 다른 컨테이너가 가졌다. compose 의 ip_range(동적은
+#      .8–.14)가 막지만, ip_range 없이 만든 옛 망이 남아 있으면 생긴다(compose 는 이미 있는 망의 IPAM 을 고치지 않는다):
+#      docker network inspect spatialcam-prod_mon-net --format '{{json .IPAM.Config}}'   # "IPRange":"192.168.230.8/29","Gateway":"192.168.230.1" 이어야
+#      복구(IPRange 가 없을 때 — 망만 다시 만든다, 볼륨 아님. postgres 재생성 수 초·수집 몇 분 끊김. VM 일회용으로 재현·복구 확인):
+#        docker stop spatialcam-prod-alloy-1
+#        for c in server postgres qdrant alloy; do docker network disconnect -f spatialcam-prod_mon-net spatialcam-prod-$c-1 2>/dev/null; done
+#        docker network rm spatialcam-prod_mon-net
+#        dc up -d --no-deps --force-recreate postgres qdrant server && dcm up -d --no-deps --force-recreate alloy
 #  (b) 컨테이너는 떴는데 앱이 8081 bind 실패: 로그에 BindException·"Address not available"
 dc logs --since 3m server | grep -E 'Started ServerApplication|BindException|Address not available' | tail -3
 for c in server postgres qdrant alloy; do docker inspect spatialcam-prod-$c-1 --format "$c {{with index .NetworkSettings.Networks \"spatialcam-prod_mon-net\"}}{{.IPAddress}}{{end}}" 2>/dev/null; done
-# server 192.168.230.2 · postgres·qdrant 192.168.230.8–15 · alloy 192.168.230.3 (만들기 전이면 빠짐)
+# server 192.168.230.2 · postgres·qdrant 192.168.230.8–14 · alloy 192.168.230.3 (만들기 전이면 빠짐)
 ss -ltnp | grep -c ':8081 '     # 0 — 호스트에 8081 이 없다
 curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/health       # 404 (nginx)
 curl -s -o /dev/null -w '%{http_code}\n' https://app.spatialcam.site/actuator/prometheus   # 404
-NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9   # curl 이 들어 있는 이미 받은 이미지
 docker run --rm --network spatialcam-prod_mon-net --entrypoint curl $NG -s http://192.168.230.2:8081/actuator/health  # {"status":"UP"}
 docker run --rm --network spatialcam-prod_app-net --entrypoint curl $NG -s -m 3 http://server:8081/actuator/health || echo "unreachable (ok)"
 ```
@@ -433,40 +466,47 @@ docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '
 주의: pg_monitor 는 `pg_stat_activity.query`(다른 세션이 지금 돌리는 SQL 문장 — 바인드 값이 아니라 문장)도 읽는다. alloy 설정은 그 문장을
 보내지 않지만(stat_statements include_query=false, pg_stat_activity_* 는 상태별 개수뿐) 모니터 비밀번호를 가진 쪽은 읽을 수 있다.
 
-**13-4. IMDS 차단 (alloy 전용 바깥 망 → 169.254.169.254)**
-규칙은 raw 표 PREROUTING 에 있고 docker 보다 먼저 시작한다(docker 를 다시 시작해도 남는다 — docker 체인에 기대지 않는다).
+**13-4. IMDS 차단 (alloy 의 두 망 → 169.254.169.254)**
+규칙은 raw 표 PREROUTING 에 있고, 정상 부팅에서는 docker 보다 먼저 시작한다. docker 는 raw 표의 PREROUTING 을 비우지 않으므로
+docker 를 다시 시작해도 남는다. 출발지는 mon-net·mon-egress 둘 다(192.168.230.0/23) — alloy 가 mon-net 주소를 출발지로 묶어
+보내는 우회도 막는다. 유닛이 실패하면 규칙 없이 docker·alloy 가 뜬다(fail-open) — 아래 확인을 재부팅·docker 재시작 때마다 한다.
 ```bash
 sudo cp deploy/monitoring/imds-block.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now imds-block
-sudo iptables -t raw -S PREROUTING | grep 169.254.169.254        # -s 192.168.231.0/28 -d 169.254.169.254/32 -j DROP 한 줄
+sudo iptables -t raw -S PREROUTING | grep 169.254.169.254        # -s 192.168.230.0/23 -d 169.254.169.254/32 -j DROP 한 줄
 # 호스트 / 를 alloy(uid·gid 473)가 읽는다 — 473 이 호스트의 docker 그룹이거나 사용자가 아니어야 한다
 getent group 473; getent passwd 473       # 둘 다 빈 출력(VM 실측: 없음)
 stat -c '%U:%G %a' /run/docker.sock       # root:docker 660 — 어차피 alloy 에는 비재귀 마운트라 /run 이 보이지 않는다
-dc --profile monitoring create alloy      # 컨테이너·망(mon-egress)만 만들고 시작하지 않는다 — 아래 시험이 그 망을 쓴다
+dcm up --no-start --no-deps alloy         # 컨테이너·망(mon-egress)만 만들고 시작하지 않는다 — 의존 컨테이너는 건드리지 않는다
+docker inspect spatialcam-prod-alloy-1 --format '{{json .HostConfig.Mounts}}' | grep -o '"Target":"/host/root"[^}]*}[^}]*}'   # "NonRecursive":true 포함
+NG=nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
 docker run --rm --network spatialcam-prod_mon-egress --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/ ; echo "exit=$?"   # 000, exit 28(막힘)
 docker run --rm --network spatialcam-prod_app-net    --entrypoint curl $NG -s -m 3 -o /dev/null -w '%{http_code}\n' http://169.254.169.254/latest/meta-data/   # 401(IMDSv2 — 닿음, server 영향 없음)
+sudo iptables -t raw -L PREROUTING -v -n | grep 169.254.169.254   # 패킷 수가 위 시험만큼 늘었는지
 ```
 적용 뒤 서버의 S3 접근이 그대로인지 7절 smoke check(클립 1건 업로드 → 대시보드 재생)로 실측한다.
 **재부팅·docker 재시작 뒤마다**(alloy 는 restart: unless-stopped 라 다시 뜬다):
 ```bash
 systemctl is-active imds-block                                     # active
-sudo iptables -t raw -S PREROUTING | grep -c 169.254.169.254       # 1 (0 이면 dc stop alloy → sudo systemctl restart imds-block)
+sudo iptables -t raw -S PREROUTING | grep -c 169.254.169.254       # 1 (0 이면 docker stop spatialcam-prod-alloy-1 → sudo systemctl restart imds-block)
 ```
 
 **13-5. alloy 기동**
 ```bash
 free -m                                    # available ≥ 1 GB 일 때만
-dc --profile monitoring up -d alloy        # 일반 `dc up -d` 로는 뜨지 않는다(profiles: monitoring)
-dc logs --since 3m alloy | grep -E 'level=(error|warn)' | grep -v 'udev' | head   # 없어야 한다(401 이면 토큰·Username, 5xx 면 URL)
+dcm up -d --no-deps alloy                  # 일반 `dc up -d` 로는 뜨지 않는다(profiles: monitoring)
+dcm logs --since 3m alloy | grep -E 'level=(error|warn)' | grep -v 'udev' | head   # 없어야 한다(401 이면 토큰·Username, 5xx 면 URL)
+docker exec spatialcam-prod-alloy-1 sh -c 'test -e /host/root/run/docker.sock && echo SOCK-VISIBLE || echo no-sock'   # no-sock
 docker ps --no-trunc --format '{{.ID}} {{.Names}}' > ~/backups/container-ids-$(date -u +%Y%m%d).txt   # cgroup id ↔ 이름 대조표(재배포마다)
 docker stats --no-stream spatialcam-prod-alloy-1                  # 메모리 < 384m
 ```
 Grafana Cloud → Explore: `up{job=~"spatialcam-.*"}` 다섯 job(server·postgres·qdrant·host·containers) 모두 1,
 `count({__name__=~".+"})`(활성 시리즈)가 계획 수치 안인지(monitoring_plan_V21.md), `count({__name__=~"spatialcam_.*"})`,
-검색 한 번 뒤 `spatialcam_search_seconds_count`. 무료 한도가 빠듯하면 config.alloy 의 "검색 구간 히스토그램 버킷" rule 주석을 풀고 `dc restart alloy`.
+검색 한 번 뒤 `spatialcam_search_seconds_count`. 무료 한도가 빠듯하면 config.alloy 의 "검색 구간 히스토그램 버킷" rule 주석을 풀고 `dcm restart alloy`.
 
 **13-6. 되돌리기** (모니터링만 따로 뺄 수 있다 — 서버·데이터에는 영향 없음)
 ```bash
-dc --profile monitoring stop alloy && dc --profile monitoring rm -f alloy            # 수집 중단. 볼륨 alloydata 는 WAL 뿐(지워도 된다: docker volume rm spatialcam-prod_alloydata)
+docker stop spatialcam-prod-alloy-1        # 비상 정지 — 프로필·compose 와 무관하게 바로
+dcm rm -f alloy                            # 수집 중단. 볼륨 alloydata 는 WAL 뿐(지워도 된다: docker volume rm spatialcam-prod_alloydata)
 sudo systemctl disable --now imds-block && sudo rm /etc/systemd/system/imds-block.service && sudo systemctl daemon-reload
 # (선택) postgres preload 를 빼려면 compose 의 command 를 지우고 dc up -d --no-deps postgres. 확장·계정은 남아도 무해
 ```
@@ -474,6 +514,6 @@ sudo systemctl disable --now imds-block && sudo rm /etc/systemd/system/imds-bloc
 ```bash
 dc -f deploy/compose.nomon.yaml up -d --no-deps server    # management 는 컨테이너 안 127.0.0.1:8081, server 는 mon-net 밖. 서비스 정상, 수집만 up=0
 ```
-원인을 고친 뒤 원래대로: `dc up -d --no-deps server`.
+이 상태에서는 server 를 건드리는 모든 dc 명령에 `-f deploy/compose.nomon.yaml` 을 붙인다(8절 재배포 포함). 원인을 고친 뒤 원래대로:
+`dc up -d --no-deps server`.
 Grafana Cloud 토큰은 Access Policy 에서 폐기한다. 서버 이미지를 되돌려도(8081 없는 옛 이미지) 다른 기능에는 영향이 없다 — server 스크랩만 `up=0`.
-
