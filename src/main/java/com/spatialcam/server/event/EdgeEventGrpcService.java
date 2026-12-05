@@ -93,7 +93,10 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
                     request.getEventId(), request.getCameraId(),
                     request.getTypeValue(), request.getWallTimeUnixMs());
             publishSafely(new EventRecorded(request.getEventId(), request.getCameraId(), request.getTypeValue()));
-            if (request.getType() == EventType.EVENT_TYPE_LOITERING && !request.getLoitering().getEpisodeId().isBlank()) {
+            // episode_id 는 이벤트 저장에는 검사하지 않지만(거부하면 dead-letter), 신호 묶음 키로 쓰므로 조각과 같은 형식일 때만
+            String episode = request.getLoitering().getEpisodeId();
+            if (request.getType() == EventType.EVENT_TYPE_LOITERING && !episode.isBlank()
+                    && com.spatialcam.server.clip.SegmentIngest.asciiWithin(episode)) {
                 publishSafely(new StayEventRecorded(request.getEventId(), request.getCameraId(),
                         request.getLoitering().getEpisodeId()));
             }

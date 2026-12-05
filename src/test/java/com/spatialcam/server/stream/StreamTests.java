@@ -53,8 +53,22 @@ import com.spatialcam.server.unknown.UnknownIngest;
         "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY=",
         "spatialcam.stream.heartbeat-ms=300"
 })
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, StreamTests.StaySignals.class})
 class StreamTests {
+
+    /** 발행된 StayEventRecorded 를 모은다 — "발행 자체가 없다" 를 단언하려고(SSE 침묵만으로는 잘못 발행돼도 통과). */
+    @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
+    static class StaySignals {
+        final java.util.List<com.spatialcam.server.event.StayEventRecorded> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        @org.springframework.context.event.EventListener
+        void on(com.spatialcam.server.event.StayEventRecorded e) {
+            seen.add(e);
+        }
+    }
+
+    @Autowired
+    StaySignals staySignals;
 
     static final String ADMIN_PASSWORD = "stream-test-admin";
     static final String PASSWORD = "quiet-stream-river";
@@ -441,6 +455,64 @@ class StreamTests {
         }
     }
 
+    /**
+     * 같은 3 s 창에 STARTED·ENDED 가 연달아 도착(backlog 재전송) → 먼저 온 STARTED 카드는 event.created 때 받은 live 응답이 낡았다 —
+     * event.updated 를 받고, 다시 받은 응답은 끝난 recording(검토 S1 [중요]).
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void stayRowsArrivingInOneWindowStillRefreshTheEarlierCard() throws Exception {
+        long now = System.currentTimeMillis();
+        String ep = "ep-win-" + UUID.randomUUID();
+        String run = cameraA + "-" + now + "-r1";
+        jdbc.sql("""
+                        insert into recording_segments (camera_id, run_id, segment_index, start_wall_ms, end_wall_ms,
+                                                        segment_end, content_type, total_bytes, object_key)
+                        values (?, ?, 0, ?, ?, 1, 'video/mp2t', 1000, ?)
+                        """).params(cameraA, run, now - 30_000, now - 2_000, "segments/" + cameraA + "/" + run + "/0.ts").update();
+        jdbc.sql("insert into segment_episodes (camera_id, episode_id, run_id, segment_index) values (?, ?, ?, 0)")
+                .params(cameraA, ep, run).update();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = sendStay(cameraA, cameraA + "-" + now + "-0",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, ep, now - 25_000, now - 25_500);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).contains(started);
+            assertThat((Map<String, Object>) one(started).get("recording")).containsEntry("live", true);   // 화면이 본 낡은 값
+            String ended = sendStay(cameraA, cameraA + "-" + now + "-1",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_ENDED, ep, now - 10_000, now - 25_500);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).contains(ended);
+
+            String[] updated = a.nextEvent(ARRIVES);
+            assertThat(updated).as("STARTED refreshed").isNotNull();
+            assertThat(updated[0]).isEqualTo(StreamBroadcaster.EVENT_UPDATED);
+            assertThat(updated[1]).contains("\"eventId\":\"" + started + "\"");
+            assertThat((Map<String, Object>) one(started).get("recording")).containsEntry("live", false);
+        }
+    }
+
+    /** 역방향: ENDED 가 먼저, 같은 창 안에 늦은 STARTED → ENDED 카드가 event.updated(포스터를 받게). */
+    @Test
+    void anEndedThenLateStartedInOneWindowRefreshesTheEndedCard() throws Exception {
+        long j = System.currentTimeMillis();
+        String ep = "ep-rev-" + UUID.randomUUID();
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String ended = sendStay(cameraA, cameraA + "-" + j + "-1",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_ENDED, ep, j, j - 20_500);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).contains(ended);
+            String started = sendStay(cameraA, cameraA + "-" + j + "-0",
+                    com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, ep, j - 20_000, j - 20_500);
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).contains(started);
+
+            java.util.List<String> updated = new java.util.ArrayList<>();
+            for (String[] ev; (ev = a.nextEvent(AFTER_COALESCE)) != null; ) {
+                if (StreamBroadcaster.EVENT_UPDATED.equals(ev[0])) {
+                    updated.add(ev[1]);
+                }
+            }
+            assertThat(updated).anySatisfy(d -> assertThat(d).contains("\"eventId\":\"" + ended + "\""));
+            assertThat(updated).as("at most both cards once").hasSizeLessThanOrEqualTo(2);
+        }
+    }
+
     /** 체류가 아닌 이벤트·episode 없는 체류 → event.created 만, 추가 신호 없음. 롤백된 발행 → 신호 없음. */
     @Test
     void nonStaysAndRolledBackStayRowsSignalNothingMore() throws Exception {
@@ -461,7 +533,26 @@ class StreamTests {
             assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).isNotNull();
             assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES)).isNotNull();
             assertThat(a.nextEvent(AFTER_COALESCE)).as("nothing for %s", sibling).isNull();
+            // FALL·episode 없는 체류는 발행 자체가 없다(롤백분은 직접 발행한 것)
+            assertThat(staySignals.seen).noneMatch(e -> e.cameraId().equals(cameraA) && !e.episodeId().equals(ep));
         }
+    }
+
+    /** 형식을 벗어난 episode_id(개행·상한 초과) → 이벤트는 저장·ack, 체류 신호만 건너뜀(검토 S2). */
+    @Test
+    void anEpisodeIdOutsideTheWireFormatSkipsOnlyTheStaySignal() throws Exception {
+        long j = System.currentTimeMillis();
+        String withNewline = cameraA + "-" + j + "-0";
+        String tooLong = cameraA + "-" + j + "-1";
+        String fine = cameraA + "-" + j + "-2";
+        sendStay(cameraA, withNewline, com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, "ep\nx", j, j - 500);
+        sendStay(cameraA, tooLong, com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, "e".repeat(129), j, j - 500);
+        sendStay(cameraA, fine, com.spatialcam.edge.event.v1.LoiteringPhase.LOITERING_PHASE_STARTED, "ep-ok-" + j, j, j - 500);
+
+        assertThat(jdbc.sql("select count(*) from events where event_id in (?, ?, ?)").params(withNewline, tooLong, fine)
+                .query(Integer.class).single()).isEqualTo(3);
+        assertThat(staySignals.seen).extracting(com.spatialcam.server.event.StayEventRecorded::eventId)
+                .contains(fine).doesNotContain(withNewline, tooLong);
     }
 
     @SuppressWarnings("unchecked")

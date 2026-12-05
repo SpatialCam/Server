@@ -51,6 +51,10 @@ public class StreamBroadcaster {
     /** 조각 도착 → 그 체류의 이벤트 id. */
     private final com.spatialcam.server.recording.RecordingStore recordings;
 
+    /*
+     * 조각·대표 프레임·체류 이벤트 세 신호는 묶음 집합은 따로지만 타이머 스레드 하나(segmentTimer)를 같이 쓴다 — flush 는 조회 1–2번이라
+     * 짧고, DB 가 느리면 셋이 함께 늦어질 뿐 신호를 잃지는 않는다(검토 S3, 문서화).
+     */
     /** 조각 신호를 (카메라, episode) 마다 이만큼 모았다가 한 번 보낸다(밀린 조각 수백 개가 한꺼번에 와도 event.updated 는 체류당 한 번). */
     static final long SEGMENT_COALESCE_MS = 3000;
     private final java.util.Set<String> pendingSegments = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -143,7 +147,10 @@ public class StreamBroadcaster {
     /**
      * 체류 이벤트 행 도착 → 같은 (카메라, episode) 의 다른 이벤트에 event.updated(검토 S1): 늦게 온 STARTED 행 → ENDED 카드의 포스터,
      * ENDED 행 → STARTED 카드의 끝난 recording. 커밋 뒤에만, 수신 경로에서는 예약만 하고 {@link #SEGMENT_COALESCE_MS} 동안 한 번으로
-     * 모은다(밀린 backlog 가 한 체류의 이벤트를 몰아 보내도 체류당 한 번). 묶음에 도착한 이벤트들은 event.created 를 받았으므로 뺀다.
+     * 모은다(밀린 backlog 가 한 체류의 이벤트를 몰아 보내도 체류당 한 번).
+     * <p>묶음에 <b>하나만</b> 도착했으면 그 이벤트는 뺀다(event.created 로 받은 응답이 최신). 둘 이상이면 아무도 빼지 않는다 — 먼저 온
+     * 쪽은 created 때 받은 응답이 뒤에 온 형제를 모르는 낡은 값이다(검토 S1 [중요]: 같은 창의 STARTED 가 live 로 남음). 리스너 순서가
+     * 커밋 순서와 다를 수 있어 "마지막 도착만 뺀다" 도 안전하지 않다. 대가는 체류당 최대 한두 장 중복 재조회.
      */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(com.spatialcam.server.event.StayEventRecorded e) {
@@ -172,9 +179,10 @@ public class StreamBroadcaster {
         if (arrived == null) {
             return;
         }
+        java.util.Set<String> skip = arrived.size() == 1 ? arrived : java.util.Set.of();
         try {
             List<Named> signals = recordings.eventsOf(cameraId, List.of(episode)).stream()
-                    .filter(id -> !arrived.contains(id))
+                    .filter(id -> !skip.contains(id))
                     .map(id -> new Named(EVENT_UPDATED, new EventUpdatedSignal(id, cameraId))).toList();
             if (!signals.isEmpty()) {
                 toOwnerOf(cameraId, signals.toArray(Named[]::new));

@@ -86,7 +86,11 @@ public class SegmentIngest {
         return Optional.empty();
     }
 
-    private static boolean asciiWithin(String id) {
+    /**
+     * 엣지가 정하는 식별자(run_id·episode_id)의 공통 형식 — {@link #MAX_ID_LENGTH} 자 이하 printable ASCII(0x20–0x7e). 키·경로·신호
+     * 묶음 키에 그대로 쓰인다. 이벤트 경로(EdgeEventGrpcService)는 벗어나면 체류 신호만 건너뛴다.
+     */
+    public static boolean asciiWithin(String id) {
         return id.length() <= MAX_ID_LENGTH && id.chars().allMatch(c -> c >= 0x20 && c < 0x7f);
     }
 
