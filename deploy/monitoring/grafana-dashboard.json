@@ -1360,7 +1360,7 @@
     },
     {
       "type": "timeseries",
-      "title": "컨테이너 메모리 (cgroup id 앞 12자 — RUNBOOK 13-5 대조표)",
+      "title": "컨테이너 메모리 (서비스)",
       "id": 42,
       "datasource": {
         "type": "prometheus",
@@ -1381,19 +1381,19 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "label_replace(container_memory_working_set_bytes{env=\"$env\"}, \"cid\", \"$1\", \"id\", \"/system.slice/docker-(.{12}).*\")",
-          "legendFormat": "{{cid}}",
+          "expr": "max by (name) (label_replace(container_memory_working_set_bytes{env=\"$env\"}, \"name\", \"id:$1\", \"id\", \"/system\\\\.slice/docker-(.{12}).*\"))",
+          "legendFormat": "{{name}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${ds}"
           }
         }
       ],
-      "description": "docker 소켓을 쓰지 않아 이름 대신 id. 대조표: ~/backups/container-ids-<날짜>.txt"
+      "description": "범례는 compose 서비스 이름(cgroup_parent 의 slice 이름에서 — docker 소켓 없이). 재생성 직후 잠깐 옛·새 컨테이너가 함께 보일 수 있다(메모리는 max, CPU 는 합). id:<12자> 는 cgroup_parent 가 없는 컨테이너(옛 compose·일회용) — docker ps 로 대조."
     },
     {
       "type": "timeseries",
-      "title": "컨테이너 CPU (코어)",
+      "title": "컨테이너 CPU (코어, 서비스)",
       "id": 43,
       "datasource": {
         "type": "prometheus",
@@ -1414,14 +1414,15 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (cid) (label_replace(rate(container_cpu_usage_seconds_total{env=\"$env\"}[5m]), \"cid\", \"$1\", \"id\", \"/system.slice/docker-(.{12}).*\"))",
-          "legendFormat": "{{cid}}",
+          "expr": "sum by (name) (label_replace(rate(container_cpu_usage_seconds_total{env=\"$env\"}[5m]), \"name\", \"id:$1\", \"id\", \"/system\\\\.slice/docker-(.{12}).*\"))",
+          "legendFormat": "{{name}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${ds}"
           }
         }
-      ]
+      ],
+      "description": "범례는 compose 서비스 이름(cgroup_parent 의 slice 이름에서 — docker 소켓 없이). 재생성 직후 잠깐 옛·새 컨테이너가 함께 보일 수 있다(메모리는 max, CPU 는 합). id:<12자> 는 cgroup_parent 가 없는 컨테이너(옛 compose·일회용) — docker ps 로 대조."
     },
     {
       "type": "stat",

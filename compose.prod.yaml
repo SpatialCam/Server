@@ -64,6 +64,10 @@ services:
       - db-net
       - mon-net    # alloy 의 postgres exporter(spatialcam_monitor)만 — internal
     mem_limit: 1g
+    # 컨테이너마다 고정된 cgroup 경로 /spatialcam.slice/spatialcam-<서비스>.slice/docker-<id>.scope — alloy(cAdvisor)가 docker
+    # 소켓 없이 경로에서 서비스 이름을 읽는다(config.alloy containers). systemd cgroup 드라이버가 slice 를 자동으로 만든다(sudo 불필요).
+    # mem_limit 등 상한은 그대로 docker-<id>.scope 에 걸린다(slice 에는 상한 없음, verify1204 실측). 바꾸면 그 서비스가 한 번 재생성된다
+    cgroup_parent: spatialcam-postgres.slice
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U spatialcam -d spatialcam"]
       interval: 5s
@@ -114,6 +118,7 @@ services:
       mon-net:
         ipv4_address: 192.168.230.2   # MANAGEMENT_ADDRESS·deploy/alloy/config.alloy 와 같은 값
     mem_limit: 3g
+    cgroup_parent: spatialcam-server.slice
     # SSE 연결이 남아 있으면 graceful shutdown 이 Spring 기본 30 s 까지 기다린다 — 그보다 길게(그 전에 SIGKILL 되지 않게)
     stop_grace_period: 40s
     security_opt:
@@ -132,6 +137,7 @@ services:
       - rag-net
     # [계산] 두 모델(e5-small + CLIP ViT-B/32) 가중치 + torch 런타임. EC2 첫 기동 때 docker stats 로 확인(런북)
     mem_limit: 2g
+    cgroup_parent: spatialcam-embedding.slice
     logging: *logging
 
   qdrant:
@@ -151,6 +157,7 @@ services:
       - rag-net
       - mon-net    # alloy 의 /metrics 수집만 — internal
     mem_limit: 1g
+    cgroup_parent: spatialcam-qdrant.slice
     logging: *logging
 
   nginx:
@@ -171,6 +178,7 @@ services:
       - /var/www/certbot:/var/www/certbot:ro
       - /etc/letsencrypt:/etc/letsencrypt:ro
     mem_limit: 256m
+    cgroup_parent: spatialcam-nginx.slice
     security_opt:
       - no-new-privileges:true
     logging: *logging
@@ -200,7 +208,7 @@ services:
       MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:-}
       QDRANT_READ_ONLY_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?set QDRANT_READ_ONLY_API_KEY in .env}
     # 비-root(이미지의 alloy 사용자): 호스트 / 를 ro 로 보더라도 .env·TLS 개인 키(0600)는 읽지 못한다(VM 에서 확인).
-    # docker 소켓은 마운트하지 않는다(결정 A — 컨테이너는 이름 대신 cgroup id 로 보인다)
+    # docker 소켓은 마운트하지 않는다(결정 A — 컨테이너 이름은 cgroup_parent 로 고정한 cgroup 경로에서 읽는다)
     user: "473:473"
     # instance·nodename 라벨이 재생성마다 바뀌는 컨테이너 id 가 되지 않게
     hostname: spatialcam-prod
@@ -229,6 +237,7 @@ services:
       mon-egress:
         ipv4_address: 192.168.231.2
     mem_limit: 384m
+    cgroup_parent: spatialcam-alloy.slice
     security_opt:
       - no-new-privileges:true
     cap_drop:

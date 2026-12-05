@@ -506,7 +506,8 @@ free -m                                    # available ≥ 1 GB 일 때만
 dcm up -d --no-deps alloy                  # 일반 `dc up -d` 로는 뜨지 않는다(profiles: monitoring)
 dcm logs --since 3m alloy | grep -E 'level=(error|warn)' | grep -v 'udev' | head   # 없어야 한다(401 이면 토큰·Username, 5xx 면 URL)
 docker exec spatialcam-prod-alloy-1 sh -c 'test -e /host/root/run/docker.sock && echo SOCK-VISIBLE || echo no-sock'   # no-sock
-docker ps --no-trunc --format '{{.ID}} {{.Names}}' > ~/backups/container-ids-$(date -u +%Y%m%d).txt   # cgroup id ↔ 이름 대조표(재배포마다)
+docker info --format '{{.CgroupDriver}}'                          # systemd — cgroup_parent 가 /spatialcam.slice/spatialcam-<서비스>.slice 가 된다
+docker inspect -f '{{.Name}} {{.HostConfig.CgroupParent}}' $(docker ps -q) | grep -c 'spatialcam-.*\.slice'   # 6(alloy 포함)
 docker stats --no-stream spatialcam-prod-alloy-1                  # 메모리 < 384m
 ```
 Grafana Cloud → Explore: `up{job=~"spatialcam-.*"}` 다섯 job(server·postgres·qdrant·host·containers) 모두 1,
@@ -516,6 +517,9 @@ alloy 로그에 "statistics indicate some data was not written" 이 매분 나�
 빠짐없이 들어갔다(응답 헤더 집계 차이로 판단). Grafana Cloud 에서 나면 Explore 의 job 별 시리즈 수를 대조표와 맞춰 본다.
 대시보드: Grafana → Dashboards → New → Import → `deploy/monitoring/grafana-dashboard.json`, 데이터 소스(변수 ds)는 그 스택의 Prometheus.
 지표 이름은 리허설 수신기에서 대조했다(트래픽이 있어야 생기는 수신·gRPC·인덱싱 지표는 첫 업로드 뒤에 채워진다).
+컨테이너 패널의 범례는 서비스 이름이다(`count by (name) (container_memory_working_set_bytes{env="prod"})` → 6). 이름은 compose 의
+`cgroup_parent` 가 만든 cgroup 경로에서 읽는다(docker 소켓 없음). `id:<12자>` 로 보이는 것은 cgroup_parent 가 없는 컨테이너다.
+systemd 가 만든 `spatialcam-*.slice` 단위는 컨테이너를 지워도 재부팅 전까지 빈 채로 남는다(무해 — 지우려면 `sudo systemctl stop <slice>`).
 
 **13-6. 되돌리기** (모니터링만 따로 뺄 수 있다 — 서버·데이터에는 영향 없음)
 ```bash
