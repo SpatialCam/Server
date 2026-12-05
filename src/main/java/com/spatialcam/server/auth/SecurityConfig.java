@@ -27,6 +27,8 @@ import jakarta.servlet.http.HttpServletRequest;
 
 /**
  * REST API·웹 대시보드 보안 (서블릿, 8080). 엣지 gRPC(Netty, 50051)는 이 필터 체인을 거치지 않는다.
+ * 별도 management 포트(8081, actuator)의 자식 컨텍스트에도 이 체인이 걸린다 — /actuator/** 는 마지막 규칙 permitAll 에 해당하고,
+ * 그 포트를 막는 것은 네트워크다(publish 안 함, ManagementPortGuard·ManagementExposureTests).
  * gRPC 쪽에 Spring Boot 가 자동으로 거는 JWT 인증(GrpcServerOAuth2ResourceServerAutoConfiguration)은 application.properties
  * 에서 의도적으로 제외했다 — 사람용 JWT 는 기기 인증 수단이 아니다. 엣지는 TLS + 기기 자격 증명으로 별도 단계에서 인증한다.
  *

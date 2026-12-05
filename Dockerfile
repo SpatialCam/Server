@@ -32,7 +32,7 @@ WORKDIR /app
 # 힙 + 직접 + 메타스페이스·스레드가 한도 안에 들게 한다(넘으면 커널 OOM kill 보다 JVM OOM → 종료 → restart 가 낫다)
 ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=60 -XX:MaxDirectMemorySize=256m -XX:+ExitOnOutOfMemoryError"
 EXPOSE 8080 50051
-# 포트가 열렸는지만 본다(actuator 없음). 앱 기동 실패는 프로세스 종료로 드러난다
+# 앱 포트가 열렸는지만 본다(actuator 는 별도 management 포트 8081 — EXPOSE 하지 않는다). 앱 기동 실패는 프로세스 종료로 드러난다
 HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=3 \
   CMD bash -c '</dev/tcp/127.0.0.1/8080' || exit 1
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]

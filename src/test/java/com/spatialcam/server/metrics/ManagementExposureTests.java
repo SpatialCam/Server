@@ -75,6 +75,9 @@ class ManagementExposureTests {
     @Autowired
     PasswordEncoder passwordEncoder;
 
+    @Autowired
+    org.springframework.context.ApplicationContext context;
+
     RestClient app;
     RestClient management;
     ManagedChannel channel;
@@ -96,6 +99,19 @@ class ManagementExposureTests {
     void managementBindsToLoopbackByDefault() {
         assertThat(managementAddress).isEqualTo("127.0.0.1");
         assertThat(managementPort).isNotEqualTo(appPort).isNotEqualTo(GRPC_PORT);
+    }
+
+    /**
+     * gRPC health 를 앱 health 에 잇는 5초 주기 갱신은 꺼져 있다(유휴 상태의 DB health 확인 없음). gRPC health 서비스 자체는 남는다
+     * (DeviceAuthGrpcTests 가 기기 자격 증명을 요구하는 것을 본다).
+     */
+    @Test
+    void theGrpcHealthSchedulerIsOff() throws Exception {
+        // 클래스가 public 이 아니라 이름으로 찾는다(이름이 바뀌면 Class.forName 이 실패해 빈 통과가 되지 않는다)
+        Class<?> scheduler = Class.forName("org.springframework.boot.grpc.server.autoconfigure.health.GrpcServerHealthScheduler");
+        assertThat(context.getBeanNamesForType(scheduler)).isEmpty();
+        assertThat(context.getBeansOfType(io.grpc.BindableService.class).values())
+                .anyMatch(s -> s.bindService().getServiceDescriptor().getName().equals("grpc.health.v1.Health"));
     }
 
     /**
@@ -135,9 +151,15 @@ class ManagementExposureTests {
 
         for (String path : List.of("/actuator", "/actuator/metrics", "/actuator/env", "/actuator/beans",
                 "/actuator/heapdump", "/actuator/threaddump", "/actuator/loggers", "/actuator/configprops",
-                "/actuator/mappings", "/")) {
+                "/actuator/mappings", "/actuator/info", "/actuator/sbom", "/actuator/health/db",
+                "/actuator/health/liveness", "/actuator/health/readiness", "/actuator/health/ping",
+                "/actuator/prometheus/x", "/health/liveness", "/health/readiness", "/")) {
             assertThat(get(management, path, null).getStatusCode().value()).as("management %s", path).isEqualTo(404);
         }
+        // 공개 경로(로그인)도 이 포트에는 없다 — 보안 체인은 permitAll 이지만 매핑이 없다
+        assertThat(management.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("username", "x", "password", "y")).retrieve().toBodilessEntity().getStatusCode().value())
+                .isEqualTo(404);
 
         // 앱 보안 체인이 management 자식 컨텍스트에도 걸린다(그래서 /actuator/** 는 마지막 규칙 permitAll 로 열린다 — 막는 것은 네트워크).
         // 앱 API 는 이 포트에 없다: 토큰 없이는 체인이 401, 토큰이 있으면 매핑이 없어 404.
@@ -182,8 +204,31 @@ class ManagementExposureTests {
                 .contains("uri=\"/api/events/{eventId}\"")
                 .contains("uri=\"/api/events/{eventId}/hls/index.m3u8\"");
         assertThat(body).doesNotContain(marker, camera, eventId, episode, query, username);
+        // 매핑 없는 경로는 템플릿으로 접힌다(실제 경로가 라벨이 되지 않는 1차 방어)
+        // (운영처럼 정적 파일이 있으면 정적 처리기의 "/**", 없으면 NOT_FOUND)
+        assertThat(body).containsAnyOf("uri=\"NOT_FOUND\"", "uri=\"/**\"");
+        // gRPC 관측(Spring gRPC): 시리즈가 실제로 있고, 라벨 키는 이 집합뿐(peer·authority·기기 id 없음) — "없음"만 보면 빈 통과일 수 있다
+        List<String> grpc = body.lines().filter(l -> l.startsWith("grpc_server_")).toList();
+        assertThat(grpc).anyMatch(l -> l.startsWith("grpc_server_seconds_count{") && l.contains("rpc_method=\"SendMetadata\""));
+        assertThat(grpc.stream().flatMap(l -> labelKeys(l).stream()).collect(java.util.stream.Collectors.toSet()))
+                .isSubsetOf("application", "error", "grpc_status_code", "rpc_method", "rpc_service", "rpc_type");
         assertThat(body.lines().filter(l -> l.contains("uri=\"")).filter(l -> l.matches(".*uri=\"[^\"{]*[0-9a-f]{10}.*")))
                 .as("uri labels are templates, not concrete paths").isEmpty();
+    }
+
+    /** 시리즈 한 줄의 라벨 키들. */
+    private static java.util.Set<String> labelKeys(String line) {
+        int open = line.indexOf('{');
+        int close = line.lastIndexOf('}');
+        java.util.Set<String> keys = new java.util.TreeSet<>();
+        if (open < 0 || close < open) {
+            return keys;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("([a-zA-Z_][a-zA-Z0-9_]*)=\"").matcher(line.substring(open, close));
+        while (m.find()) {
+            keys.add(m.group(1));
+        }
+        return keys;
     }
 
     private ResponseEntity<String> get(RestClient client, String path, String bearer) {
