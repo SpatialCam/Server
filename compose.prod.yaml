@@ -54,8 +54,10 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
     # pg_stat_statements(쿼리별 평균·최대 시간 — 모니터링). 바꾸면 postgres 재시작이 필요하다(up -d --no-deps postgres).
     # 확장 생성·모니터 계정은 Flyway 가 아니라 deploy/monitoring-db.sh(수동, 멱등) — 스키마가 아니라 운영 설정이다
+    # track_utility=off: utility 문(ALTER ROLE … PASSWORD 등)은 정규화되지 않아 리터럴이 쿼리 텍스트로 남는다 — 모니터 비밀번호
+    # (\password 면 SCRAM verifier)가 pg_stat_statements 에 남고 pg_monitor 가 읽을 수 있었다(verify1204 실측). 앱 쿼리 통계에는 영향 없음
     command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=top",
-              "-c", "pg_stat_statements.max=2000"]
+              "-c", "pg_stat_statements.max=2000", "-c", "pg_stat_statements.track_utility=off"]
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:

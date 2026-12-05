@@ -463,6 +463,7 @@ compose 의 postgres `command`(shared_preload_libraries)를 읽게 재시작한�
 ```bash
 dc up -d --no-deps postgres
 dc logs --since 2m server | grep -iE 'error|hikari' | tail -5     # 30 s 안에 조용해지는지
+docker exec spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -Atc 'show pg_stat_statements.track_utility'   # off — 아래 \password 가 통계에 남지 않게(먼저 확인)
 sh deploy/monitoring-db.sh                 # pg_stat_statements ok · monitor role: login=true pg_monitor=true
 docker exec -it spatialcam-prod-postgres-1 psql -U spatialcam -d spatialcam -c '\password spatialcam_monitor'   # .env 의 MONITOR_DB_PASSWORD 와 같은 값
 ```

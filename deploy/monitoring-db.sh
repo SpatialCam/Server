@@ -8,8 +8,19 @@
 # 비밀번호는 이 스크립트가 다루지 않는다: 끝에서 psql 의 \password 가 묻는다(화면에 보이지 않고, 셸 기록·명령 인자·서버 로그에
 # 평문이 남지 않는다 — 해시로 바꿔 보낸다). 같은 값을 .env 의 MONITOR_DB_PASSWORD 에(영숫자만: openssl rand -hex 24).
 # 계정은 통계만 읽는다(pg_monitor = pg_read_all_stats·pg_read_all_settings·pg_stat_scan_tables). 테이블 데이터 권한은 없다.
+# compose 의 pg_stat_statements.track_utility=off 가 먼저여야 한다 — on 이면 비밀번호를 바꾸는 ALTER ROLE 문이 리터럴째
+# pg_stat_statements 에 남는다(pg_read_all_stats 로 읽힘). 이미 남았다면 SELECT pg_stat_statements_reset(); 뒤 비밀번호를 바꾼다.
 set -eu
 CONTAINER="${1:-spatialcam-prod-postgres-1}"
+
+# track_utility 가 off 가 아니면 여기서 멈춘다(확장·역할도 만들지 않고 비밀번호 안내도 내지 않는다)
+TU=$(docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -qtA -U spatialcam -d spatialcam -c "SHOW pg_stat_statements.track_utility" 2>/dev/null || true)
+if [ "$TU" != "off" ]; then
+    echo "stop: pg_stat_statements.track_utility=${TU:-unknown} (need off)." >&2
+    echo "  restart postgres with track_utility=off in compose first (dc up -d --no-deps postgres), then run this again." >&2
+    echo "  if a password was already set while it was on: SELECT pg_stat_statements_reset(); then change the password." >&2
+    exit 1
+fi
 
 docker exec -i -e PGOPTIONS="-c client_min_messages=warning" "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U spatialcam -d spatialcam <<'SQL'
 CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
