@@ -27,6 +27,15 @@
 - EC2 에서 `docker build`·`git clone` 을 하지 않는다 — 이미지는 ECR 의 태그로만(무엇이 돌고 있는지 = release.env 의 SHA).
 - `ufw` 를 켜지 않는다 — Docker 가 iptables 로 ufw 를 우회해 "막힌 줄 알았던 포트" 가 생긴다. 기준은 보안 그룹 + 127.0.0.1 publish.
 
+**첫 배포와 재배포는 길이 다르다**
+- **첫 배포**(docker·`~/spatialcam` 이 없는 인스턴스) — [실측-EC2 12-06] 순서: 0 → 1 → 2 → 3(13-1 의 모니터링 키도 이때 같이) →
+  13절 머리의 Compose·Engine 확인 → 4 → 13-3 → 5 → 13-2 의 확인 블록 → 6 → 13-4 → 13-5 → 7 → 10.
+  모니터링 키가 처음부터 `.env` 에 있으면 4절의 `dc up` 한 번으로 postgres 가 preload·`track_utility=off`·cgroup_parent 를 갖고 뜬다.
+  그래서 **13-3 의 postgres 재시작(`dc up -d --no-deps postgres`)과 13-2 의 "첫 적용" 재생성 두 줄은 하지 않는다** — 13-3 은
+  `track_utility` 확인 → `monitoring-db.sh` → `\password` 만, 13-2 는 확인 블록만(nginx 도 5절에서 처음 만들어질 때 cgroup_parent 가 들어간다).
+  Grafana 키가 아직 없으면 `QDRANT_READ_ONLY_API_KEY` 만 넣고 가도 된다(없으면 어떤 dc 명령도 통과하지 않는다) — 나머지는 13-5 전까지.
+- **재배포**: 8절. 모니터링 없이 돌던 스택에 모니터링을 처음 넣는 묶음이면 13절 머리의 순서(13-1 → 13-3 → 13-2 → 13-4 → 13-5)를 따른다.
+
 ---
 
 ## 0. 사용자 확인 (콘솔, 배포 전)
@@ -147,6 +156,30 @@ nano .env    # DB_PASSWORD·JWT_SECRET·ADMIN_PASSWORD·QDRANT_API_KEY 는 `open
              # 빈 S3_* 넷은 지우지 않는다, RAG_EVAL_MODE=false
 ```
 
+**선택지 — 비밀값을 붙여 넣지 않고 스크립트로 채운다**(값이 화면·셸 기록·명령 인자에 나오지 않는다). `.env.example` 을 한 줄씩 옮기며
+아래에 이름을 적은 **빈 `KEY=` 줄에만** 임의 값을 넣는다 — "빈 줄 전부"가 아니다(빈 S3_* 넷·`ANTHROPIC_API_KEY` 는 비어 있어야 한다):
+```bash
+( set -eu; umask 077; cd ~/spatialcam/app
+  test ! -e .env || { echo ".env 가 이미 있다 — 멈춤(덮어쓰지 않는다)" >&2; exit 1; }
+  while IFS= read -r line; do
+    case "$line" in
+      DB_PASSWORD=|QDRANT_API_KEY=)                   printf '%s%s\n' "$line" "$(openssl rand -hex 32)" ;;
+      JWT_SECRET=|ADMIN_PASSWORD=)                    printf '%s%s\n' "$line" "$(openssl rand -base64 48)" ;;
+      MONITOR_DB_PASSWORD=|QDRANT_READ_ONLY_API_KEY=) printf '%s%s\n' "$line" "$(openssl rand -hex 24)" ;;
+      *)                                              printf '%s\n' "$line" ;;
+    esac
+  done < .env.example > .env
+  chmod 600 .env; echo written )
+nano .env    # 남은 것만: ECR_REGISTRY, S3_BUCKET, (13-1) GRAFANA_CLOUD_* 셋, (llm 해석기를 쓸 때) SEARCH_INTERPRETER·ANTHROPIC_API_KEY
+grep -E '^[A-Z0-9_]+=$' .env                # 아직 빈 키 — 이름만 나온다(값이 있는 줄은 걸리지 않는다)
+#   끝났을 때 남아도 되는 것: S3_ENDPOINT S3_ACCESS_KEY S3_SECRET_KEY S3_PUBLIC_ENDPOINT, (rule 해석기면) ANTHROPIC_API_KEY
+```
+- `DB_PASSWORD`·`QDRANT_API_KEY` 는 hex 여도 된다(12-06 운영 첫 배포가 hex 32 바이트 — 문제 없음 [실측-EC2]). `JWT_SECRET` 은 **base64 여야 한다**
+  (서버가 base64 로 풀어 32바이트 이상을 요구한다), `MONITOR_DB_PASSWORD` 는 영숫자만(13-1).
+- `.env` 를 확인하는 식에서 키 이름은 `^[A-Z0-9_]+=` 로 잡는다 — 이름에 숫자가 있는 키(`S3_*`)가 있어 `^[A-Z_]+=` 는 그 줄을 놓친다.
+  값은 출력하지 않는다(`cut -d= -f1 .env`, 위 grep 처럼 이름만).
+- `ADMIN_PASSWORD` 를 이렇게 만들었으면 6절의 출고 때 `.env` 에서 읽어 쓴다(6절 3번) — 사본은 비밀번호 관리자에.
+
 사본은 비밀번호 관리자에만. `JWT_SECRET`·`DB_PASSWORD` 는 한 번 정하면 바꾸지 않는다(토큰 무효·DB 볼륨 비밀번호 불일치).
 
 **`GRPC_DEVICE_AUTH` 는 넣지 않는다**(기본 true = 기기 인증). 끄면 event_id 접두어 검사·본문 camera_id 검사도 함께 꺼진다. 서버는
@@ -160,10 +193,13 @@ gRPC 를 loopback 이 아닌 주소에 열 때 인증 끔을 거부하지만(이
 cd ~/spatialcam/app   # dc 함수는 2절
 # ECR 로그인 — 역할의 ReadOnly 권한, 토큰 12시간(배포 세션마다 한 번). 자격 증명은 ~/.docker/config.json(0600)에 남는다
 aws ecr get-login-password --region ap-northeast-2 | docker login --username AWS --password-stdin "$(grep ^ECR_REGISTRY= .env | cut -d= -f2)"
-dc pull                                  # 첫 pull: 임베딩 ≈ 3.9 GB — 같은 리전 ECR 이라 수 분 [추정]
+dcm pull                                 # 첫 pull: 임베딩 ≈ 3.9 GB — 같은 리전 ECR 이라 수 분 [추정]. `dc pull` 은 alloy 이미지를
+                                         # 받지 않는다(profiles: monitoring) — 프로필을 켠 dcm 이어야 13절 것까지 한 번에 받는다
 dc up -d postgres qdrant embedding server
 dc ps                                    # server healthy 까지 ≈ 20 s(노트북 실측 18 s) + 임베딩 모델 적재
 ```
+첫 기동 [실측-EC2 12-06]: 빈 DB 에 Flyway V1–V21 0.316 s, `Started ServerApplication` 10.9 s, WARN/ERROR 0. 모니터링 키가 `.env` 에 있었으므로
+postgres 는 처음부터 preload·`track_utility=off`·cgroup_parent 로 떴다(머리말 "첫 배포" — 13-3 의 재시작이 필요 없었다).
 
 확인:
 ```bash
@@ -193,10 +229,11 @@ cd ~/spatialcam/app
 NGINX_CONF_DIR=./deploy/nginx/bootstrap dc up -d nginx
 curl -s -o /dev/null -w '%{http_code}\n' http://app.spatialcam.site/.well-known/acme-challenge/x   # 404 = nginx 응답
 
-# 5-2. 먼저 staging 으로 시험(Let's Encrypt 실패 한도 보호) → 통과하면 실제 발급
-sudo certbot certonly --dry-run --webroot -w /var/www/certbot --cert-name spatialcam.site \
-     -d app.spatialcam.site -d edge.spatialcam.site --agree-tos -m <이메일> --no-eff-email
-sudo certbot certonly --webroot -w /var/www/certbot --cert-name spatialcam.site \
+# 5-2. 먼저 staging 으로 시험(Let's Encrypt 실패 한도 보호) → 통과했을 때만(&&) 실제 발급.
+#      --non-interactive: 붙여 넣은 다음 줄이 certbot 의 질문에 답으로 들어가지 않게(물을 일이 생기면 묻지 않고 실패한다)
+sudo certbot certonly --dry-run --non-interactive --webroot -w /var/www/certbot --cert-name spatialcam.site \
+     -d app.spatialcam.site -d edge.spatialcam.site --agree-tos -m <이메일> --no-eff-email \
+&& sudo certbot certonly --non-interactive --webroot -w /var/www/certbot --cert-name spatialcam.site \
      -d app.spatialcam.site -d edge.spatialcam.site --agree-tos -m <이메일> --no-eff-email
 sudo ls /etc/letsencrypt/live/spatialcam.site/        # fullchain.pem privkey.pem
 
@@ -224,17 +261,45 @@ openssl s_client -connect edge.spatialcam.site:443 -servername edge.spatialcam.s
 openssl s_client -connect <EIP>:443 -servername unknown.example </dev/null 2>&1 | grep -i alert   # handshake 거부
 curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: evil.example' http://<EIP>/       # 000(444, 응답 없음) — Host 를 반사해 301 하지 않는다
 curl -sI https://app.spatialcam.site/ | grep -icE '^strict-transport-security'      # 1 (앱 값은 숨기고 nginx 값 하나)
-curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
+curl -s -D - -o /dev/null https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
 #   CSP 의 img-src·media-src 에 https://<버킷>.s3.ap-northeast-2.amazonaws.com
+#   GET 으로 본다 — HEAD(`curl -sI`) 응답에는 CSP 가 없다(VM 실측: 같은 주소에 HEAD 는 200 뿐, GET 에는 있음). HSTS 는 nginx 가 붙여 HEAD 에도 있다
 ```
 
 ## 6. 첫 계정·카메라
 
-1. `https://app.spatialcam.site` → `admin` / `ADMIN_PASSWORD` 로그인. (이후 `.env` 의 `ADMIN_PASSWORD` 는 지워도 되지만 compose 가 비면
-   시작을 거부하므로 임의 값으로 바꿔 둔다 — 관리자가 이미 있으면 쓰이지 않는다.)
+1. 관리자 계정 `admin` / `ADMIN_PASSWORD` 는 첫 기동 때 만들어져 있다. **관리자 화면은 없다** — 대시보드는 운영자 계정으로 로그인하면
+   "운영자 계정은 대시보드를 사용할 수 없습니다" 화면(AdminBlocked)만 보여 준다. 관리자가 하는 일은 3번의 출고 하나이고 API 로만 한다.
+   (이후 `.env` 의 `ADMIN_PASSWORD` 는 지워도 되지만 compose 가 비면 시작을 거부하므로 임의 값으로 바꿔 둔다 — 관리자가 이미 있으면 쓰이지 않는다.)
 2. 평가 사용자 가입(대시보드).
-3. 카메라 출고: 관리자 화면 또는 `POST /api/admin/cameras {"cameraId":"cam-eval64-01"}` → 응답의 `deviceSecret` 은 **한 번만** 나온다.
-   사용자가 Jetson 의 `DEVICE_SECRET_FILE`(0600)에 직접 옮긴다 — 채팅·로그·argv 금지.
+3. 카메라 출고: **API 로만** — `POST /api/admin/cameras {"cameraId":"cam-eval64-01"}` → 201 `{cameraId, deviceSecret}`. `deviceSecret` 은
+   이 응답에 **한 번만** 나온다(다시 조회·재발급하는 기능이 없다 — 잃으면 다른 id 로 다시 출고). 사용자가 Jetson 의
+   `DEVICE_SECRET_FILE`(0600)에 직접 옮긴다 — 채팅·로그·argv 금지. **같은 값이 4번의 claim 에도 필요하다**(대시보드 입력 칸).
+   쿠키로 부르는 POST 는 CSRF 토큰이 필요하므로 순서는 login → `GET /api/auth/me`(XSRF-TOKEN 쿠키 발급) → 출고(`X-XSRF-TOKEN` 헤더) → logout:
+   ```bash
+   # EC2(ubuntu) 또는 노트북. 응답은 화면에 내지 않고 0600 파일로만 받는다. 비밀번호는 argv 가 아니라 stdin(--data @-)으로
+   ( set -eu; umask 077; B=https://app.spatialcam.site; CAM=cam-eval64-01
+     OUT=~/provision-$CAM.json; test ! -e "$OUT" || { echo "$OUT 가 이미 있다 — 멈춤" >&2; exit 1; }
+     D=$(mktemp -d); trap 'rm -rf "$D"' EXIT                    # 쿠키 jar(로그인 토큰이 들어 있다)는 끝나면 폴더째 지운다
+     printf 'admin password: ' >&2; stty -echo; IFS= read -r p; stty echo; echo >&2      # 입력은 화면에 보이지 않는다
+     printf '{"username":"admin","password":"%s"}' "$p" \
+       | curl -sS -o /dev/null -w 'login %{http_code}\n' -c "$D/jar" -H 'Content-Type: application/json' --data @- "$B/api/auth/login"   # 200
+     unset p
+     curl -sS -o /dev/null -w 'me %{http_code}\n' -b "$D/jar" -c "$D/jar" "$B/api/auth/me"                                             # 200
+     X=$(awk '$6 == "XSRF-TOKEN" { print $7 }' "$D/jar"); test -n "$X" || { echo "XSRF-TOKEN 쿠키 없음 — 멈춤" >&2; exit 1; }
+     code=$(curl -sS -o "$D/resp" -w '%{http_code}' -b "$D/jar" -H "X-XSRF-TOKEN: $X" -H 'Content-Type: application/json' \
+              -d "{\"cameraId\":\"$CAM\"}" "$B/api/admin/cameras")
+     if [ "$code" = 201 ]; then mv "$D/resp" "$OUT"; echo "provision 201 → $OUT (0600)"
+     else echo "provision $code — 출고되지 않음" >&2; fi          # 409 = 아래 겹침 규칙·이미 있는 id, 403 = X-XSRF-TOKEN 빠짐·관리자 아님
+     curl -sS -o /dev/null -w 'logout %{http_code}\n' -X POST -b "$D/jar" -H "X-XSRF-TOKEN: $X" "$B/api/auth/logout"                   # 204
+   )
+   ```
+   - `printf`·`read` 는 셸 내장이라 비밀번호가 프로세스 목록에 남지 않는다. 비밀번호에 `"`·`\` 가 있으면 JSON 이 깨진다(3절처럼 base64·hex 로
+     만든 값에는 없다). 3절의 스크립트로 만들어 값을 본 적이 없으면 `read` 줄 대신 `p=$(grep '^ADMIN_PASSWORD=' ~/spatialcam/app/.env | cut -d= -f2-)`(EC2 에서).
+   - `X-XSRF-TOKEN` 값은 비밀이 아니다(같은 출처 증명용) — argv 에 있어도 된다. login 응답 본문에는 토큰이 있으므로 `-o /dev/null`.
+   - logout 은 쿠키를 지우라는 응답일 뿐 토큰을 폐기하지 않는다(JWT — 만료까지 유효). 그래서 jar 를 지우는 것(trap)이 실제 정리다.
+   - `~/provision-<id>.json` 을 `cat` 하지 않는다. `deviceSecret` 값(url-safe base64, 따옴표 안)을 Jetson 의 `DEVICE_SECRET_FILE` 과 4번의
+     claim 에 옮긴 뒤 파일을 지운다(`shred -u`). 옮기는 길은 사용자가 정한다(SSH 가 없으므로 EC2 에서 받았으면 화면을 거치게 된다 — 세션 로깅이 꺼져 있어야 한다, 0절).
    - **camera_id 겹침 규칙**: 엣지 event_id 는 `"<camera_id>-…"` 이고 서버는 그 접두어로 기기를 가른다. 그래서 기존 id 와 `-` 경계로
      이어지는 id 는 **양방향으로** 출고되지 않는다 — 기존 `cam-1` 이 있으면 `cam-1-2`(아래), 기존 `cam-1-2` 가 있으면 `cam-1`(위)이
      **409**("cameraId must not extend, or be extended by, an existing camera id at a '-' boundary …", 상대 id 는 응답에 없음).
@@ -249,7 +314,7 @@ curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
      못하지만, id 를 맞혀 선점하면 긴 쪽 기기의 이벤트·클립이 거부된다). 둘 중 한 기기를 **새 id 로 다시 출고** — 겹치지 않는 새 id 로
      출고 → 새 `deviceSecret` 을 사용자가 그 Jetson 의 `DEVICE_SECRET_FILE` 에 옮기고 엣지 `CAMERA_ID` 를 새 id 로 바꿔 재시작 → 주인이
      대시보드에서 새 카메라를 claim. 옛 id 의 이벤트·프로필은 옛 카메라에 남는다(옮기는 기능 없음) — 어느 쪽을 바꿀지는 그 영향을 보고 정한다.
-4. 평가 사용자가 대시보드에서 카메라 claim.
+4. 평가 사용자가 대시보드에서 카메라 claim — 카메라 id 와 3번의 `deviceSecret` 을 넣는다(`POST /api/cameras {cameraId, deviceSecret}`).
 
 ## 7. 링크·업로드 smoke check (배포·재기동마다)
 
@@ -263,6 +328,20 @@ curl -sI https://app.spatialcam.site/ | grep -iE '^HTTP|content-security-policy'
    (노트북에서 `aws ec2 describe-instances` 의 `MetadataOptions.HttpPutResponseHopLimit`). 고치면 30 s 안에 링크가 돌아온다.
 5. 실제 회선에서: 노트북(Wi-Fi)·휴대폰(LTE)에서 각각 틀린 로그인 → 한쪽의 잠금이 다른 쪽에 번지지 않는다(4절 시험의 실전판).
 6. 백업이 돌고 있다: `aws s3 ls --region ap-northeast-2 s3://<버킷>/backups/ | tail -1` 의 날짜가 오늘(또는 어제 03:15 KST 이후), `tail -3 ~/backups/backup.log` 에 FAILED 없음.
+
+서버 쪽 대조(엣지가 보냈다는 수와 맞추기) — 방금 올라온 것만 센다:
+```bash
+CAM=<camera_id>
+dc exec -T postgres psql -U spatialcam -d spatialcam -Atc "
+  select 'events',   count(*) from events             where camera_id = '$CAM' and received_at > now() - interval '30 minutes'
+  union all select 'clips',    count(*) from clips              where camera_id = '$CAM' and received_at > now() - interval '30 minutes'
+  union all select 'segments', count(*) from recording_segments where camera_id = '$CAM' and received_at > now() - interval '30 minutes';"
+```
+- `events.raw` 는 **bytea**(eventDTO 원본 직렬화)라 `raw->>'…'` 를 쓸 수 없다(`operator does not exist: bytea ->> unknown`). 필드로 가를 때는
+  컬럼(`type`·`camera_id`·`wall_time`·`received_at`)이나 jsonb 인 `payload` 를 쓴다 — 예: `select type, count(*) from events where … group by type`.
+- nginx 로그의 `[warn] … delaying request, excess: …, by zone "edge_req"` 는 **정상**이다 — edge 블록의 `limit_req burst=40`(nodelay 없음)이
+  몰린 요청을 늦춰서 통과시킨 것이고 거부가 아니다(12-06 운영 첫 업로드에서 3건 [실측-EC2]). 거부는 `[error] … limiting requests` 이고
+  엣지에는 8 RESOURCE_EXHAUSTED 로 간다 — 이쪽이 보이면 확인한다.
 
 시스템 테스트 전체는 `.local/plans/ec2_deploy_plan.md` §8(포트, 누출 grep, 백업 복원 등).
 
@@ -289,6 +368,15 @@ done
 docker image prune -f
 ```
 그 뒤 7절. nginx 설정이 바뀌었으면 `docker exec spatialcam-prod-nginx-1 nginx -t && docker exec spatialcam-prod-nginx-1 nginx -s reload`.
+
+**배포 전 Flyway 대조를 스크립트로 할 때**(적용된 버전·checksum 을 기준표와 비교): **행 수가 0 이면 실패**로 판정하게 쓴다. 질의가 실패하거나
+컨테이너 이름이 틀려 입력이 비면, "다른 줄이 없다"만 보는 비교는 OK 를 낸다(빈 입력이 OK 로 판정된 일이 있었다).
+```bash
+dc exec -T postgres psql -U spatialcam -d spatialcam -Atc \
+  "select version, checksum from flyway_schema_history where success order by installed_rank" > /tmp/flyway.now
+N=$(wc -l < /tmp/flyway.now); [ "$N" -gt 0 ] || echo "Flyway 행 0 — 대조하지 않고 멈춤" >&2
+[ "$N" -gt 0 ] && diff <기준표 파일> /tmp/flyway.now && echo "flyway OK ($N rows)"      # 기준표 줄 수와 N 도 같아야 한다(diff 가 본다)
+```
 **되돌리기**: 이전 REL·SUM 으로 2절 받기(묶음은 버킷 `deploy/` 에 남아 있다) → ECR 재로그인(4절 첫 줄) → `dc pull server embedding && dc up -d server embedding`.
 ECR 은 최근 5개 이미지만 남는다 —
 그보다 오래된 SHA 는 노트북에서 다시 release. Flyway 는 되돌리지 않으므로 마이그레이션이 든 배포는 앞으로만 고친다.
@@ -406,8 +494,8 @@ command -v claude || echo "claude not on PATH"
 - 서브넷 192.168.230.0/28(mon-net)·192.168.231.0/28(mon-egress)을 바꾸면 compose 의 server·alloy 고정 주소, config.alloy 의 server
   주소, imds-block.service, 이 절의 grep 값을 같이 바꾼다.
 
-Compose·Engine 확인(비재귀 bind `bind.recursive: disabled` 와 `!override` 를 쓴다 — VM 에서 Compose v5.1.4·Engine 29.5.3 으로 확인,
-최소 버전은 확인하지 않았다):
+Compose·Engine 확인(비재귀 bind `bind.recursive: disabled` 와 `!override` 를 쓴다 — VM 에서 Compose v5.1.4·Engine 29.5.3, EC2 에서
+Compose v5.8.1·Engine 29.10.1(cgroup driver systemd·v2, iptables nf_tables)로 확인 [실측-EC2 12-06], 최소 버전은 확인하지 않았다):
 ```bash
 docker compose version; docker version --format '{{.Server.Version}}'
 docker info --format '{{.CgroupDriver}}'      # systemd — 아니면(cgroupfs) 멈춘다: 컨테이너는 뜨지만 cgroup_parent 경로가 달라
@@ -433,7 +521,8 @@ grep -cE '^MANAGEMENT_' .env                                                    
 server 도 env_file 로 같은 .env 를 읽지만 --no-deps 라 건드리지 않는다. 다음 server 재배포 때 함께 반영) → 옛 토큰 폐기.
 
 **13-2. 노출 확인**
-첫 적용(13-3 다음 — postgres 는 이미 재생성됨):
+(첫 배포에서는 아래 재생성 두 줄을 하지 않는다 — 머리말. 5절 뒤에 "매 재배포" 확인 블록만.)
+모니터링 첫 적용(13-3 다음 — postgres 는 이미 재생성됨):
 ```bash
 dc up -d --no-deps qdrant embedding server   # qdrant 는 읽기 전용 키를 새로 읽는다(재생성). 서버 ≈ 1분 중단
 dc up -d --no-deps nginx                     # cgroup_parent·conf(/actuator 404) — 443/80 수 초 중단. reload 로는 cgroup 이 안 바뀐다
@@ -466,6 +555,7 @@ docker run --rm --network spatialcam-prod_app-net --entrypoint curl $NG -s -m 3 
 
 **13-3. Postgres — pg_stat_statements·모니터 계정**
 compose 의 postgres `command`(shared_preload_libraries)를 읽게 재시작한다 — 수 초 동안 서버 요청이 실패하고 Hikari 가 다시 붙는다.
+**첫 배포**(4절에서 postgres 를 이 compose 로 처음 만든 경우)에는 아래 첫 두 줄(재시작·Hikari 확인)을 건너뛰고 `show …track_utility` 부터 한다.
 ```bash
 dc up -d --no-deps postgres
 dc logs --since 2m server | grep -iE 'error|hikari' | tail -5     # 30 s 안에 조용해지는지
