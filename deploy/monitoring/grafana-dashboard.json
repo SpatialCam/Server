@@ -44,6 +44,30 @@
         "includeAll": false,
         "multi": false,
         "description": "Alloy remote_write 의 external label(config.alloy, SPATIALCAM_ENV — 비우면 prod). 운영과 verify1204 가 같은 스택으로 보낼 때 섞이지 않게"
+      },
+      {
+        "name": "camera",
+        "label": "카메라(엣지)",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${ds}"
+        },
+        "query": {
+          "query": "label_values(edge_exporter_up, camera)",
+          "refId": "camera"
+        },
+        "definition": "label_values(edge_exporter_up, camera)",
+        "refresh": 2,
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "description": "엣지(Jetson) 행 전용. 엣지 시리즈에는 env 라벨이 없고 camera 하나뿐이다 — 엣지 패널은 env 를 쓰지 않는다. 범위 안에 엣지 수집이 없으면 목록이 비지만 All(.*) 로 식은 그대로 돈다"
       }
     ]
   },
@@ -1455,6 +1479,586 @@
           }
         }
       ]
+    },
+    {
+      "type": "row",
+      "title": "엣지 (Jetson) — 변수 camera, env 무관",
+      "id": 45,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 102
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "추론 fps (yolo·depth, 기준 15)",
+      "id": 46,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 103
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 15
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (camera) (rate(edge_frames_inferred_total{camera=~\"$camera\",stage=\"yolo\"}[1m]))",
+          "legendFormat": "yolo {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (camera) (rate(edge_frames_inferred_total{camera=~\"$camera\",stage=\"depth\"}[1m]))",
+          "legendFormat": "depth {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "초당 추론 프레임 = rate(edge_frames_inferred_total[1m]). 선은 SRS 4.2·6.1 의 최소 15 FPS. edge_yolo_fps 는 시작 뒤 누적 평균이라 쓰지 않는다(지금 속도가 아니다). 값 없음은 0 으로 보인다: 엣지가 돌지 않는 동안에는 로그 기반 지표가 멈춘다."
+    },
+    {
+      "type": "timeseries",
+      "title": "프레임·큐 드롭 (5분) · 큐 깊이",
+      "id": 47,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 103
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^깊이 /"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (camera, stage) (increase(edge_frames_dropped_total{camera=~\"$camera\"}[5m]))",
+          "legendFormat": "프레임 드롭 {{stage}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (camera, queue) (increase(edge_queue_dropped_total{camera=~\"$camera\"}[5m]))",
+          "legendFormat": "큐 드롭 {{queue}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "max by (camera, queue) (edge_queue_depth{camera=~\"$camera\"})",
+          "legendFormat": "깊이 {{queue}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "왼쪽 축: 5분 동안 버린 수. 오른쪽 축: 큐 깊이(지금 값). 값 없음은 0 으로 보인다: 엣지가 돌지 않는 동안에는 로그 기반 지표가 멈춘다. 프로세스별 총계 카운터라 엣지 프로세스가 다시 뜨면 0 으로 돌아간다 — increase 가 reset 은 처리하지만, 짧게 돌고 바로 다른 프로세스가 뜨면 마지막 증가분이 안 잡힐 수 있다."
+    },
+    {
+      "type": "timeseries",
+      "title": "Jetson 메모리·swap (기준 7 GB)",
+      "id": 48,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 103
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 7516192768
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (camera) (jetson_ram_used_bytes{camera=~\"$camera\"})",
+          "legendFormat": "used {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (camera) (jetson_ram_total_bytes{camera=~\"$camera\"})",
+          "legendFormat": "total {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "max by (camera) (jetson_swap_used_bytes{camera=~\"$camera\"})",
+          "legendFormat": "swap used {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "tegrastats 값(CPU·GPU 공유 메모리). 선은 SRS 6.3 의 7 GB — 여기서는 7 GiB(7×1024³)로 그었다."
+    },
+    {
+      "type": "timeseries",
+      "title": "Jetson CPU(코어 평균)·GPU 사용률",
+      "id": 49,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 110
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.7
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "avg by (camera) (jetson_cpu_utilization_ratio{camera=~\"$camera\"})",
+          "legendFormat": "CPU 코어 평균 {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (camera) (jetson_gpu_utilization_ratio{camera=~\"$camera\"})",
+          "legendFormat": "GPU {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "선은 SRS 6.3 의 CPU 평균 70% — CPU 선에만 해당한다(GPU 기준은 없다)."
+    },
+    {
+      "type": "timeseries",
+      "title": "Jetson 온도(zone) · 전력(VDD_IN)",
+      "id": 50,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 110
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^전력 /"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "watt"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (camera, zone) (jetson_temperature_celsius{camera=~\"$camera\"})",
+          "legendFormat": "{{zone}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (camera) (jetson_power_watts{camera=~\"$camera\",rail=\"VDD_IN\"})",
+          "legendFormat": "전력 VDD_IN {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "왼쪽 축: 온도(°C, zone 별). 오른쪽 축: 보드 입력 전력(W)."
+    },
+    {
+      "type": "timeseries",
+      "title": "엣지 이벤트 종류별 (5분) · 전송 실패",
+      "id": 51,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 110
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (camera, type) (increase(edge_events_total{camera=~\"$camera\"}[5m]))",
+          "legendFormat": "{{type}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (camera) (increase(edge_event_sent_total{camera=~\"$camera\"}[5m]))",
+          "legendFormat": "전송됨 {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (camera, kind) (increase(edge_event_failures_total{camera=~\"$camera\"}[5m]))",
+          "legendFormat": "실패 {{kind}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "값 없음은 0 으로 보인다: 엣지가 돌지 않는 동안에는 로그 기반 지표가 멈춘다. 프로세스별 총계 카운터라 엣지 프로세스가 다시 뜨면 0 으로 돌아간다 — increase 가 reset 은 처리하지만, 짧게 돌고 바로 다른 프로세스가 뜨면 마지막 증가분이 안 잡힐 수 있다."
+    },
+    {
+      "type": "timeseries",
+      "title": "엣지 업로드 결과 (5분) · 마지막 지연",
+      "id": 52,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 117
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^last lag /"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (camera, kind, result) (increase(edge_upload_total{camera=~\"$camera\"}[5m]))",
+          "legendFormat": "{{kind}} {{result}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (camera) (edge_upload_last_lag_seconds{camera=~\"$camera\"})",
+          "legendFormat": "last lag {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "왼쪽 축: 5분 동안의 업로드 수(kind·result — ok 가 아닌 것이 보이면 확인). 오른쪽 축: 마지막 업로드의 지연(초). 값 없음은 0 으로 보인다: 엣지가 돌지 않는 동안에는 로그 기반 지표가 멈춘다. 프로세스별 총계 카운터라 엣지 프로세스가 다시 뜨면 0 으로 돌아간다 — increase 가 reset 은 처리하지만, 짧게 돌고 바로 다른 프로세스가 뜨면 마지막 증가분이 안 잡힐 수 있다."
+    },
+    {
+      "type": "timeseries",
+      "title": "엣지 밀린 것 (outbox·dead-letter·스풀)",
+      "id": 53,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 117
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (camera) (edge_event_outbox_depth{camera=~\"$camera\"})",
+          "legendFormat": "outbox {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (camera) (edge_event_deadletter_depth{camera=~\"$camera\"})",
+          "legendFormat": "dead-letter {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (camera, kind) (edge_spool_pending{camera=~\"$camera\"})",
+          "legendFormat": "스풀 pending {{kind}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (camera, kind) (edge_spool_dead{camera=~\"$camera\"})",
+          "legendFormat": "스풀 dead {{kind}} {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "지금 쌓여 있는 수(게이지). 값이 없으면 0 으로 바꾸지 않고 비워 둔다 — 엣지가 꺼져 있을 때 '밀린 것 0' 으로 읽히지 않게."
+    },
+    {
+      "type": "stat",
+      "title": "엣지 수집 상태 · 로그 마지막 줄 나이",
+      "id": 54,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 117
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^로그 마지막 줄 나이 /"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (camera) (edge_exporter_up{camera=~\"$camera\"})",
+          "legendFormat": "exporter {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (camera) (jetson_tegrastats_up{camera=~\"$camera\"})",
+          "legendFormat": "tegrastats {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "max by (camera) (edge_redis_up{camera=~\"$camera\"})",
+          "legendFormat": "redis {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "max by (camera) (edge_log_last_line_age_seconds{camera=~\"$camera\"})",
+          "legendFormat": "로그 마지막 줄 나이 {{camera}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ],
+      "description": "1 = 정상, 0 = 내려감. 로그 마지막 줄 나이가 계속 늘면 엣지 프로세스가 돌지 않는 것이다(대부분의 시간이 그렇다). 값이 아예 없으면 Jetson 의 Alloy·exporter 가 꺼져 있다."
     }
   ]
 }
