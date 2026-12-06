@@ -613,10 +613,12 @@ Grafana Cloud → Explore: `up{job=~"spatialcam-.*"}` 다섯 job(server·postgre
 검색 한 번 뒤 `spatialcam_search_seconds_count`. 무료 한도가 빠듯하면 config.alloy 의 "검색 구간 히스토그램 버킷" rule 주석을 풀고 `dcm restart alloy`.
 alloy 로그에 "statistics indicate some data was not written" 이 매분 나는지도 본다 — 리허설의 Prometheus 3.8 수신기에서는 났지만 데이터는
 빠짐없이 들어갔다(응답 헤더 집계 차이로 판단). Grafana Cloud 에서 나면 Explore 의 job 별 시리즈 수를 대조표와 맞춰 본다.
-대시보드: Grafana → Dashboards → New → Import → `deploy/monitoring/grafana-dashboard.json`, 데이터 소스(변수 ds)는 그 스택의 Prometheus.
-JSON 이 바뀐 배포 뒤에는 같은 방법으로 **다시 Import** 한다(uid `spatialcam-overview` 가 같아 Import 화면에서 덮어쓰기를 고른다).
-맨 아래 "엣지 (Jetson)" 행은 Jetson 의 Alloy 가 보내는 지표다(서버 Alloy·이 절의 설정과 무관) — 엣지 시리즈에는 `env` 라벨이 없어 변수 env 가
-아니라 **변수 camera** 로 고른다. 엣지가 돌지 않는 동안 로그 기반 패널은 0 또는 빈 값이다.
+대시보드는 JSON 두 개다 — 각각 Grafana → Dashboards → New → Import, 데이터 소스(변수 ds)는 그 스택의 Prometheus:
+- 서버: `deploy/monitoring/grafana-dashboard.json`(uid `spatialcam-overview`, 변수 env).
+- 엣지: `deploy/monitoring/grafana-dashboard-edge.json`(uid `spatialcam-edge`, 변수 camera). Jetson 의 Alloy 가 보내는 지표라 서버 Alloy·이 절의
+  설정과 무관하다. 엣지 시리즈의 라벨은 camera 하나라 변수 env 로는 고를 수 없다. 엣지가 돌지 않는 동안 로그 기반 패널은 0 또는 빈 값이다.
+
+JSON 이 바뀐 배포 뒤에는 바뀐 쪽을 같은 방법으로 **다시 Import** 한다(uid 가 같아 Import 화면에서 덮어쓰기를 고른다).
 지표 이름은 리허설 수신기에서 대조했다(트래픽이 있어야 생기는 수신·gRPC·인덱싱 지표는 첫 업로드 뒤에 채워진다).
 컨테이너 패널의 범례는 서비스 이름이다(`count by (name) (container_memory_working_set_bytes{env="prod"})` → 6). 이름은 compose 의
 `cgroup_parent` 가 만든 cgroup 경로에서 읽는다(docker 소켓 없음). `id:<12자>` 로 보이는 것은 cgroup_parent 가 없는 컨테이너다.
