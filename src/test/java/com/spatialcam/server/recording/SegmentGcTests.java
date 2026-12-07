@@ -31,6 +31,7 @@ import com.spatialcam.server.search.SearchStore;
 
 /**
  * 고아 조각 GC(Proto 79c3240): 24 h 지난 조각 중 연결된 체류(기재 또는 시각 창)의 이벤트가 하나도 없는 것만 지운다. 실제 Postgres·S3.
+ * 행은 GC 가, 오브젝트는 커밋 뒤 StoragePurger 가 지운다(V22 삭제 대기열) — 시험은 purge() 를 직접 불러 기다리지 않는다.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.grpc.server.port=0",
@@ -68,6 +69,15 @@ class SegmentGcTests {
 
     @Autowired
     SegmentGc gc;
+
+    @Autowired
+    com.spatialcam.server.storage.StoragePurger purger;
+
+    @Autowired
+    com.spatialcam.server.storage.StorageDeletions deletions;
+
+    @Autowired
+    org.springframework.transaction.support.TransactionTemplate tx;
 
     private RestClient http;
     private String alice;
@@ -123,6 +133,7 @@ class SegmentGcTests {
                 .params(run, lonely).update();
 
         assertThat(gc.sweep()).isGreaterThanOrEqualTo(2);
+        purger.purge();
 
         assertThat(indexes(run)).containsExactly(1, 2, 3);
         assertThat(indexes(lonely)).isEmpty();
@@ -135,6 +146,7 @@ class SegmentGcTests {
         assertThat(storage.read(key(fresh, 0, ".ts"))).isPresent();
         assertThat(jdbc.sql("select count(*) from segment_episodes where run_id = ?").param(lonely).query(Integer.class)
                 .single()).isZero();   // cascade
+        assertThat(pendingDeletions()).isZero();   // 대기열에 남은 것 없음
     }
 
     /**
@@ -163,6 +175,7 @@ class SegmentGcTests {
             while (!indexes(orphan).isEmpty() && sweeps++ < 100) {
                 gc.sweep();
             }
+            purger.purge();
             assertThat(indexes(orphan)).isEmpty();
             assertThat(storage.read(key(orphan, 0, ".ts"))).isEmpty();
             kept.forEach(r -> assertThat(indexes(r)).containsExactly(0));
@@ -172,21 +185,65 @@ class SegmentGcTests {
         }
     }
 
-    /** 검토 864107b: 재시도 대기 key 라도 그사이 재전송으로 행이 다시 생겼으면 지우지 않는다. 행 없는 key 는 지운다. */
+    /** 검토 864107b: 삭제 대기 key 라도 그사이 재전송으로 행이 다시 생겼으면 지우지 않는다. 행 없는 key 는 지운다. */
     @Test
-    void retriedKeysAreDroppedWhenARetransmissionBroughtTheRowBack() {
+    void pendingKeysAreDroppedWhenARetransmissionBroughtTheRowBack() {
         long t = base.toEpochMilli();
         String run = process + "-r1";
         segment(camera, run, 0, t, t + 10_000, 1, List.of());   // 방금 받음 → 이번 주기 대상 아님
         storage.put(key(run, 0, ".ts"), new byte[] {1}, "video/mp2t");
-        storage.put(key(run, 7, ".ts"), new byte[] {1}, "video/mp2t");   // 행 없음 — 지난번 실패한 고아
-        gc.retryLater(key(run, 0, ".ts"));
-        gc.retryLater(key(run, 7, ".ts"));
+        storage.put(key(run, 7, ".ts"), new byte[] {1}, "video/mp2t");   // 행 없음 — 지난번에 지우지 못한 고아
+        String lock = com.spatialcam.server.clip.SegmentStore.lockKey(camera, run);
+        tx.executeWithoutResult(status -> {
+            deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.SEGMENT, key(run, 0, ".ts"), false, lock);
+            deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.SEGMENT, key(run, 7, ".ts"), false, lock);
+        });
 
         gc.sweep();
+        purger.purge();
 
         assertThat(storage.read(key(run, 0, ".ts"))).isPresent();
         assertThat(storage.read(key(run, 7, ".ts"))).isEmpty();
+        assertThat(pendingDeletions()).isZero();
+    }
+
+    /**
+     * 검토 12-07 #1: 행 삭제가 커밋되지 않으면 오브젝트도 지워지지 않는다. 예전에는 트랜잭션 안에서 S3 를 먼저 지워, 커밋이 실패하면
+     * 행만 되살아나 재생이 "segment object missing" 이 됐다. 바깥 트랜잭션을 롤백해 "커밋 실패" 를 재현한다.
+     */
+    @Test
+    void objectsSurviveWhenTheRowDeletionDoesNotCommit() {
+        long t = base.toEpochMilli();
+        String lonely = process + "-r2";   // 이벤트가 없는 체류만 적힌 run — 고아
+        segment(camera, lonely, 0, t, t + 10_000, 2, List.of(process + "-ep9"));
+        storage.put(key(lonely, 0, ".ts"), new byte[] {1}, "video/mp2t");
+        jdbc.sql("update recording_segments set received_at = now() - interval '25 hours' where run_id = ?")
+                .param(lonely).update();
+
+        tx.executeWithoutResult(status -> {
+            assertThat(gc.sweepRun(camera, lonely, Instant.now().minus(24, ChronoUnit.HOURS))).isEqualTo(1);
+            assertThat(indexes(lonely)).isEmpty();          // 이 트랜잭션 안에서는 지워졌다
+            assertThat(pendingDeletions()).isPositive();    // 지울 key 가 같은 트랜잭션에 적혔다
+            status.setRollbackOnly();
+        });
+        purger.purge();
+
+        assertThat(indexes(lonely)).containsExactly(0);                    // 행이 되살아났고
+        assertThat(storage.read(key(lonely, 0, ".ts"))).isPresent();       // 오브젝트도 그대로
+        assertThat(pendingDeletions()).isZero();                           // 적은 것도 같이 롤백
+
+        // 같은 고아를 정상 커밋으로 다시 지우면 행·오브젝트 모두 사라진다
+        assertThat(gc.sweepRun(camera, lonely, Instant.now().minus(24, ChronoUnit.HOURS))).isEqualTo(1);
+        purger.purge();
+        assertThat(indexes(lonely)).isEmpty();
+        assertThat(storage.read(key(lonely, 0, ".ts"))).isEmpty();
+        assertThat(pendingDeletions()).isZero();
+    }
+
+    /** 이 시험 카메라의 조각 삭제 대기 수(다른 시험이 남긴 행과 섞이지 않게 카메라 접두어로). */
+    private int pendingDeletions() {
+        return jdbc.sql("select count(*) from storage_deletions where starts_with(object_key, ?)")
+                .param("segments/" + camera + "/").query(Integer.class).single();
     }
 
     private String key(String run, int index, String ext) {
