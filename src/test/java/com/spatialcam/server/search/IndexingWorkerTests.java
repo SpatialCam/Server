@@ -1076,6 +1076,34 @@ class IndexingWorkerTests {
         assertThat(qdrant.retrieve(b).orElseThrow().vectors()).containsKey("frame");
     }
 
+    /**
+     * 지운 이벤트(V23)의 포인트를 지운다. Qdrant 가 실패하면 기록을 "아직" 으로 두고 다음 사이클에 다시 한다. 다른 이벤트의 포인트는
+     * 그대로다.
+     */
+    @Test
+    void vectorsOfDeletedEventsAreRemovedAndRetriedAfterAQdrantFailure() {
+        worker.deletedVectors(new DeletedVectorStore(db));
+        String gone = save(fall("unknown-1"));
+        String kept = save(fall("unknown-2"));
+        worker.cycle();
+        assertThat(pointCount()).isEqualTo(2);
+        db.sql("insert into deleted_events (event_id, camera_id) values (?, ?)").params(gone, CAMERA).update();
+        db.sql("delete from events where event_id = ?").param(gone).update();
+
+        qdrant.failFor.put(gone, http("qdrant", 503));
+        worker.cycle();
+        assertThat(pointCount()).isEqualTo(2);
+        assertThat(db.sql("select vectors_purged_at is null from deleted_events where event_id = ?").param(gone)
+                .query(Boolean.class).single()).isTrue();
+
+        qdrant.failFor.clear();
+        worker.cycle();
+        assertThat(qdrant.retrieve(gone)).isEmpty();
+        assertThat(qdrant.retrieve(kept)).isPresent();
+        assertThat(db.sql("select vectors_purged_at is not null from deleted_events where event_id = ?").param(gone)
+                .query(Boolean.class).single()).isTrue();
+    }
+
     @Test
     void firstReadyCreatesTheCollectionAndIndexesTextOnlyForIndexableTypes() {
         String fall = save(fall("unknown-1"));

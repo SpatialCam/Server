@@ -437,6 +437,42 @@ class SearchApiTests {
         assertThat(again).hasSize(10).doesNotContainAnyElementsOf(first.subList(0, 4));
     }
 
+    /**
+     * 이벤트 삭제(DELETE /api/events/{id}) 뒤의 검색: 지운 이벤트는 바로 결과에서 빠지고(색인에 남아 있어도 DB 에 있는 이벤트만 낸다),
+     * 워커가 곧 그 포인트를 색인에서 지운다. 다른 이벤트는 그대로 검색된다.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aDeletedEventLeavesTheSearchResultsAndThenTheIndex() throws Exception {
+        String gone = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String kept = save(fall(camA, "2026-11-24T19:05:00+09:00"));
+        indexed(gone, kept);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items")))
+                .contains(gone, kept);
+        assertThat(qdrantClient.retrieve(gone)).isPresent();
+
+        assertThat(http.delete().uri("/api/events/" + gone).header("Authorization", "Bearer " + alice)
+                .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
+
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items")))
+                .contains(kept).doesNotContain(gone);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (qdrantClient.retrieve(gone).isPresent()) {
+            assertThat(System.nanoTime()).as("vectors of the deleted event were not removed in time").isLessThan(deadline);
+            worker.wake();
+            Thread.sleep(50);
+        }
+        assertThat(qdrantClient.retrieve(kept)).isPresent();
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (jdbc.sql("select count(*) from deleted_events where event_id = ? and vectors_purged_at is not null").param(gone)
+                .query(Integer.class).single() == 0) {
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(50);
+        }
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items")))
+                .contains(kept).doesNotContain(gone);
+    }
+
     /** reviewer #4: 의미 문장도 시간 조건도 없는 질의는 결과 없음 — 최신 10건(피드)을 주지 않는다. */
     @Test
     void queryWithNeitherMeaningNorTimeMatchesNothing() throws Exception {

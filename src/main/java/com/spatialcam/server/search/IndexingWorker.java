@@ -182,6 +182,16 @@ public class IndexingWorker implements SmartLifecycle {
     }
 
     /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시해야 한다(없으면 rag.enabled=true 기동이 "No default constructor" 로 실패). */
+    /** 한 사이클에 지우는 지운 이벤트의 포인트 수 상한(나머지는 다음 사이클). */
+    static final int VECTOR_PURGE_BATCH = 200;
+    private DeletedVectorStore deletedVectors;
+
+    /** 없으면(단위 테스트) 지운 이벤트의 벡터 정리를 하지 않는다. */
+    @Autowired(required = false)
+    void deletedVectors(DeletedVectorStore deletedVectors) {
+        this.deletedVectors = deletedVectors;
+    }
+
     @Autowired
     public IndexingWorker(EventIndexStore ledger, RenderInputStore inputs, KoreanSentenceRenderer renderer,
                           EmbeddingClient embedding, QdrantClient qdrant, ObjectStorage storage, RagProperties properties,
@@ -243,6 +253,12 @@ public class IndexingWorker implements SmartLifecycle {
     /** 이벤트 설명을 고쳤다(6-3 D) → 그 이벤트가 due 에 다시 나온다(장부는 요청 트랜잭션이 이미 무효화). 깨우기만. */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(EventTagEdited e) {
+        wake();
+    }
+
+    /** 이벤트 삭제 → 그 포인트를 곧 지운다({@link #purgeDeletedVectors}). */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(com.spatialcam.server.event.EventsDeleted e) {
         wake();
     }
 
@@ -376,6 +392,39 @@ public class IndexingWorker implements SmartLifecycle {
         }
     }
 
+    /**
+     * 지운 이벤트의 Qdrant 포인트를 지운다(V23 deleted_events 의 vectors_purged_at 이 비어 있는 것). 사이클 맨 앞, 할 일을 읽기 전에
+     * 한다. 포인트를 쓰는 것은 이 스레드뿐이므로 순서는 둘 중 하나다:
+     * <ul>
+     *   <li>삭제가 이 사이클의 할 일 읽기보다 먼저 커밋 — 이벤트 행이 없어 이 사이클은 그 포인트를 쓰지 않는다.</li>
+     *   <li>이 사이클이 이벤트를 읽은 뒤 삭제가 커밋 — 이 사이클이 포인트를 쓸 수 있지만, 지운 기록이 "아직" 으로 남아 다음
+     *       사이클의 이 단계가 지운다(삭제가 워커를 깨운다).</li>
+     * </ul>
+     * 실패(Qdrant·DB 장애)는 기록을 그대로 두고 다음 사이클에 다시 한다 — 인덱싱은 막지 않는다. 포인트 삭제는 멱등이다.
+     * 그동안에도 검색 결과에는 나오지 않는다: 검색은 색인에서 찾은 id 를 DB 에 있는 이벤트로 다시 거른다.
+     */
+    private void purgeDeletedVectors() {
+        if (deletedVectors == null) {
+            return;
+        }
+        int purged = 0;
+        try {
+            for (DeletedVectorStore.Deleted d : deletedVectors.pending(VECTOR_PURGE_BATCH)) {
+                qdrant.delete(d.eventId());
+                deletedVectors.purged(d);
+                purged++;
+            }
+        } catch (RagDependencyException | DataAccessException e) {
+            log.warn("removing vectors of deleted events deferred: {}", e.getClass().getSimpleName());
+        }
+        if (purged > 0) {
+            log.info("removed the vectors of {} deleted event(s)", purged);
+            if (purged == VECTOR_PURGE_BATCH) {
+                wake();   // 남은 것 — 이 사이클 뒤에 이어서
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 한 사이클
 
     /** 한 사이클(동기). 워커 스레드에서만 — 테스트는 executor 없이 직접 부른다. */
@@ -407,6 +456,7 @@ public class IndexingWorker implements SmartLifecycle {
             }
         }
 
+        purgeDeletedVectors();
         lastBatchFull = false;
         ledgerChanges = 0;
         droppedPoints.clear();
