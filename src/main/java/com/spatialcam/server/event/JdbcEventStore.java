@@ -162,7 +162,7 @@ public class JdbcEventStore implements EventStore {
                         select :eventId, :cameraId,
                                case when :type = 1 then nullif(cast(:payload as jsonb) ->> 'episode_id', '') end, now()
                         where not exists (select 1 from events where event_id = :eventId)
-                        on conflict (event_id) do nothing
+                        on conflict (camera_id, event_id) do nothing
                         """)
                 .param("eventId", e.eventId())
                 .param("cameraId", e.cameraId())

@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -28,9 +30,11 @@ import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
 import com.spatialcam.edge.event.v1.EventType;
+import com.spatialcam.server.auth.AuthCookies;
 import com.spatialcam.server.S3TestcontainersConfiguration;
 import com.spatialcam.server.TestcontainersConfiguration;
 import com.spatialcam.server.clip.ClipRecord;
@@ -88,8 +92,12 @@ class EventDeletionTests {
     @Autowired
     SegmentGc gc;
 
+    @Autowired
+    TransactionTemplate tx;
+
     private RestClient http;
     private String alice;
+    private String aliceName;
     private String camera;
     private String process;
     private long t;
@@ -99,6 +107,7 @@ class EventDeletionTests {
         http = RestClient.builder().baseUrl("http://localhost:" + port)
                 .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> { }).build();
         String name = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        aliceName = name;
         alice = signUp(name);
         camera = "cam-del-" + UUID.randomUUID();
         jdbc.sql("""
@@ -150,6 +159,44 @@ class EventDeletionTests {
         // 지운 뒤에도 남의 계정에는 404(지운 기록의 존재를 흘리지 않는다)
         assertThat(delete(alice, fall)).isEqualTo(204);
         assertThat(delete(mallory, fall)).isEqualTo(404);
+    }
+
+    /** 쿠키 인증에서는 다른 변경 요청처럼 CSRF 토큰이 있어야 한다. 지우면 안 읽음 수에서도 빠진다. */
+    @Test
+    void cookieSessionsNeedTheCsrfTokenAndTheUnreadCountDrops() {
+        String fall = save(process + "-0", FALL, 4, t, null);
+        save(process + "-1", FALL, 5, t + 1000, null);
+        String cookie = AuthCookies.NAME + "=" + cookieValue(http.post().uri("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("username", aliceName, "password", PASSWORD))
+                .retrieve().toEntity(Map.class), AuthCookies.NAME);
+        String xsrf = cookieValue(http.get().uri("/api/auth/me").header(HttpHeaders.COOKIE, cookie)
+                .retrieve().toEntity(Map.class), "XSRF-TOKEN");
+        assertThat(unreadCount()).isEqualTo(2);
+
+        int without = http.delete().uri("/api/events/" + fall).header(HttpHeaders.COOKIE, cookie)
+                .retrieve().toBodilessEntity().getStatusCode().value();
+        assertThat(without).isEqualTo(403);
+        assertThat(status(alice, "/api/events/" + fall)).isEqualTo(200);
+
+        int with = http.delete().uri("/api/events/" + fall).header(HttpHeaders.COOKIE, cookie + "; XSRF-TOKEN=" + xsrf)
+                .header("X-XSRF-TOKEN", xsrf).retrieve().toBodilessEntity().getStatusCode().value();
+        assertThat(with).isEqualTo(204);
+        assertThat(status(alice, "/api/events/" + fall)).isEqualTo(404);
+        assertThat(unreadCount()).isEqualTo(1);
+    }
+
+    /** 삭제 신호는 그 카메라의 주인에게만 간다. */
+    @Test
+    void otherAccountsDoNotGetTheDeletedSignal() throws Exception {
+        String fall = save(process + "-0", FALL, 4, t, null);
+        String mallory = signUp("u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        BlockingQueue<String> mine = openStream(alice);
+        BlockingQueue<String> theirs = openStream(mallory);
+
+        assertThat(delete(alice, fall)).isEqualTo(204);
+
+        assertThat(awaitSignal(mine, "event.deleted")).contains(fall);   // 내 신호가 온 뒤에 남의 스트림을 본다
+        assertThat(pollSignal(theirs, "event.deleted", Duration.ofMillis(1500))).isNull();
     }
 
     /** 체류 카드를 지우면 같은 체류의 시작·종료와 그 카드로 접혀 있던 도착이 함께 지워지고, SSE 가 그 id 전부를 알린다. */
@@ -245,6 +292,78 @@ class EventDeletionTests {
     }
 
     /**
+     * 한 이벤트가 자기 클립의 대표이면서 다른 클립에 연결돼 있고, 체류의 시작·종료가 각자 클립을 가진 경우(클립 잠금 여러 개):
+     * 체류를 지우면 그 체류 이벤트들의 자기 클립은 지워지고, 연결만 돼 있던 남의 클립은 그 주인에게 그대로 남는다.
+     */
+    @Test
+    void stayWithItsOwnClipsThatIsAlsoLinkedToAnotherClipLeavesThatClipAlone() {
+        String ep = process + "-ep1";
+        String fall = save(process + "-0", FALL, 4, t, null);
+        String started = save(process + "-1", LOITERING, 3, t + 500, stay(ep, "LOITERING_PHASE_STARTED", t));
+        String ended = save(process + "-2", LOITERING, 3, t + 30_000, stay(ep, "LOITERING_PHASE_ENDED", t));
+        ClipRecord fallClip = uploadClip(fall, List.of(started));     // 쓰러짐 클립에 체류 시작이 연결돼 있다
+        ClipRecord startedClip = uploadClip(started, List.of());      // 체류 시작은 자기 클립도 있다
+        ClipRecord endedClip = uploadClip(ended, List.of());
+        clips.save(fallClip);
+        clips.save(startedClip);
+        clips.save(endedClip);
+
+        assertThat(delete(alice, started)).isEqualTo(204);
+        purger.purge();
+
+        assertThat(clipOf(fall)).isNotNull();
+        assertThat(storage.read(fallClip.objectKey())).isPresent();
+        assertThat(storage.read(fallClip.keyframeKey())).isPresent();
+        assertThat(count("select count(*) from clip_event_links where clip_event_id = ?", fall)).isZero();
+        assertThat(count("select count(*) from clips where event_id in (?, ?)", started, ended)).isZero();
+        assertThat(storage.read(startedClip.objectKey())).isEmpty();
+        assertThat(storage.read(endedClip.objectKey())).isEmpty();
+        assertThat(storage.read(endedClip.keyframeKey())).isEmpty();
+    }
+
+    /**
+     * 삭제는 지울 이벤트 자신의 클립 잠금을 clips 행이 없어도 잡는다(첫 수신과 겹치지 않게), 수신도 같은 잠금을 기다린다.
+     * 시간에 기대지 않고 DB 에서 "부여되지 않은 advisory lock 요청" 을 확인한다.
+     */
+    @Test
+    void deletionAndClipIngestWaitOnTheSameClipLock() throws Exception {
+        String fall = save(process + "-0", FALL, 4, t, null);            // 클립은 아직 오지 않았다
+        String other = save(process + "-1", FALL, 5, t, null);
+        ClipRecord otherClip = uploadClip(other, List.of());
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch locked = new CountDownLatch(1);
+        CompletableFuture<Void> holder = CompletableFuture.runAsync(() -> tx.executeWithoutResult(status -> {
+            for (String id : List.of(fall, other)) {
+                jdbc.sql("select pg_advisory_xact_lock(hashtextextended(?, 0))").param(ClipStore.lockKey(camera, id))
+                        .query((rs, n) -> 1).list();
+            }
+            locked.countDown();
+            try {
+                release.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }));
+        assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<Integer> deleting = CompletableFuture.supplyAsync(() -> delete(alice, fall));
+        CompletableFuture<ClipStore.Saved> saving = CompletableFuture.supplyAsync(() -> clips.save(otherClip));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (count("select count(*) from pg_locks where locktype = 'advisory' and not granted") < 2) {
+            assertThat(deleting).as("deletion finished without the clip lock").isNotDone();
+            assertThat(saving).as("clip save finished without the clip lock").isNotDone();
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+        assertThat(status(alice, "/api/events/" + fall)).isEqualTo(200);   // 아직 지워지지 않았다
+        release.countDown();
+        holder.get(10, TimeUnit.SECONDS);
+
+        assertThat(deleting.get(10, TimeUnit.SECONDS)).isEqualTo(204);
+        assertThat(saving.get(10, TimeUnit.SECONDS)).isEqualTo(ClipStore.Saved.FIRST);
+    }
+
+    /**
      * 클립이 메타보다 먼저 온 경우: 연결된 이벤트의 events 행이 아직 없을 때 대표를 지워도 클립은 남는다(그 이벤트도 영상의 주인이다).
      * 메타가 뒤늦게 오면 그 이벤트에서 재생된다.
      */
@@ -292,6 +411,7 @@ class EventDeletionTests {
         assertThat(delete(alice, a)).isEqualTo(204);
 
         assertThat(status(alice, "/api/events/" + a + "/hls/index.m3u8")).isEqualTo(404);
+        assertThat(status(alice, "/api/events/" + a + "/hls/seg/" + run + "/2.ts")).as("deleted stay's segment url").isEqualTo(404);
         assertThat(body(alice, playlistB)).isEqualTo(before);
         // 조각 GC: 보존 기간이 지난 것으로 만들어 지금 판정하게 한다
         jdbc.sql("update recording_segments set received_at = now() - interval '3 days' where camera_id = ?").param(camera).update();
@@ -364,6 +484,64 @@ class EventDeletionTests {
 
         assertThat(count("select count(*) from clips where event_id = ?", ended)).isZero();
         assertThat(storage.read(clip.objectKey())).isEmpty();
+    }
+
+    /**
+     * 삭제와 겹친 클립의 첫 수신이 남긴 연결: 수신이 지운 기록을 보기 전에 연결 행을 썼다(대표는 살아 있다). 보정 sweep 이 그 연결만
+     * 빼고 클립은 대표에게 그대로 둔다.
+     */
+    @Test
+    void sweepDropsAStaleLinkOfADeletedEventAndKeepsTheClip() {
+        String fall = save(process + "-0", FALL, 4, t, null);
+        String transit = save(process + "-1", TRANSIT, 4, t + 800, null);
+        ClipRecord clip = uploadClip(fall, List.of());
+        clips.save(clip);
+        assertThat(delete(alice, transit)).isEqualTo(204);
+        jdbc.sql("insert into clip_event_links (event_id, clip_event_id, camera_id) values (?, ?, ?)")
+                .params(transit, fall, camera).update();   // 겹친 수신이 쓴 연결
+
+        deletion.sweep();
+        purger.purge();
+
+        assertThat(count("select count(*) from clip_event_links where clip_event_id = ?", fall)).isZero();
+        assertThat(clipOf(fall)).isNotNull();
+        assertThat(storage.read(clip.objectKey())).isPresent();
+        assertThat(storage.read(clip.keyframeKey())).isPresent();
+    }
+
+    /**
+     * 검토 12-07 M1: 기기가 지운 기록이 있는 id 로 <b>살아 있는 체류의 episode</b> 를 실은 이벤트를 넣어도(동시에 보낸 두 요청, 또는
+     * 삭제 커밋과 겹친 재전송의 결과 상태), 보정은 그 이벤트 하나만 지운다. 기록의 episode 가 그 값으로 바뀌어 살아 있는 체류 전체가
+     * 지워지는 일이 없다.
+     */
+    @Test
+    void sweepNeverAdoptsAnEpisodeFromARowTheDeviceSentSoALiveStaySurvives() {
+        String deletedEp = process + "-epDel";
+        String liveEp = process + "-epLive";
+        String gone = save(process + "-0", LOITERING, 3, t, stay(deletedEp, "LOITERING_PHASE_STARTED", t));
+        String liveStart = save(process + "-1", LOITERING, 7, t, stay(liveEp, "LOITERING_PHASE_STARTED", t));
+        ClipRecord liveClip = uploadClip(liveStart, List.of());
+        clips.save(liveClip);
+        assertThat(delete(alice, gone)).isEqualTo(204);
+        String x = process + "-8";
+        jdbc.sql("insert into deleted_events (event_id, camera_id, episode_id, vectors_purged_at) values (?, ?, ?, now())")
+                .params(x, camera, deletedEp).update();                              // 수신이 막으며 남긴 기록
+        insertRaw(x, LOITERING, stay(liveEp, "LOITERING_PHASE_ENDED", t));         // 같은 id 가 살아 있는 체류의 이벤트로 들어감
+        // 사용자가 지운 id 가 삭제 커밋과 겹쳐 다른 episode 로 다시 들어온 경우도 같다
+        insertRaw(gone, LOITERING, stay(liveEp, "LOITERING_PHASE_ENDED", t));
+
+        assertThat(deletion.sweep()).isEqualTo(2);
+        assertThat(deletion.sweep()).isZero();
+        purger.purge();
+
+        assertThat(status(alice, "/api/events/" + liveStart)).as("live stay survives").isEqualTo(200);
+        assertThat(clipOf(liveStart)).isNotNull();
+        assertThat(storage.read(liveClip.objectKey())).isPresent();
+        assertThat(jdbc.sql("select distinct episode_id from deleted_events where camera_id = ?").param(camera)
+                .query(String.class).list()).containsExactly(deletedEp);
+        // 살아 있는 체류의 종료는 여전히 받는다
+        assertThat(events.saveIfAbsent(event(process + "-9", LOITERING, 7, t + 30_000, stay(liveEp, "LOITERING_PHASE_ENDED", t))))
+                .isTrue();
     }
 
     /**
@@ -511,9 +689,31 @@ class EventDeletionTests {
         return lines;
     }
 
+    private long unreadCount() {
+        return ((Number) http.get().uri("/api/events/unread-count").header(HttpHeaders.AUTHORIZATION, "Bearer " + alice)
+                .retrieve().toEntity(Map.class).getBody().get("count")).longValue();
+    }
+
+    private static String cookieValue(ResponseEntity<?> res, String name) {
+        String c = res.getHeaders().getOrEmpty(HttpHeaders.SET_COOKIE).stream()
+                .filter(s -> s.startsWith(name + "=")).findFirst()
+                .orElseThrow(() -> new AssertionError("no Set-Cookie " + name));
+        int semi = c.indexOf(';');
+        return c.substring(name.length() + 1, semi < 0 ? c.length() : semi);
+    }
+
     /** 이름이 name 인 SSE 이벤트의 data 줄. 10 s 안에 안 오면 실패. */
     private static String awaitSignal(BlockingQueue<String> lines, String name) throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        String data = pollSignal(lines, name, Duration.ofSeconds(10));
+        if (data == null) {
+            throw new AssertionError("no SSE event named " + name);
+        }
+        return data;
+    }
+
+    /** 이름이 name 인 SSE 이벤트의 data 줄. within 안에 안 오면 null. */
+    private static String pollSignal(BlockingQueue<String> lines, String name, Duration within) throws InterruptedException {
+        long deadline = System.nanoTime() + within.toNanos();
         boolean matched = false;
         while (System.nanoTime() < deadline) {
             String line = lines.poll(200, TimeUnit.MILLISECONDS);
@@ -526,6 +726,6 @@ class EventDeletionTests {
                 return line.substring(5).trim();
             }
         }
-        throw new AssertionError("no SSE event named " + name);
+        return null;
     }
 }

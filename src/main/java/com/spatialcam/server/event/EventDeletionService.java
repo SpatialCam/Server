@@ -58,8 +58,18 @@ import lombok.extern.slf4j.Slf4j;
  * 이벤트 저장 문장은 잠금 없이 지운 기록을 확인하므로, 삭제가 커밋되기 전에 시작한 저장(같은 id 의 재전송, 지운 체류의 늦은 종료)은
  * 들어갈 수 있다. 창이 "삭제 문장 ~ 커밋" 전체라 커밋 직후 한 번 보는 것으로는 닫히지 않는다 → {@link #sweep} 이 주기적으로
  * "지운 기록이 있는데 남아 있는 이벤트·클립·연결" 을 찾아 같은 삭제를 다시 한다. 기록은 영구라 언제든 찾을 수 있다.
- * 기기가 보낸 내용만으로는 살아 있는 이벤트에 지운 기록이 생기지 않으므로({@code EventStore.rememberDeleted}), 이 보정이 지우는 것은
- * 사용자가 지운 것뿐이다.
+ *
+ * <h2>보정이 지울 수 있는 범위(기기를 믿지 않는다)</h2>
+ * 보정의 근거는 지운 기록뿐이고, 기록의 두 값은 이렇게만 생긴다.
+ * <ul>
+ *   <li><b>episode_id</b>("이 체류의 이벤트를 모두 지운다"): 사용자의 삭제가, 그때 서버에 저장돼 있던 행에서 읽어 적는다. 한 번 적힌
+ *       기록의 episode_id 는 바꾸지 않는다 — 보정이 다시 들어온 행(기기가 보낸 값)으로 덮어쓰면, 기기가 살아 있는 체류의 episode 를
+ *       실어 보내 그 체류 전체를 지우게 할 수 있다(검토 12-07 M1).</li>
+ *   <li><b>event_id</b>: 사용자의 삭제, 그리고 수신이 "지운 체류의 이벤트" 로 막은 새 id({@code EventStore.rememberDeleted} — events 행이
+ *       없을 때만). 뒤쪽은 동시에 보낸 두 요청으로 기기가 <b>방금 자기가 보낸 이벤트 하나</b>에 기록을 만들 수 있다(저장 문장은
+ *       커밋 전의 다른 저장을 보지 못한다). 그 이벤트 하나가 보정으로 지워질 뿐, 다른 이벤트로 번지지 않는다 — 번지는 길은
+ *       episode_id 뿐이고 그것은 위 규칙으로 막혀 있다.</li>
+ * </ul>
  */
 @Slf4j
 @Service
@@ -148,21 +158,20 @@ public class EventDeletionService {
         Set<String> reps = lockClipsOf(cameraId, ids);
         // 지운 기록. episode_id 는 빈 문자열로 적지 않는다(nullif) — '' 로 적으면 episode 없는 모든 체류 이벤트가 막힌다.
         // 이미 기록이 있던 id(재전송이 삭제와 겹쳐 다시 들어온 것)는 벡터 정리를 다시 하게 vectors_purged_at 을 비운다.
+        // 그때 episode_id 는 <바꾸지 않는다>: 다시 들어온 행의 값은 기기가 보낸 것이다(클래스 설명 "보정이 지울 수 있는 범위").
         int recorded = jdbc.sql("""
                         insert into deleted_events (event_id, camera_id, episode_id, deleted_by)
                         select e.event_id, e.camera_id,
                                case when e.type = 1 then nullif(e.payload ->> 'episode_id', '') end, :by
                         from events e where e.camera_id = :camera and e.event_id in (:ids)
-                        on conflict (event_id) do update set
+                        on conflict (camera_id, event_id) do update set
                             vectors_purged_at = null,
-                            deleted_by = coalesce(excluded.deleted_by, deleted_events.deleted_by),
-                            episode_id = coalesce(excluded.episode_id, deleted_events.episode_id)
-                        where deleted_events.camera_id = excluded.camera_id
+                            deleted_by = coalesce(excluded.deleted_by, deleted_events.deleted_by)
                         """)
                 .param("by", deletedBy, Types.BIGINT).param("camera", cameraId).param("ids", ids).update();
         if (recorded != ids.size()) {
-            // 같은 event_id 의 기록이 다른 카메라 이름으로 있다(기기 인증이 켜져 있으면 생기지 않는다) — 기록 없이 지우지 않는다
-            throw new IllegalStateException("deletion record of another camera blocks " + ids.size() + " event(s)");
+            // 카메라 잠금을 쥐고 방금 읽은 행들이다 — 수가 다르면 전제가 깨진 것. 기록 없이 지우지 않는다(롤백)
+            throw new IllegalStateException("recorded " + recorded + " of " + ids.size() + " deletion(s)");
         }
         cleanClips(cameraId, reps);
         jdbc.sql("delete from events where camera_id = :camera and event_id in (:ids)")
@@ -217,8 +226,9 @@ public class EventDeletionService {
                 .param("camera", cameraId).param("reps", reps).query(String.class).list();
         for (String rep : goneReps) {
             String lock = ClipStore.lockKey(cameraId, rep);
-            boolean linked = jdbc.sql("select exists (select 1 from clip_event_links where clip_event_id = :rep)")
-                    .param("rep", rep).query(Boolean.class).single();
+            boolean linked = jdbc.sql(
+                            "select exists (select 1 from clip_event_links where clip_event_id = :rep and camera_id = :camera)")
+                    .param("rep", rep).param("camera", cameraId).query(Boolean.class).single();
             if (!linked) {
                 jdbc.sql("delete from clips where event_id = :rep and camera_id = :camera returning object_key, keyframe_key")
                         .param("rep", rep).param("camera", cameraId)
@@ -262,27 +272,18 @@ public class EventDeletionService {
      * @return 이번에 지운 이벤트 수
      */
     public int sweep() {
-        Map<String, Set<String>> strayEvents = byCamera(STRAY_EVENTS);
+        Map<String, Set<String>> strayEvents = byCamera(STRAY_EVENTS.formatted(""));
         Map<String, Set<String>> strayClips = byCamera(STRAY_CLIPS);
         Set<String> cameras = new TreeSet<>(strayEvents.keySet());
         cameras.addAll(strayClips.keySet());
         int removed = 0;
         for (String camera : cameras) {
-            removed += tx.execute(status -> {
-                lockCamera(camera);
-                // 잠금 뒤 다시 읽는다(그 사이 삭제·다른 인스턴스의 보정이 끝냈을 수 있다)
-                Set<String> ids = new TreeSet<>(jdbc.sql(STRAY_EVENTS + " and e.camera_id = :camera")
-                        .param("camera", camera).query((rs, n) -> rs.getString(2)).list());
-                int n = ids.isEmpty() ? 0 : remove(camera, ids, null).size();
-                Set<String> reps = new TreeSet<>(jdbc.sql("select * from (" + STRAY_CLIPS + ") s where s.camera_id = :camera")
-                        .param("camera", camera).query((rs, i) -> rs.getString(2)).list());
-                if (!reps.isEmpty()) {
-                    lockClips(camera, reps);
-                    cleanClips(camera, reps);
-                    kickPurgerAfterCommit();
-                }
-                return n;
-            });
+            try {
+                removed += tx.execute(status -> sweepCamera(camera));
+            } catch (RuntimeException e) {
+                // 한 카메라의 실패가 뒤 카메라의 보정을 막지 않게 — 그 카메라는 다음 주기에 다시 시도한다
+                log.warn("deleted-event sweep failed for camera {}: {}", camera, e.toString());
+            }
         }
         if (removed > 0) {
             log.info("deleted-event sweep removed {} event(s) that were stored while their deletion was committing", removed);
@@ -290,13 +291,35 @@ public class EventDeletionService {
         return removed;
     }
 
-    /** 지운 기록에 걸리는데 남아 있는 이벤트(감지는 아직 삭제 대상이 아니다). */
+    private int sweepCamera(String camera) {
+        lockCamera(camera);
+        // 잠금 뒤 다시 읽는다(그 사이 삭제·다른 인스턴스의 보정이 끝냈을 수 있다)
+        Set<String> ids = new TreeSet<>(jdbc.sql(STRAY_EVENTS.formatted("and e.camera_id = :camera"))
+                .param("camera", camera).query((rs, n) -> rs.getString(2)).list());
+        Set<String> reps = new TreeSet<>(jdbc.sql("select * from (" + STRAY_CLIPS + ") s where s.camera_id = :camera")
+                .param("camera", camera).query((rs, i) -> rs.getString(2)).list());
+        // 쓰기 전에 잠근다: 정리할 클립의 잠금 → (remove 안에서) 지울 이벤트 쪽 클립의 잠금 → 그 뒤에 쓴다
+        lockClips(camera, reps);
+        int n = ids.isEmpty() ? 0 : remove(camera, ids, null).size();
+        if (!reps.isEmpty()) {
+            cleanClips(camera, reps);
+            kickPurgerAfterCommit();
+        }
+        return n;
+    }
+
+    /**
+     * 지운 기록에 걸리는데 남아 있는 이벤트(감지는 아직 삭제 대상이 아니다). 두 조건을 OR 로 한 조인에 넣지 않고 UNION 으로 나눈다 —
+     * 각각 인덱스를 탈 수 있게(기록의 키 / deleted_events_episode_idx). %s = 카메라 조건(양쪽에 같은 것).
+     */
     private static final String STRAY_EVENTS = """
             select e.camera_id, e.event_id from events e
-            join deleted_events d on d.camera_id = e.camera_id
-                 and (d.event_id = e.event_id
-                      or (e.type = 1 and d.episode_id is not null and d.episode_id = e.payload ->> 'episode_id'))
-            where e.type <> 4""";
+            join deleted_events d on d.camera_id = e.camera_id and d.event_id = e.event_id
+            where e.type <> 4 %1$s
+            union
+            select e.camera_id, e.event_id from events e
+            join deleted_events d on d.camera_id = e.camera_id and d.episode_id = e.payload ->> 'episode_id'
+            where e.type = 1 and d.episode_id is not null %1$s""";
 
     /** 정리할 클립(대표 id): 대표가 지워졌는데 대표 프레임이 남았거나 살아 있는 연결이 없는 행, 지운 이벤트의 연결이 붙은 클립. */
     private static final String STRAY_CLIPS = """

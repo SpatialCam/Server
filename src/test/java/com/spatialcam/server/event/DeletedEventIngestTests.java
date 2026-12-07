@@ -28,7 +28,8 @@ import com.spatialcam.server.clip.ClipStore;
         "spring.grpc.server.port=0",
         "spatialcam.auth.admin-password=deleted-ingest-admin",
         "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY=",
-        "spatialcam.storage.purge-initial-delay-ms=3600000"
+        "spatialcam.storage.purge-initial-delay-ms=3600000",
+        "spatialcam.event.delete-sweep-initial-delay-ms=3600000"   // 직접 넣은 기록을 보정 sweep 이 건드리지 않게
 })
 @Import({TestcontainersConfiguration.class, S3TestcontainersConfiguration.class})
 class DeletedEventIngestTests {
@@ -145,7 +146,7 @@ class DeletedEventIngestTests {
         assertThat(events.saveIfAbsent(event(camera + "-1-3", camera, LOITERING, "{\"episode_id\":\"\"}"))).isTrue();
     }
 
-    /** 기록은 카메라와 함께 본다: 다른 카메라가 같은 event_id 문자열을 쓰면 막지 않는다. */
+    /** 기록은 카메라마다 따로다: 다른 카메라가 같은 event_id 문자열을 쓰면 막지 않고, 같은 id 의 기록도 따로 적힌다. */
     @Test
     void tombstoneOfAnotherCameraDoesNotApply() {
         String id = camera + "-1-0";
@@ -153,6 +154,8 @@ class DeletedEventIngestTests {
 
         assertThat(events.saveIfAbsent(event(id, camera, TRANSIT, null))).isTrue();
         assertThat(exists(id)).isTrue();
+        tombstone(id, camera, null);   // 키가 (camera_id, event_id) — 다른 카메라의 기록과 부딪히지 않는다
+        assertThat(count("deleted_events", id)).isEqualTo(2);
     }
 
     @Test
