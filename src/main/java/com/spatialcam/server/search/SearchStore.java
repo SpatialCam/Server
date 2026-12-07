@@ -77,4 +77,63 @@ public interface SearchStore {
     /** 필터만 질의 + "함께"(ALL) — {@link #eventsWithEveryone} 의 조건을 {@link #newest} 에 건 것. */
     List<Folded> newestWithEveryone(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst,
                                     List<Set<String>> people, int limit);
+
+    /**
+     * 종류·주체·위치 조건(검색 조건 필터 12-08). 서버가 검증한 값만 담는다 — 숫자는 events.type / events.class_id / event_places.
+     *
+     * @param types    events.type 허용 값, 없으면 빈 집합(인덱싱 대상 1·2·3 — 지금과 같다). 4(UNKNOWN_DETECTED)는 필터만 질의에서만 의미가
+     *                 있다(색인되지 않는다)
+     * @param classIds events.class_id 허용 값, 없으면 빈 집합
+     * @param places   가구 기준 위치(여러 개면 ANY) — relation null 은 관계 무관
+     */
+    record Conditions(Set<Integer> types, Set<Integer> classIds, List<ParsedQuery.Place> places) {
+
+        public static final Conditions NONE = new Conditions(Set.of(), Set.of(), List.of());
+
+        public Conditions {
+            types = types == null ? Set.of() : Set.copyOf(types);
+            classIds = classIds == null ? Set.of() : Set.copyOf(classIds);
+            places = places == null ? List.of() : List.copyOf(places);
+        }
+
+        public boolean none() {
+            return types.isEmpty() && classIds.isEmpty() && places.isEmpty();
+        }
+    }
+
+    /**
+     * 필터만 질의 + 종류·주체·위치 조건 — {@link #newest}·{@link #newestWithEveryone} 와 같은 접기·최신순에 conditions 를 더 건다.
+     * 조건이 없으면 기존 메서드와 같다.
+     *
+     * @param profileIds 사람 조건(OR), 없으면 null
+     * @param everyone   "함께"(ALL) 사람별 묶음, 없으면 null — profileIds 와 함께 오지 않는다
+     */
+    default List<Folded> newest(Set<String> cameraIds, Instant from, Instant to, Set<Integer> hoursKst,
+                                Set<String> profileIds, List<Set<String>> everyone, Conditions conditions, int limit) {
+        if (conditions != null && !conditions.none()) {
+            throw new UnsupportedOperationException("conditions");
+        }
+        return everyone != null ? newestWithEveryone(cameraIds, from, to, hoursKst, everyone, limit)
+                : newest(cameraIds, from, to, hoursKst, profileIds, limit);
+    }
+
+    /**
+     * 위치 조건 → 이벤트 id(인덱싱 대상 type 만, 최신 순, 최대 limit) — 의미 검색의 has_id 후보(사람 조건과 교집합). 소유 범위는 cameraIds
+     * 로 건다: 다른 계정 카메라의 같은 가구 이벤트는 나오지 않는다.
+     *
+     * @param from 날짜 조건 하한(포함, null 이면 없음), to 상한(제외)
+     */
+    default List<String> eventsAtPlaces(Set<String> cameraIds, List<ParsedQuery.Place> places, Instant from, Instant to,
+                                        int limit) {
+        return List.of();
+    }
+
+    /**
+     * 체류 시작(LOITERING STARTED) id → 그 체류의 끝(ENDED) 중 가장 이른 것의 event_id — 피드의 체류 접기({@link
+     * com.spatialcam.server.event.EventFolds#stayPair}: 같은 카메라·같은 비어 있지 않은 episode_id)와 같은 짝, 같은 순서(피드 foldedInto).
+     * 검색 카드의 대표를 피드와 같게 ENDED 로 바꿀 때 쓴다. STARTED 가 아니거나 ENDED 가 없는 id 는 빠진다.
+     */
+    default java.util.Map<String, String> stayEnds(Set<String> cameraIds, java.util.Collection<String> startedIds) {
+        return java.util.Map.of();
+    }
 }

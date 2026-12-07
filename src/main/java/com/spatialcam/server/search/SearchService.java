@@ -242,8 +242,13 @@ public class SearchService {
     private AppMetrics metrics = AppMetrics.NOOP;
     /** 정답 없음 임계 τ/τ′(6-3 B). 기본은 모두 통과. */
     private SearchThresholds thresholds = SearchThresholds.NONE;
-    /** 사람 조건 이벤트 상한(spatialcam.rag.people-max-events). 넘으면 최신 것만 — WARN(개수만). */
+    /** 사람 조건 이벤트 상한(spatialcam.rag.people-max-events). 넘으면 최신 것만 — WARN(개수만). 위치 조건 후보에도 같은 상한. */
     private int peopleMaxEvents = DEFAULT_PEOPLE_MAX_EVENTS;
+    /**
+     * 체류 카드 접기 스위치(spatialcam.feed.fold-stays, 피드와 같은 값). 켜져 있으면 검색 결과의 체류 대표도 피드처럼 ENDED(있으면) —
+     * stayStart·arrivedVia 를 피드와 같이 싣는다. 끄면 이 기능 이전 동작(순위가 가장 높은 이벤트 + 최신 단계·머문 시간).
+     */
+    private boolean foldStays = true;
     /** 질의 임베딩 동시 상한(텍스트·CLIP 질의를 한 자리로) — 넘치면 503 BUSY. 인덱싱 경로는 지나지 않는다. */
     private final QueryGate gate;
     /** CLIP 질의의 연속 실패 수 — 첫 번째만 WARN, 회복 시 INFO 1회(degrade 는 응답에 드러나지 않으므로 로그로 남긴다). */
@@ -297,6 +302,11 @@ public class SearchService {
             throw new IllegalArgumentException("spatialcam.rag.people-max-events must be >= 1, got " + max);
         }
         this.peopleMaxEvents = max;
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${spatialcam.feed.fold-stays:true}")
+    void foldStays(boolean foldStays) {
+        this.foldStays = foldStays;
     }
 
     @Autowired(required = false)
@@ -408,9 +418,11 @@ public class SearchService {
         List<Item> items;
         Map<String, Double> topCosines = null;
         List<String> queried = null;
-        if (cameras.isEmpty() || (effective.filterOnly() && !effective.hasTimeCondition() && !effective.hasPeople())) {
+        if (cameras.isEmpty() || (effective.filterOnly() && !effective.hasTimeCondition() && !effective.hasPeople()
+                && !effective.hasEventConditions())) {
             items = List.of();   // 카메라가 없으면 Qdrant 를 부르지 않는다 / 아무 조건도 없는 질의는 결과 없음
-        } else if (effective.filterOnly()) {
+        } else if (effective.filterOnly() || onlyUnindexedTypes(effective)) {
+            // 의미 문장이 없거나, 고른 종류가 모두 색인되지 않는 것(UNKNOWN_DETECTED)이면 Postgres 최신순 — 벡터가 없어 순위를 매길 수 없다
             items = filterOnly(ownerId, cameras, effective, people, everyone);
             stages.lap(Stage.LIST);
         } else {
@@ -421,9 +433,10 @@ public class SearchService {
         }
 
         RagStatus indexer = status.getIfAvailable();   // 관찰용 — 검색을 막지 않는다
-        log.info("search: length={} interpreter={} dateRange={} hours={} people={} semantic={} cameras={} results={} indexer={} ablation={} stages={} took={}ms",
+        log.info("search: length={} interpreter={} dateRange={} hours={} people={} types={} subjects={} places={} semantic={} cameras={} results={} indexer={} ablation={} stages={} took={}ms",
                 q.codePointCount(0, q.length()), interpretation.label(), parsed.hasDateRange(), parsed.hoursKst() != null,
-                parsed.people().size(), !effective.filterOnly(), cameras.size(), items.size(),
+                parsed.people().size(), parsed.types(), parsed.subjects(), parsed.places().size(),
+                !effective.filterOnly() && !onlyUnindexedTypes(effective), cameras.size(), items.size(),
                 indexer == null ? "none" : indexer.state(), options.label(), stages,
                 (System.nanoTime() - started) / 1_000_000);
         stages.forEach(metrics::searchStage);
@@ -439,8 +452,31 @@ public class SearchService {
                 .map(n -> display.getOrDefault(com.spatialcam.server.common.TextNormalizer.nameKey(n), n))
                 .distinct()
                 .toList();
-        return people.equals(p.people()) ? p
-                : new ParsedQuery(p.from(), p.to(), p.hoursKst(), p.text(), people, p.peopleMode());
+        return people.equals(p.people()) ? p : p.withPeople(people);
+    }
+
+    /** 종류 조건이 있고 그 종류가 모두 의미 검색에 색인되지 않는다(UNKNOWN_DETECTED 만) — Qdrant 에는 점이 없다. */
+    static boolean onlyUnindexedTypes(ParsedQuery p) {
+        List<SearchVocabulary.EventKind> kinds = kinds(p);
+        return !kinds.isEmpty() && kinds.stream().noneMatch(SearchVocabulary.EventKind::indexed);
+    }
+
+    private static List<SearchVocabulary.EventKind> kinds(ParsedQuery p) {
+        return p.types().stream().map(SearchVocabulary.EventKind::of).flatMap(java.util.Optional::stream).toList();
+    }
+
+    /** 검증된 종류·주체·위치 → 저장소·Qdrant 숫자. 어휘 밖 값은 건너뛴다(검증기를 거치지 않은 해석기의 방어선). */
+    static SearchStore.Conditions conditions(ParsedQuery p) {
+        Set<Integer> types = new java.util.TreeSet<>();
+        kinds(p).forEach(k -> types.add(k.code()));
+        Set<Integer> classIds = new java.util.TreeSet<>();
+        p.subjects().stream().map(SearchVocabulary.Subject::of).flatMap(java.util.Optional::stream)
+                .forEach(x -> classIds.add(x.classId()));
+        List<ParsedQuery.Place> places = p.places().stream()
+                .filter(pl -> SearchVocabulary.furniture(pl.classId()).isPresent()
+                        && (pl.relation() == null || SearchVocabulary.Relation.of(pl.relation()).isPresent()))
+                .toList();
+        return new SearchStore.Conditions(types, classIds, places);
     }
 
     /** 파서와 같은 정규화(Unicode 공백 → 공백) 뒤에 비었는지·길이를 본다 — NBSP 만 있는 질의도 빈 질의다. */
@@ -512,10 +548,30 @@ public class SearchService {
             }
             eventIds = Set.copyOf(ids);
         }
+        SearchStore.Conditions conditions = conditions(parsed);
+        if (!conditions.places().isEmpty()) {
+            // 위치는 Qdrant payload 에 없다(재색인 없이) — Postgres 에서 내 카메라·기간의 후보 id 를 풀어 사람 조건과 교집합
+            List<String> ids = store.eventsAtPlaces(cameras, conditions.places(), parsed.from(), parsed.to(),
+                    peopleMaxEvents + 1);
+            stages.lap(Stage.PEOPLE);
+            if (ids.size() > peopleMaxEvents) {
+                log.warn("search: place condition matched more than {} events, searching the newest {} only",
+                        peopleMaxEvents, peopleMaxEvents);
+                ids = ids.subList(0, peopleMaxEvents);
+            }
+            Set<String> atPlaces = new java.util.LinkedHashSet<>(ids);
+            if (eventIds != null) {
+                atPlaces.retainAll(eventIds);
+            }
+            if (atPlaces.isEmpty()) {
+                return new Semantic(List.of(), Map.of(), List.of());
+            }
+            eventIds = Set.copyOf(atPlaces);
+        }
         SearchFilter filter = new SearchFilter(cameras,
                 parsed.from() == null ? null : parsed.from().toEpochMilli(),
                 parsed.to() == null ? null : parsed.to().toEpochMilli(),
-                parsed.hoursKst(), eventIds);
+                parsed.hoursKst(), eventIds, conditions.types(), conditions.classIds());
         EmbeddingClient embedder = embedding.getObject();
         long deadline = started + TimeUnit.MILLISECONDS.toNanos(CLIP_QUERY_WAIT_MS);
         boolean images = options.uses(QdrantClient.FRAME) || options.uses(QdrantClient.PERSON);
@@ -560,11 +616,19 @@ public class SearchService {
         failures.succeeded();
         // 실제로 물은 신호(text 먼저 — 이미지가 빠지거나 거부되면 text 만). queries 와 같은 순서
         List<String> names = queries.subList(0, signals.size()).stream().map(VectorQuery::using).toList();
-        List<Item> items = latestStay(cameras, present(ownerId, arrivals(cameras, fold(fuse(names, signals)))));
+        List<Ranked> ranked = arrivals(cameras, fold(fuse(names, signals)));
+        List<Ranked> shown = stayEnds(cameras, ranked);
+        // 카드가 ENDED 로 바뀌었어도 임계 판정은 Qdrant 가 맞힌 이벤트의 cosine 으로(ENDED 는 그 신호에 없을 수 있다)
+        Map<String, String> matched = new HashMap<>();
+        for (int i = 0; i < shown.size(); i++) {
+            matched.putIfAbsent(shown.get(i).eventId(), ranked.get(i).eventId());
+        }
+        List<Item> items = latestStay(cameras, present(ownerId, shown));
         stages.lap(Stage.PRESENT);
         boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
         SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
-        Map<String, Double> top = items.isEmpty() ? Map.of() : cosines(names, signals, items.get(0).event().eventId());
+        Map<String, Double> top = items.isEmpty() ? Map.of()
+                : cosines(names, signals, matched.getOrDefault(items.get(0).event().eventId(), items.get(0).event().eventId()));
         if (!items.isEmpty() && !threshold.passes(top)) {
             log.info("search: top result below the threshold, answering no match (relaxed={})", relaxed);
             return new Semantic(List.of(), top, names);
@@ -742,14 +806,21 @@ public class SearchService {
     /** 필터만 질의 — 사람 조건이 있으면 같은 문장에서 그 사람의 이벤트만(Postgres, 상한 없음 — 최신 N 건만 읽는다). */
     private List<Item> filterOnly(long ownerId, Set<String> cameras, ParsedQuery parsed, Set<String> people,
                                   List<Set<String>> everyone) {
-        List<SearchStore.Folded> found = everyone != null
-                ? store.newestWithEveryone(cameras, parsed.from(), parsed.to(), parsed.hoursKst(), everyone, RESULT_LIMIT)
-                : store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(),
-                        people.isEmpty() ? null : people, RESULT_LIMIT);
+        SearchStore.Conditions conditions = conditions(parsed);
+        List<SearchStore.Folded> found;
+        if (!conditions.none()) {   // 종류·주체·위치 조건(검색 조건 필터 12-08) — 같은 접기·최신순 문장에 더 건다
+            found = store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(),
+                    everyone == null && !people.isEmpty() ? people : null, everyone, conditions, RESULT_LIMIT);
+        } else {
+            found = everyone != null
+                    ? store.newestWithEveryone(cameras, parsed.from(), parsed.to(), parsed.hoursKst(), everyone, RESULT_LIMIT)
+                    : store.newest(cameras, parsed.from(), parsed.to(), parsed.hoursKst(),
+                            people.isEmpty() ? null : people, RESULT_LIMIT);
+        }
         List<Ranked> newest = found.stream()
                 .map(f -> new Ranked(f.eventId(), f.episodeKey(), null, List.of()))
                 .toList();
-        return present(ownerId, arrivals(cameras, newest));
+        return present(ownerId, stayEnds(cameras, arrivals(cameras, newest)));
     }
 
     /**
@@ -793,6 +864,30 @@ public class SearchService {
             return ranked;
         }
         return foldArrivals(ranked, store.arrivalEpisodes(cameras, ranked.stream().map(Ranked::eventId).toList()));
+    }
+
+    /**
+     * 체류 대표를 피드와 같게(검색 조건 필터 12-08, 스위치 {@link #foldStays}): 대표가 STARTED 이고 같은 체류의 ENDED 가 있으면 카드를
+     * ENDED 로 바꾼다 — 표시 단계(피드와 같은 문장)가 ENDED 의 stayStart·arrivedVia 를 피드와 똑같이 싣는다. 자리·점수·matchedBy·접기 키는
+     * 그대로(검색이 맞힌 것은 그 체류다). 스위치가 꺼져 있으면 아무것도 바꾸지 않는다(이전 동작).
+     */
+    private List<Ranked> stayEnds(Set<String> cameras, List<Ranked> ranked) {
+        if (!foldStays || ranked.isEmpty()) {
+            return ranked;
+        }
+        List<String> candidates = ranked.stream().filter(r -> r.episodeKey() != null && !r.episodeKey().equals(r.eventId()))
+                .map(Ranked::eventId).toList();   // 체류(episode 키가 자기 id 가 아닌 것)만 묻는다
+        if (candidates.isEmpty()) {
+            return ranked;
+        }
+        Map<String, String> ends = store.stayEnds(cameras, candidates);
+        if (ends.isEmpty()) {
+            return ranked;
+        }
+        return ranked.stream().map(r -> {
+            String end = ends.get(r.eventId());
+            return end == null ? r : new Ranked(end, r.episodeKey(), r.score(), r.matchedBy());
+        }).toList();
     }
 
     /**

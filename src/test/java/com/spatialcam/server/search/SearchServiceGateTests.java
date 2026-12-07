@@ -33,7 +33,7 @@ import com.spatialcam.server.event.EventFeedService;
  */
 class SearchServiceGateTests {
 
-    static final String QUERY = "넘어진 사람";
+    static final String QUERY = "바닥에 누운 사람";   // 조건 낱말이 없는 의미 질의(넘어진 = 종류 조건, 12-08)
 
     final CountDownLatch entered = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);

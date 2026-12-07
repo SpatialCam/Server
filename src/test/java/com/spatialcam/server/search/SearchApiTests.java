@@ -153,7 +153,7 @@ class SearchApiTests {
         camB = "cam-b-" + UUID.randomUUID();
         own(aliceName, camA);
         own(bobName, camB);
-        embedder.queryMeans.put("넘어진 사람", "사람이 넘어졌다.");   // 이 질의는 낙상 문장과 같은 뜻
+        embedder.queryMeans.put("바닥에 누운 사람", "사람이 넘어졌다.");   // 이 질의는 낙상 문장과 같은 뜻
     }
 
     // ---------------------------------------------------------------- 의미 검색
@@ -170,13 +170,14 @@ class SearchApiTests {
         String bobsStay = save(loitering(camB, "2026-11-24T21:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-a"));
         indexed(fall, started, ended, transit, bobsFall, bobsStay);
 
-        ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+        ResponseEntity<Map> res = search(alice, Map.of("query", "바닥에 누운 사람"));
 
         assertThat(res.getStatusCode().value()).isEqualTo(200);
         Map<String, Object> body = res.getBody();
-        assertThat(body).containsEntry("query", "넘어진 사람").containsEntry("noMatch", false);
+        assertThat(body).containsEntry("query", "바닥에 누운 사람").containsEntry("noMatch", false);
         assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("from", null).containsEntry("to", null)
-                .containsEntry("hours", null).containsEntry("people", List.of()).containsEntry("text", "넘어진 사람");
+                .containsEntry("hours", null).containsEntry("people", List.of()).containsEntry("text", "바닥에 누운 사람")
+                .containsEntry("types", List.of()).containsEntry("subjects", List.of()).containsEntry("places", List.of());
         List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
         assertThat(ids(items)).doesNotContain(bobsFall).hasSize(3);          // 격리 + 체류 하나로 접힘
         assertThat(items.get(0)).containsEntry("eventId", fall).containsEntry("matchedBy", List.of("text"))
@@ -186,11 +187,11 @@ class SearchApiTests {
         assertThat(((Number) items.get(0).get("score")).doubleValue()).isEqualTo(1.0 / 61, org.assertj.core.data.Offset.offset(1e-9));
         assertThat(items.stream().filter(i -> "ep-a".equals(i.get("episodeKey")))).hasSize(1);
         Map<String, Object> stay = items.stream().filter(i -> "ep-a".equals(i.get("episodeKey"))).findFirst().orElseThrow();
-        assertThat(stay).containsEntry("eventId", started);                 // 의미 순위 대표는 STARTED 쪽
-        // 대표가 어느 쪽이든 카드의 단계·머문 시간은 체류의 가장 최근 값(검토 S-6 — 필터 질의와 같게)
-        assertThat(stay).containsEntry("phase", "ENDED").containsEntry("dwellSec", 1800.0);
+        // 의미 순위는 STARTED 가 맞혔어도 카드는 피드와 같이 ENDED — 같은 stayStart 를 싣는다(검색 조건 필터 12-08)
+        assertThat(stay).containsEntry("eventId", ended).containsEntry("phase", "ENDED").containsEntry("dwellSec", 1800.0)
+                .containsEntry("stayStart", Map.of("eventId", started, "occurredAt", "2026-11-24T11:00:00Z"));
 
-        List<Map<String, Object>> bobs = (List<Map<String, Object>>) search(bob, Map.of("query", "넘어진 사람"))
+        List<Map<String, Object>> bobs = (List<Map<String, Object>>) search(bob, Map.of("query", "바닥에 누운 사람"))
                 .getBody().get("items");
         assertThat(ids(bobs)).containsExactlyInAnyOrder(bobsFall, bobsStay);
         assertThat(bobs.stream().filter(i -> bobsStay.equals(i.get("eventId"))).findFirst().orElseThrow())
@@ -204,14 +205,14 @@ class SearchApiTests {
         String today = save(fall(camA, "2026-11-25T10:00:00+09:00"));
         indexed(fall, today);
 
-        Map<String, Object> body = search(alice, Map.of("query", "어제 넘어진 사람", "referenceTime", REF)).getBody();
+        Map<String, Object> body = search(alice, Map.of("query", "어제 바닥에 누운 사람", "referenceTime", REF)).getBody();
 
         assertThat((Map<String, Object>) body.get("interpreted"))
                 .containsEntry("from", "2026-11-24T00:00:00+09:00").containsEntry("to", "2026-11-25T00:00:00+09:00")
-                .containsEntry("hours", null).containsEntry("text", "넘어진 사람");
+                .containsEntry("hours", null).containsEntry("text", "바닥에 누운 사람");
         assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactly(fall);
 
-        Map<String, Object> morning = search(alice, Map.of("query", "어제 아침 넘어진 사람", "referenceTime", REF)).getBody();
+        Map<String, Object> morning = search(alice, Map.of("query", "어제 아침 바닥에 누운 사람", "referenceTime", REF)).getBody();
         assertThat((Map<String, Object>) morning.get("interpreted")).containsEntry("hours", List.of(6, 7, 8, 9));
         assertThat(morning).containsEntry("noMatch", true).containsEntry("items", List.of());
     }
@@ -289,7 +290,7 @@ class SearchApiTests {
         String carol = login(newUser());
         int queries = embedder.queryCalls.get();
 
-        ResponseEntity<Map> res = search(carol, Map.of("query", "넘어진 사람"));
+        ResponseEntity<Map> res = search(carol, Map.of("query", "바닥에 누운 사람"));
 
         assertThat(res.getStatusCode().value()).isEqualTo(200);
         assertThat(res.getBody()).containsEntry("noMatch", true).containsEntry("items", List.of());
@@ -315,14 +316,14 @@ class SearchApiTests {
     void dependencyFailureFailsOnlyThatSemanticRequest() {
         embedder.down = new RagDependencyException("embedding", "embed-text", Reason.IO, "ResourceAccessException");
         try {
-            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+            ResponseEntity<Map> res = search(alice, Map.of("query", "바닥에 누운 사람"));
             assertUnavailable(res, SearchController.UNAVAILABLE_TYPE.toString());
             assertThat(res.getBody()).containsEntry("detail", "search is temporarily unavailable");
             assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
         } finally {
             embedder.down = null;
         }
-        assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);   // 다음 요청은 다시
+        assertThat(search(alice, Map.of("query", "바닥에 누운 사람")).getStatusCode().value()).isEqualTo(200);   // 다음 요청은 다시
     }
 
     /**
@@ -338,7 +339,7 @@ class SearchApiTests {
         status.restart();                                                    // 준비 중
         try {
             assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
-            assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);
+            assertThat(search(alice, Map.of("query", "바닥에 누운 사람")).getStatusCode().value()).isEqualTo(200);
         } finally {
             status.ready();
         }
@@ -348,10 +349,10 @@ class SearchApiTests {
             ResponseEntity<Map> filterOnly = search(alice, Map.of("query", "어제", "referenceTime", REF));
             assertThat(filterOnly.getStatusCode().value()).isEqualTo(200);
             assertThat(ids((List<Map<String, Object>>) filterOnly.getBody().get("items"))).containsExactly(fall);
-            assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);   // 색인된 것은 검색됨
+            assertThat(search(alice, Map.of("query", "바닥에 누운 사람")).getStatusCode().value()).isEqualTo(200);   // 색인된 것은 검색됨
 
             embedder.textDim = 8;                                            // 질의 모델의 차원이 컬렉션(4d)과 다름
-            assertUnavailable(search(alice, Map.of("query", "넘어진 사람")), SearchController.UNAVAILABLE_TYPE.toString());
+            assertUnavailable(search(alice, Map.of("query", "바닥에 누운 사람")), SearchController.UNAVAILABLE_TYPE.toString());
             assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
         } finally {
             embedder.textDim = 4;
@@ -369,12 +370,12 @@ class SearchApiTests {
                 {"actions":[{"delete_alias":{"alias_name":"search_api"}}]}
                 """);
         try {
-            assertUnavailable(search(alice, Map.of("query", "넘어진 사람")), SearchController.UNAVAILABLE_TYPE.toString());
+            assertUnavailable(search(alice, Map.of("query", "바닥에 누운 사람")), SearchController.UNAVAILABLE_TYPE.toString());
             assertThat(search(alice, Map.of("query", "어제", "referenceTime", REF)).getStatusCode().value()).isEqualTo(200);
         } finally {
             qdrantClient.pointAliasTo(collection);
         }
-        assertThat(search(alice, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(200);
+        assertThat(search(alice, Map.of("query", "바닥에 누운 사람")).getStatusCode().value()).isEqualTo(200);
     }
 
     /**
@@ -428,11 +429,11 @@ class SearchApiTests {
             all[i] = save(fall(camA, OffsetDateTime.parse("2026-11-24T19:00:00+09:00").plusMinutes(i).toString()));
         }
         indexed(all);
-        List<Object> first = ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items"));
+        List<Object> first = ids((List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람")).getBody().get("items"));
         assertThat(first).hasSize(10);
         jdbc.sql("delete from events where event_id in (:ids)").param("ids", first.subList(0, 4)).update();   // 색인엔 남음
 
-        List<Object> again = ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items"));
+        List<Object> again = ids((List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람")).getBody().get("items"));
 
         assertThat(again).hasSize(10).doesNotContainAnyElementsOf(first.subList(0, 4));
     }
@@ -447,14 +448,14 @@ class SearchApiTests {
         String gone = save(fall(camA, "2026-11-24T19:00:00+09:00"));
         String kept = save(fall(camA, "2026-11-24T19:05:00+09:00"));
         indexed(gone, kept);
-        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items")))
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람")).getBody().get("items")))
                 .contains(gone, kept);
         assertThat(qdrantClient.retrieve(gone)).isPresent();
 
         assertThat(http.delete().uri("/api/events/" + gone).header("Authorization", "Bearer " + alice)
                 .retrieve().toBodilessEntity().getStatusCode().value()).isEqualTo(204);
 
-        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items")))
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람")).getBody().get("items")))
                 .contains(kept).doesNotContain(gone);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (qdrantClient.retrieve(gone).isPresent()) {
@@ -469,7 +470,7 @@ class SearchApiTests {
             assertThat(System.nanoTime()).isLessThan(deadline);
             Thread.sleep(50);
         }
-        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람")).getBody().get("items")))
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람")).getBody().get("items")))
                 .contains(kept).doesNotContain(gone);
     }
 
@@ -497,10 +498,10 @@ class SearchApiTests {
                 .retrieve().toEntity(Map.class), "XSRF-TOKEN");
 
         int without = http.post().uri("/api/search").header(HttpHeaders.COOKIE, cookie)
-                .contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "넘어진 사람"))
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "바닥에 누운 사람"))
                 .retrieve().toBodilessEntity().getStatusCode().value();
         int with = http.post().uri("/api/search").header(HttpHeaders.COOKIE, cookie + "; XSRF-TOKEN=" + xsrf)
-                .header("X-XSRF-TOKEN", xsrf).contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "넘어진 사람"))
+                .header("X-XSRF-TOKEN", xsrf).contentType(MediaType.APPLICATION_JSON).body(Map.of("query", "바닥에 누운 사람"))
                 .retrieve().toBodilessEntity().getStatusCode().value();
 
         assertThat(without).isEqualTo(403);
@@ -516,13 +517,13 @@ class SearchApiTests {
     @Test
     void anonymousIs401AndAdminIs403() {
         int anonymous = http.post().uri("/api/search").contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("query", "넘어진 사람")).retrieve().toBodilessEntity().getStatusCode().value();
+                .body(Map.of("query", "바닥에 누운 사람")).retrieve().toBodilessEntity().getStatusCode().value();
         String admin = (String) http.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("username", "admin", "password", ADMIN_PASSWORD)).retrieve().toEntity(Map.class)
                 .getBody().get("access_token");
 
         assertThat(anonymous).isEqualTo(401);
-        assertThat(search(admin, Map.of("query", "넘어진 사람")).getStatusCode().value()).isEqualTo(403);
+        assertThat(search(admin, Map.of("query", "바닥에 누운 사람")).getStatusCode().value()).isEqualTo(403);
     }
 
     // ---------------------------------------------------------------- 6-3 A 사람 필터
@@ -542,14 +543,14 @@ class SearchApiTests {
         String dads = save(fall(camA, "2026-11-24T21:00:00+09:00").setProfileId(dad));
         indexed(before, direct, alias, companion, dads);
 
-        Map<String, Object> body = search(alice, Map.of("query", "엄마 넘어진 사람")).getBody();
+        Map<String, Object> body = search(alice, Map.of("query", "엄마 바닥에 누운 사람")).getBody();
 
         assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("people", List.of("엄마"))
-                .containsEntry("text", "넘어진 사람");
+                .containsEntry("text", "바닥에 누운 사람");
         assertThat(ids((List<Map<String, Object>>) body.get("items")))
                 .containsExactlyInAnyOrder(direct, alias, companion);
 
-        List<Map<String, Object>> both = (List<Map<String, Object>>) search(alice, Map.of("query", "엄마랑 아빠 넘어진 사람"))
+        List<Map<String, Object>> both = (List<Map<String, Object>>) search(alice, Map.of("query", "엄마랑 아빠 바닥에 누운 사람"))
                 .getBody().get("items");
         assertThat(ids(both)).containsExactlyInAnyOrder(direct, alias, companion, dads);   // OR
         assertThat(output).contains("people=1").contains("people=2").doesNotContain("엄마").doesNotContain("아빠");
@@ -577,7 +578,7 @@ class SearchApiTests {
         assertThat(ids((List<Map<String, Object>>) together.get("items"))).containsExactly(bothReversed, both);
 
         List<Map<String, Object>> semantic = (List<Map<String, Object>>) search(alice,
-                Map.of("query", "아빠랑 아들 같이 넘어진 사람")).getBody().get("items");
+                Map.of("query", "아빠랑 아들 같이 바닥에 누운 사람")).getBody().get("items");
         assertThat(ids(semantic)).containsExactlyInAnyOrder(both, bothReversed);
 
         Map<String, Object> either = search(alice, Map.of("query", "아빠랑 아들")).getBody();
@@ -595,7 +596,7 @@ class SearchApiTests {
         save(fall(camA, "2026-11-24T19:00:00+09:00").setProfileId(son));
         int queries = embedder.queryCalls.get();
 
-        assertThat(search(alice, Map.of("query", "아빠랑 아들 같이 넘어진 사람")).getBody())
+        assertThat(search(alice, Map.of("query", "아빠랑 아들 같이 바닥에 누운 사람")).getBody())
                 .containsEntry("noMatch", true).containsEntry("items", List.of());
         assertThat(search(alice, Map.of("query", "아빠랑 아들 함께")).getBody()).containsEntry("items", List.of());
         assertThat(embedder.queryCalls.get()).isEqualTo(queries);
@@ -628,7 +629,7 @@ class SearchApiTests {
         save(fall(camA, "2026-11-24T18:00:00+09:00"));
         int queries = embedder.queryCalls.get();
 
-        Map<String, Object> body = search(alice, Map.of("query", "할머니 넘어진 사람")).getBody();
+        Map<String, Object> body = search(alice, Map.of("query", "할머니 바닥에 누운 사람")).getBody();
 
         assertThat(body).containsEntry("noMatch", true).containsEntry("items", List.of());
         assertThat(embedder.queryCalls.get()).isEqualTo(queries);
@@ -647,13 +648,13 @@ class SearchApiTests {
         String bobs = save(fall(camB, "2026-11-24T18:00:00+09:00").setProfileId(bobMom));
         indexed(mine, bobs);
 
-        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마 넘어진 사람")).getBody().get("items")))
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마 바닥에 누운 사람")).getBody().get("items")))
                 .containsExactly(mine);
-        assertThat(ids((List<Map<String, Object>>) search(bob, Map.of("query", "엄마 넘어진 사람")).getBody().get("items")))
+        assertThat(ids((List<Map<String, Object>>) search(bob, Map.of("query", "엄마 바닥에 누운 사람")).getBody().get("items")))
                 .containsExactly(bobs);
-        assertThat((Map<String, Object>) search(alice, Map.of("query", "삼촌 넘어진 사람")).getBody().get("interpreted"))
+        assertThat((Map<String, Object>) search(alice, Map.of("query", "삼촌 바닥에 누운 사람")).getBody().get("interpreted"))
                 .containsEntry("people", List.of());                                       // 남의 이름은 이름이 아니다
-        assertThat((Map<String, Object>) search(alice, Map.of("query", "이모 넘어진 사람")).getBody().get("interpreted"))
+        assertThat((Map<String, Object>) search(alice, Map.of("query", "이모 바닥에 누운 사람")).getBody().get("interpreted"))
                 .containsEntry("people", List.of());                                       // 삭제된 프로필
     }
 
@@ -672,7 +673,7 @@ class SearchApiTests {
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(searchService, "peopleMaxEvents", 2);
         try {
             List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice,
-                    Map.of("query", "엄마 넘어진 사람")).getBody().get("items");
+                    Map.of("query", "엄마 바닥에 누운 사람")).getBody().get("items");
             assertThat(ids(items)).containsExactlyInAnyOrder(e3, e2);
             assertThat(output).contains("people condition matched more than 2 events");
         } finally {
@@ -692,11 +693,11 @@ class SearchApiTests {
         // 1위 text cosine 이 1 이하라 τ=1 은 못 넘고(1 은 범위 끝 — 같은 벡터도 부동소수 오차로 1 미만일 수 있다), τ′=−1 은 넘는다
         setThresholds(new SearchThresholds(1, 1, 1, new SearchThresholds.Signals(-1, -1, -1)));
         try {
-            Map<String, Object> strict = search(alice, Map.of("query", "강아지")).getBody();
+            Map<String, Object> strict = search(alice, Map.of("query", "빨간 우산")).getBody();
             assertThat(strict).containsEntry("noMatch", true).containsEntry("items", List.of());
-            assertThat(output).contains("top result below the threshold").doesNotContain("강아지");
+            assertThat(output).contains("top result below the threshold").doesNotContain("빨간 우산");
 
-            Map<String, Object> timed = search(alice, Map.of("query", "어제 강아지", "referenceTime", REF)).getBody();
+            Map<String, Object> timed = search(alice, Map.of("query", "어제 빨간 우산", "referenceTime", REF)).getBody();
             assertThat(timed).containsEntry("noMatch", false);                       // 시간 조건 → τ′
             assertThat(ids((List<Map<String, Object>>) timed.get("items"))).containsExactly(fall);
 
@@ -705,7 +706,7 @@ class SearchApiTests {
         } finally {
             setThresholds(SearchThresholds.NONE);
         }
-        assertThat(search(alice, Map.of("query", "강아지")).getBody()).containsEntry("noMatch", false);   // 기본
+        assertThat(search(alice, Map.of("query", "빨간 우산")).getBody()).containsEntry("noMatch", false);   // 기본
     }
 
     /** 검토 S3: CLIP 질의가 degrade 되면 text 신호만으로 판정한다(frame·person 임계는 쓰이지 않음). */
@@ -716,7 +717,7 @@ class SearchApiTests {
         setThresholds(new SearchThresholds(1, -1, -1, new SearchThresholds.Signals(1, -1, -1)));
         embedder.clipDown = new RagDependencyException("embedding", "embed-clip-text", 503);
         try {
-            assertThat(search(alice, Map.of("query", "강아지")).getBody()).containsEntry("noMatch", true);
+            assertThat(search(alice, Map.of("query", "빨간 우산")).getBody()).containsEntry("noMatch", true);
         } finally {
             embedder.clipDown = null;
             setThresholds(SearchThresholds.NONE);
@@ -730,12 +731,12 @@ class SearchApiTests {
         String pictured = save(fall(camA, "2026-11-24T18:00:00+09:00"));
         String plain = save(fall(camA, "2026-11-24T19:00:00+09:00"));
         indexed(pictured, plain);
-        float[] clip = FakeEmbedder.vector("clip:" + "강아지", 3);
+        float[] clip = FakeEmbedder.vector("clip:" + "빨간 우산", 3);
         qdrantClient.deleteVectors(pictured, List.of(QdrantClient.TEXT));
         qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME, clip, QdrantClient.PERSON, clip));
         setThresholds(new SearchThresholds(1, 0.9, 0.9, new SearchThresholds.Signals(1, 0.9, 0.9)));
         try {
-            Map<String, Object> body = search(alice, Map.of("query", "강아지")).getBody();
+            Map<String, Object> body = search(alice, Map.of("query", "빨간 우산")).getBody();
 
             assertThat(body).containsEntry("noMatch", false);
             List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
@@ -827,7 +828,7 @@ class SearchApiTests {
         String other = save(fall(camA, "2026-11-24T19:00:00+09:00"));
         indexed(fall, other);
         String before = textHash(fall);
-        embedder.queryMeans.put("소파에서 미끄러짐", "할머니가 소파에서 미끄러졌다");
+        embedder.queryMeans.put("미끄러진 할머니", "할머니가 소파에서 미끄러졌다");   // 조건 낱말 없는 질의(소파 = 위치 조건)
 
         Map<String, Object> view = http.patch().uri("/api/events/" + fall + "/tag")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).contentType(MediaType.APPLICATION_JSON)
@@ -835,7 +836,7 @@ class SearchApiTests {
         assertThat(view).containsEntry("description", "할머니가 소파에서 미끄러졌다");
         assertThat(awaitHashChange(fall, before)).isEqualTo(KoreanSentenceRenderer.hash("할머니가 소파에서 미끄러졌다"));
 
-        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "소파에서 미끄러짐"))
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "미끄러진 할머니"))
                 .getBody().get("items");
         assertThat(items.get(0)).containsEntry("eventId", fall).containsEntry("description", "할머니가 소파에서 미끄러졌다");
     }
@@ -879,13 +880,126 @@ class SearchApiTests {
         qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME,
                 FakeEmbedder.vector("clip:" + "사람이 넘어졌다.", 3)));
 
-        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람"))
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람"))
                 .getBody().get("items");
 
         assertThat(items.get(0)).containsEntry("eventId", pictured)
                 .containsEntry("matchedBy", List.of("text", "frame"));               // 두 신호 합 → 1위
         assertThat(items.stream().filter(i -> plain.equals(i.get("eventId"))).findFirst().orElseThrow())
                 .containsEntry("matchedBy", List.of("text"));
+    }
+
+    // ---------------------------------------------------------------- 검색 조건 필터(12-08)
+
+    /**
+     * "머무는 영상" 에 넘어짐이 섞이던 문제: 규칙 해석(LLM 이 꺼진 시험 기본)이 종류 조건을 뽑아 필터만 질의 — 체류만, 피드와 같은 ENDED
+     * 카드. 의미 문장이 남아도(거실에서) 같은 종류 조건이 Qdrant type 필터로 걸린다.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aStayQueryFindsStaysOnlyAndShowsTheLeaveCardLikeTheFeed() throws Exception {
+        String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String started = save(loitering(camA, "2026-11-24T20:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-s"));
+        String ended = save(loitering(camA, "2026-11-24T20:30:00+09:00", LoiteringPhase.LOITERING_PHASE_ENDED, "ep-s"));
+        String ongoing = save(loitering(camA, "2026-11-24T22:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-t"));
+        String transit = save(transit(camA, "2026-11-25T10:00:00+09:00"));
+        indexed(fall, started, ended, ongoing, transit);
+        int queries = embedder.queryCalls.get();
+
+        Map<String, Object> body = search(alice, Map.of("query", "머무는 영상")).getBody();
+
+        assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("types", List.of("LOITERING"))
+                .containsEntry("subjects", List.of()).containsEntry("places", List.of()).containsEntry("text", "");
+        List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
+        assertThat(ids(items)).containsExactly(ongoing, ended).doesNotContain(fall, transit);
+        assertThat(items.get(1)).containsEntry("stayStart", Map.of("eventId", started, "occurredAt", "2026-11-24T11:00:00Z"))
+                .containsEntry("phase", "ENDED");
+        assertThat(items.get(0)).containsEntry("phase", "STARTED").containsEntry("stayStart", null);   // 머무는 중
+        assertThat(embedder.queryCalls.get()).isEqualTo(queries);                                    // 필터만
+
+        List<Map<String, Object>> semantic = (List<Map<String, Object>>) search(alice, Map.of("query", "거실에서 머무는"))
+                .getBody().get("items");
+        assertThat(ids(semantic)).containsExactlyInAnyOrder(ended, ongoing);                           // 넘어짐·이동 없음
+        assertThat(semantic).allSatisfy(i -> assertThat(i).containsEntry("type", "LOITERING"));
+    }
+
+    /**
+     * 위치 조건: event_places(V14) ⨝ 내 카메라만 — 다른 계정 카메라의 같은 가구 이벤트는 필터만·의미 질의 모두에서 나오지 않는다(양방향).
+     * 응답 interpreted.places 는 서버의 한국어 이름을 싣는다.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void placeConditionsSearchOnlyMyCamerasEventPlaces() throws Exception {
+        String mine = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String mineInFront = save(fall(camA, "2026-11-24T19:30:00+09:00"));
+        String mineElsewhere = save(fall(camA, "2026-11-24T20:00:00+09:00"));
+        String bobs = save(fall(camB, "2026-11-24T19:00:00+09:00"));
+        place(mine, 57, 1);
+        place(mineInFront, 57, 2);
+        place(bobs, 57, 1);
+        indexed(mine, mineInFront, mineElsewhere, bobs);
+
+        Map<String, Object> body = search(alice, Map.of("query", "소파 위에서 넘어진")).getBody();
+        assertThat((Map<String, Object>) body.get("interpreted")).containsEntry("types", List.of("FALL"))
+                .containsEntry("text", "")
+                .containsEntry("places", List.of(Map.of("classId", 57, "name", "소파", "relation", "ON")));
+        assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactly(mine);
+
+        List<Map<String, Object>> any = (List<Map<String, Object>>) search(alice, Map.of("query", "소파에서 넘어진"))
+                .getBody().get("items");
+        assertThat(ids(any)).containsExactly(mineInFront, mine);                                       // 관계 무관
+        Map<String, Object> anyPlace = (Map<String, Object>) ((List<Object>) interpreted(alice, "소파에서 넘어진")
+                .get("places")).get(0);
+        assertThat(anyPlace).containsEntry("relation", null).containsEntry("name", "소파");
+
+        // 의미 질의 + 위치: 후보 id(has_id)가 내 카메라의 그 가구 이벤트뿐
+        List<Map<String, Object>> semantic = (List<Map<String, Object>>) search(alice,
+                Map.of("query", "소파 위에서 바닥에 누운 사람")).getBody().get("items");
+        assertThat(ids(semantic)).containsExactly(mine);
+        List<Map<String, Object>> bobsView = (List<Map<String, Object>>) search(bob,
+                Map.of("query", "소파 위에서 바닥에 누운 사람")).getBody().get("items");
+        assertThat(ids(bobsView)).containsExactly(bobs);
+
+        // 저장소: 같은 가구가 남의 카메라에 있어도 내 카메라 목록 밖은 안 나온다
+        assertThat(searchStore.eventsAtPlaces(java.util.Set.of(camA), List.of(new ParsedQuery.Place(57, "ON")), null, null, 10))
+                .containsExactly(mine);
+        assertThat(searchStore.eventsAtPlaces(java.util.Set.of(camA), List.of(new ParsedQuery.Place(57, null)), null, null, 10))
+                .containsExactly(mineInFront, mine);
+        assertThat(searchStore.eventsAtPlaces(java.util.Set.of(camB), List.of(new ParsedQuery.Place(57, null)), null, null, 10))
+                .containsExactly(bobs);
+        assertThat(searchStore.eventsAtPlaces(java.util.Set.of(camA), List.of(new ParsedQuery.Place(62, null)), null, null, 10))
+                .isEmpty();
+    }
+
+    /** 주체 조건(고양이)과 낯선 사람(UNKNOWN_DETECTED — 색인되지 않으므로 Postgres 최신순). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void subjectAndStrangerConditionsFilterInPostgres() throws Exception {
+        String cat = save(loitering(camA, "2026-11-24T19:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-c")
+                .setClassId(15));
+        String person = save(loitering(camA, "2026-11-24T20:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-p2"));
+        String stranger = save(base(camA, "2026-11-24T21:00:00+09:00", EventType.EVENT_TYPE_UNKNOWN_DETECTED));
+        String bobsStranger = save(base(camB, "2026-11-24T21:00:00+09:00", EventType.EVENT_TYPE_UNKNOWN_DETECTED));
+        indexed(cat, person);
+
+        Map<String, Object> cats = search(alice, Map.of("query", "고양이")).getBody();
+        assertThat((Map<String, Object>) cats.get("interpreted")).containsEntry("subjects", List.of("cat"));
+        assertThat(ids((List<Map<String, Object>>) cats.get("items"))).containsExactly(cat);
+
+        Map<String, Object> strangers = search(alice, Map.of("query", "낯선 사람")).getBody();
+        assertThat((Map<String, Object>) strangers.get("interpreted")).containsEntry("types", List.of("UNKNOWN_DETECTED"))
+                .containsEntry("text", "");
+        assertThat(ids((List<Map<String, Object>>) strangers.get("items"))).containsExactly(stranger)
+                .doesNotContain(bobsStranger);
+
+        // 모르는 사람이 넘어진 = 넘어짐(감지 카드가 아니다), "모르는 사람이" 는 의미 문장으로 남는다
+        assertThat(interpreted(alice, "모르는 사람이 넘어진")).containsEntry("types", List.of("FALL"))
+                .containsEntry("text", "모르는 사람이");
+    }
+
+    private void place(String eventId, int classId, int relation) {
+        jdbc.sql("insert into event_places (event_id, ordinal, class_id, relation) values (:id, 0, :c, :r)")
+                .param("id", eventId).param("c", classId).param("r", relation).update();
     }
 
     // ---------------------------------------------------------------- 6-4 S1 절제(평가 전용)
@@ -905,20 +1019,20 @@ class SearchApiTests {
         qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME, clip, QdrantClient.PERSON, clip));
 
         int clips = embedder.clipQueryCalls.get();
-        List<Map<String, Object>> textOnly = (List<Map<String, Object>>) ablated("넘어진 사람",
+        List<Map<String, Object>> textOnly = (List<Map<String, Object>>) ablated("바닥에 누운 사람",
                 Map.of("signals", List.of("text"))).get("items");
         assertThat(embedder.clipQueryCalls.get()).isEqualTo(clips);                 // CLIP 질의 없음
         assertThat(textOnly).allSatisfy(i -> assertThat(i).containsEntry("matchedBy", List.of("text")));
 
-        List<Map<String, Object>> withFrame = (List<Map<String, Object>>) ablated("넘어진 사람",
+        List<Map<String, Object>> withFrame = (List<Map<String, Object>>) ablated("바닥에 누운 사람",
                 Map.of("signals", List.of("frame", "text"))).get("items");          // 순서 무관
         assertThat(withFrame.get(0)).containsEntry("eventId", pictured).containsEntry("matchedBy", List.of("text", "frame"));
 
-        List<Map<String, Object>> withPerson = (List<Map<String, Object>>) ablated("넘어진 사람",
+        List<Map<String, Object>> withPerson = (List<Map<String, Object>>) ablated("바닥에 누운 사람",
                 Map.of("signals", List.of("text", "person"))).get("items");
         assertThat(withPerson.get(0)).containsEntry("eventId", pictured).containsEntry("matchedBy", List.of("text", "person"));
 
-        List<Map<String, Object>> all = (List<Map<String, Object>>) ablated("넘어진 사람", Map.of()).get("items");
+        List<Map<String, Object>> all = (List<Map<String, Object>>) ablated("바닥에 누운 사람", Map.of()).get("items");
         assertThat(all.get(0)).containsEntry("matchedBy", List.of("text", "frame", "person"));   // 빠진 값 = 운영 동작
     }
 
@@ -933,12 +1047,12 @@ class SearchApiTests {
         String today = save(fall(camA, "2026-11-25T10:00:00+09:00"));
         indexed(yesterday, today);
 
-        Map<String, Object> body = ablated("어제 넘어진 사람", Map.of("filters", false));
+        Map<String, Object> body = ablated("어제 바닥에 누운 사람", Map.of("filters", false));
 
-        assertThat(embedder.lastQuery).isEqualTo("어제 넘어진 사람");
+        assertThat(embedder.lastQuery).isEqualTo("어제 바닥에 누운 사람");
         assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactlyInAnyOrder(yesterday, today);
         assertThat((Map<String, Object>) body.get("interpreted"))
-                .containsEntry("from", "2026-11-24T00:00:00+09:00").containsEntry("text", "넘어진 사람");
+                .containsEntry("from", "2026-11-24T00:00:00+09:00").containsEntry("text", "바닥에 누운 사람");
 
         int queries = embedder.queryCalls.get();
         List<Map<String, Object>> filterOnly = (List<Map<String, Object>>) ablated("어제", Map.of("filters", false))
@@ -946,7 +1060,7 @@ class SearchApiTests {
         assertThat(embedder.queryCalls.get()).isEqualTo(queries + 1);
         assertThat(filterOnly).allSatisfy(i -> assertThat(i.get("score")).isNotNull());
 
-        assertThat(ids((List<Map<String, Object>>) ablated("어제 넘어진 사람", Map.of("filters", true)).get("items")))
+        assertThat(ids((List<Map<String, Object>>) ablated("어제 바닥에 누운 사람", Map.of("filters", true)).get("items")))
                 .containsExactly(yesterday);
     }
 
@@ -957,8 +1071,8 @@ class SearchApiTests {
         indexed(fall);
         setThresholds(new SearchThresholds(1, 1, 1, new SearchThresholds.Signals(-1, -1, -1)));
         try {
-            assertThat(ablated("어제 강아지", Map.of())).containsEntry("noMatch", false);                   // τ′
-            assertThat(ablated("어제 강아지", Map.of("relaxedThreshold", false))).containsEntry("noMatch", true);
+            assertThat(ablated("어제 빨간 우산", Map.of())).containsEntry("noMatch", false);                   // τ′
+            assertThat(ablated("어제 빨간 우산", Map.of("relaxedThreshold", false))).containsEntry("noMatch", true);
         } finally {
             setThresholds(SearchThresholds.NONE);
         }
@@ -974,7 +1088,7 @@ class SearchApiTests {
         String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
         indexed(fall);
 
-        Map<String, Object> debug = (Map<String, Object>) search(alice, Map.of("query", "강아지")).getBody().get("debug");
+        Map<String, Object> debug = (Map<String, Object>) search(alice, Map.of("query", "빨간 우산")).getBody().get("debug");
         Map<String, Object> top = (Map<String, Object>) debug.get("topCosines");
         assertThat(debug).containsEntry("signals", List.of("text", "frame", "person"));
         assertThat(top).containsKey("text");
@@ -982,7 +1096,7 @@ class SearchApiTests {
 
         setThresholds(new SearchThresholds(1, 1, 1, new SearchThresholds.Signals(1, 1, 1)));
         try {
-            Map<String, Object> body = search(alice, Map.of("query", "강아지")).getBody();
+            Map<String, Object> body = search(alice, Map.of("query", "빨간 우산")).getBody();
             assertThat(body).containsEntry("noMatch", true);
             assertThat((Map<String, Object>) body.get("debug")).containsEntry("topCosines", top);
         } finally {
@@ -994,7 +1108,7 @@ class SearchApiTests {
                 .containsEntry("signals", null);
 
         profile(camA, "할머니");                                                   // 이벤트 없는 사람 → 후보 없음
-        Map<String, Object> nobody = search(alice, Map.of("query", "할머니 넘어진 사람")).getBody();
+        Map<String, Object> nobody = search(alice, Map.of("query", "할머니 바닥에 누운 사람")).getBody();
         assertThat((Map<String, Object>) nobody.get("debug")).containsEntry("topCosines", Map.of())
                 .containsEntry("signals", List.of());
     }
@@ -1015,16 +1129,16 @@ class SearchApiTests {
         String fall = save(fall(camA, "2026-11-24T19:00:00+09:00"));
         indexed(fall);
 
-        search(alice, Map.of("query", "넘어진 사람"));
+        search(alice, Map.of("query", "바닥에 누운 사람"));
         String semantic = lastSearchLog(output);
         assertThat(semantic).containsPattern(
                 "stages=names:[0-9.]+,parse:[0-9.]+,gate:[0-9.]+,embed:[0-9.]+,clip:[0-9.]+,qdrant:[0-9.]+,present:[0-9.]+ took=")
-                .doesNotContain("넘어진");
+                .doesNotContain("누운");
 
         search(alice, Map.of("query", "어제", "referenceTime", REF));
         assertThat(lastSearchLog(output)).containsPattern("stages=names:[0-9.]+,parse:[0-9.]+,list:[0-9.]+ took=");
 
-        search(alice, Map.of("query", "넘어진 사람", "referenceTime", REF, "ablation", Map.of("signals", List.of("text"))));
+        search(alice, Map.of("query", "바닥에 누운 사람", "referenceTime", REF, "ablation", Map.of("signals", List.of("text"))));
         assertThat(lastSearchLog(output)).contains("ablation=text stages=").doesNotContain("clip:");
     }
 
@@ -1059,7 +1173,7 @@ class SearchApiTests {
         qdrantClient.updateVectors(pictured, Map.of(QdrantClient.FRAME, FakeEmbedder.vector("clip:사람이 넘어졌다.", 3)));
         embedder.clipDown = new RagDependencyException("embedding", "embed-clip-text", 503);
         try {
-            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+            ResponseEntity<Map> res = search(alice, Map.of("query", "바닥에 누운 사람"));
 
             assertThat(res.getStatusCode().value()).isEqualTo(200);                // 이미지 신호 때문에 검색을 막지 않는다
             List<Map<String, Object>> items = (List<Map<String, Object>>) res.getBody().get("items");
@@ -1067,11 +1181,11 @@ class SearchApiTests {
                     .containsEntry("matchedBy", List.of("text")));
             // 평가 응답이 degrade 를 드러낸다 — 보정 스크립트가 이 질의를 입력에서 거른다
             assertThat((Map<String, Object>) res.getBody().get("debug")).containsEntry("signals", List.of("text"));
-            assertThat(output).contains("image search signals unavailable").doesNotContain("넘어진");
+            assertThat(output).contains("image search signals unavailable").doesNotContain("누운");
         } finally {
             embedder.clipDown = null;
         }
-        search(alice, Map.of("query", "넘어진 사람"));
+        search(alice, Map.of("query", "바닥에 누운 사람"));
         assertThat(output).contains("image search signals recovered");
     }
 
@@ -1083,17 +1197,17 @@ class SearchApiTests {
         indexed(fall);
         embedder.clipQueryDim = 5;                                                 // 컬렉션 frame·person 은 3
         try {
-            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+            ResponseEntity<Map> res = search(alice, Map.of("query", "바닥에 누운 사람"));
 
             assertThat(res.getStatusCode().value()).isEqualTo(200);
             List<Map<String, Object>> items = (List<Map<String, Object>>) res.getBody().get("items");
             assertThat(items).extracting(i -> i.get("eventId")).contains(fall);
             assertThat(items).allSatisfy(i -> assertThat(i).containsEntry("matchedBy", List.of("text")));
-            assertThat(output).contains("image signals rejected by qdrant").doesNotContain("넘어진");
+            assertThat(output).contains("image signals rejected by qdrant").doesNotContain("누운");
         } finally {
             embedder.clipQueryDim = 3;
         }
-        search(alice, Map.of("query", "넘어진 사람"));
+        search(alice, Map.of("query", "바닥에 누운 사람"));
         assertThat(output).contains("image search signals recovered");
     }
 
@@ -1106,7 +1220,7 @@ class SearchApiTests {
         embedder.clipDelayMs = SearchService.CLIP_QUERY_WAIT_MS + 1500;
         try {
             long t0 = System.nanoTime();
-            ResponseEntity<Map> res = search(alice, Map.of("query", "넘어진 사람"));
+            ResponseEntity<Map> res = search(alice, Map.of("query", "바닥에 누운 사람"));
             long tookMs = (System.nanoTime() - t0) / 1_000_000;
 
             assertThat(res.getStatusCode().value()).isEqualTo(200);
@@ -1129,7 +1243,7 @@ class SearchApiTests {
         float[] clip = FakeEmbedder.vector("clip:사람이 넘어졌다.", 3);
         qdrantClient.updateVectors(bobs, Map.of(QdrantClient.FRAME, clip, QdrantClient.PERSON, clip));
 
-        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "넘어진 사람"))
+        List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", "바닥에 누운 사람"))
                 .getBody().get("items");
 
         assertThat(ids(items)).contains(mine).doesNotContain(bobs);

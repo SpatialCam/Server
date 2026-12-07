@@ -84,10 +84,12 @@ public class QdrantClient {
      * @param fromMs    wall_time_ms 하한(포함), 없으면 null
      * @param toMs      wall_time_ms 상한(제외), 없으면 null
      * @param hoursKst  hour_kst 허용 값(자정을 넘는 시간대도 값 목록으로), 없으면 null
-     * @param eventIds  이 이벤트들만 (사람 조건, 6-3 — Postgres 에서 푼 이벤트 id → has_id), 없으면 null
+     * @param eventIds  이 이벤트들만 (사람·위치 조건, 6-3·12-08 — Postgres 에서 푼 이벤트 id → has_id), 없으면 null
+     * @param types     payload type 허용 값(이벤트 종류 조건, 검색 조건 필터 12-08 — proto EventType 숫자), 없으면 null
+     * @param classIds  payload class_id 허용 값(주체 조건 — COCO id), 없으면 null
      */
     public record SearchFilter(Set<String> cameraIds, Long fromMs, Long toMs, Set<Integer> hoursKst,
-                               Set<String> eventIds) {
+                               Set<String> eventIds, Set<Integer> types, Set<Integer> classIds) {
 
         public SearchFilter {
             if (cameraIds == null || cameraIds.isEmpty()) {
@@ -96,6 +98,13 @@ public class QdrantClient {
             cameraIds = Set.copyOf(cameraIds);
             hoursKst = hoursKst == null ? null : Set.copyOf(hoursKst);
             eventIds = eventIds == null ? null : Set.copyOf(eventIds);
+            types = types == null || types.isEmpty() ? null : Set.copyOf(types);
+            classIds = classIds == null || classIds.isEmpty() ? null : Set.copyOf(classIds);
+        }
+
+        /** 종류·주체 조건 없이(이 기능 이전의 모양). */
+        public SearchFilter(Set<String> cameraIds, Long fromMs, Long toMs, Set<Integer> hoursKst, Set<String> eventIds) {
+            this(cameraIds, fromMs, toMs, hoursKst, eventIds, null, null);
         }
 
         public static SearchFilter cameras(Set<String> cameraIds) {
@@ -120,6 +129,12 @@ public class QdrantClient {
             }
             if (eventIds != null) {
                 must.add(Map.of("has_id", eventIds.stream().map(id -> pointId(id).toString()).toList()));
+            }
+            if (types != null) {
+                must.add(Map.of("key", "type", "match", Map.of("any", types.stream().sorted().toList())));
+            }
+            if (classIds != null) {
+                must.add(Map.of("key", "class_id", "match", Map.of("any", classIds.stream().sorted().toList())));
             }
             return Map.of("must", must);
         }

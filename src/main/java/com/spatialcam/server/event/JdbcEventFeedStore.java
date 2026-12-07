@@ -29,7 +29,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 이미 지워졌다(DetectionEraser) — 사진 없는 "처음 보는 사람" 카드가 남지 않게. 이벤트 행은 남는다(조회 조건일 뿐).
      * 다른 종류 이벤트(넘어짐 등)는 그대로 — 이름만 빠진다. 감지 행의 카메라 조건은 사진 join 과 같은 심층 방어. 별칭 e = events.
      */
-    static final String NOT_AN_ERASED_PERSON = """
+    public static final String NOT_AN_ERASED_PERSON = """
             not (e.type = 4 and exists (
                     select 1 from unknowns du
                     join profiles dp on dp.profile_id = du.profile_id

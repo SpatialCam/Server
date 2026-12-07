@@ -104,9 +104,32 @@ public class SearchController {
      * @param people 사람 조건 — 검색어에서 찾은 등록 이름(질의 순서). 없으면 빈 배열
      * @param peopleMode "ANY"(누구라도) 또는 "ALL"(한 이벤트에 모두 — 이름 2개 이상 + 함께·같이·둘이). 필드 추가만(12-04)
      * @param text   시간 표현을 뺀 의미 문장. 비면 필터만으로 최신순 검색
+     * @param types    이벤트 종류 조건 — "FALL"·"LOITERING"·"TRANSIT"·"UNKNOWN_DETECTED" 중. 없으면 빈 배열(필드 추가만, 12-08)
+     * @param subjects 주체 조건 — "person"·"cat"·"dog" 중. 없으면 빈 배열
+     * @param places   가구 기준 위치 조건(여러 개면 ANY). 없으면 빈 배열
      */
     public record Interpreted(OffsetDateTime from, OffsetDateTime to, List<Integer> hours, List<String> people,
-                              String text, String peopleMode) {
+                              String text, String peopleMode, List<String> types, List<String> subjects,
+                              List<PlaceView> places) {
+
+        static Interpreted of(ParsedQuery p) {
+            return new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), p.people(), p.text(), p.peopleMode().name(),
+                    p.types(), p.subjects(), p.places().stream().map(PlaceView::of).toList());
+        }
+    }
+
+    /**
+     * @param classId  가구 COCO id (couch 57, bed 59, chair 56, bench 13, dining table 60, tv 62, refrigerator 72, oven 69, sink 71,
+     *                 toilet 61, microwave 68)
+     * @param name     서버가 주는 한국어 이름(소파·침대·의자·벤치·식탁·TV·냉장고·오븐·싱크대·변기·전자레인지)
+     * @param relation "ON"(위) | "IN_FRONT"(앞) | null(관계 무관) — JSON 에 null 로 나간다
+     */
+    public record PlaceView(int classId, String name, String relation) {
+
+        static PlaceView of(ParsedQuery.Place p) {
+            return new PlaceView(p.classId(), SearchVocabulary.furniture(p.classId())
+                    .map(SearchVocabulary.Furniture::name).orElse(null), p.relation());
+        }
     }
 
     /**
@@ -127,7 +150,7 @@ public class SearchController {
         SearchService.Result r = search.search(CurrentUser.id(auth), req.query(), req.referenceTime(), req.ablation());
         ParsedQuery p = r.parsed();
         return new SearchResponse(req.query(),
-                new Interpreted(p.fromKst(), p.toKst(), p.hoursList(), p.people(), p.text(), p.peopleMode().name()),
+                Interpreted.of(p),
                 r.noMatch(),
                 r.items().stream().map(i -> new SearchItem(EventView.from(i.event()), i.score(), i.matchedBy(),
                         i.episodeKey())).toList(),

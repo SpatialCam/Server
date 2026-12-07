@@ -144,6 +144,41 @@ class QdrantClientTests {
         assertThat(client.count(new SearchFilter(mine, null, null, Set.of(21), null))).isEqualTo(2);
     }
 
+    /** 검색 조건 필터(12-08): 종류 → payload type match any, 주체 → class_id match any. 카메라 조건은 그대로 함께 걸린다. */
+    @Test
+    void typeAndSubjectConditionsFilterOnThePayload() {
+        client.upsert(IndexPoint.of("fall-person", "cam-1", T0, 2, 0, "fall-person"), Map.of(QdrantClient.TEXT, new float[] {1f, 0f, 0f, 0f}));
+        client.upsert(IndexPoint.of("stay-person", "cam-1", T0, 1, 0, "ep-1"), Map.of(QdrantClient.TEXT, new float[] {0.9f, 0.1f, 0f, 0f}));
+        client.upsert(IndexPoint.of("stay-cat", "cam-1", T0, 1, 15, "ep-2"), Map.of(QdrantClient.TEXT, new float[] {0.8f, 0.2f, 0f, 0f}));
+        client.upsert(IndexPoint.of("stay-elsewhere", "cam-x", T0, 1, 15, "ep-3"), Map.of(QdrantClient.TEXT, new float[] {1f, 0f, 0f, 0f}));
+        float[] q = {1f, 0f, 0f, 0f};
+        Set<String> mine = Set.of("cam-1");
+
+        assertThat(ids(search(q, new SearchFilter(mine, null, null, null, null, Set.of(1), null))))
+                .containsExactly("stay-person", "stay-cat");                                   // 머무는 → 넘어짐 없음
+        assertThat(ids(search(q, new SearchFilter(mine, null, null, null, null, Set.of(1, 2), null))))
+                .containsExactly("fall-person", "stay-person", "stay-cat");
+        assertThat(ids(search(q, new SearchFilter(mine, null, null, null, null, null, Set.of(15)))))
+                .containsExactly("stay-cat");                                                  // 남의 카메라 고양이는 없음
+        assertThat(ids(search(q, new SearchFilter(mine, null, null, null, Set.of("stay-person", "stay-cat"), Set.of(1),
+                Set.of(0))))).containsExactly("stay-person");                                  // has_id ∧ type ∧ class_id
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void theFilterJsonCarriesTypeAndClassIdOnlyWhenAsked() {
+        Map<String, Object> plain = new SearchFilter(Set.of("cam-1"), null, null, null, null).toJson();
+        assertThat((List<Object>) plain.get("must")).hasSize(1);
+        assertThat(new SearchFilter(Set.of("cam-1"), null, null, null, null, Set.of(), Set.of()).toJson()).isEqualTo(plain);
+
+        List<Object> must = (List<Object>) new SearchFilter(Set.of("cam-1"), null, null, null, null, Set.of(3, 1), Set.of(16))
+                .toJson().get("must");
+        assertThat(must).containsExactly(
+                Map.of("key", "camera_id", "match", Map.of("any", List.of("cam-1"))),
+                Map.of("key", "type", "match", Map.of("any", List.of(1, 3))),
+                Map.of("key", "class_id", "match", Map.of("any", List.of(16))));
+    }
+
     @Test
     void batchQueryReturnsPerSignalCosineAndSkipsPointsWithoutThatVector() {
         client.upsert(point("with-frame", "cam-1", T0),
