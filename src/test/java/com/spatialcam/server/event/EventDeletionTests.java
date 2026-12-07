@@ -427,6 +427,46 @@ class EventDeletionTests {
         assertThat(storage.read(segmentKey(run, 2))).isPresent();
     }
 
+    /**
+     * 지운 체류만 쓰던 조각은 보존 기간(24 h)을 기다리지 않고 지워진다. 단, 그 조각을 적은 체류가 <b>전부</b> 지워졌을 때만:
+     * 살아 있는 체류가 같이 적은 조각, 이벤트가 아직 오지 않아 지워졌는지 모르는 체류가 같이 적은 조각, 방금 끝난 조각은 그대로다.
+     */
+    @Test
+    void segmentsUsedOnlyByDeletedStaysAreRemovedRightAwayAndNoOthers() {
+        String epA = process + "-epA";
+        String epB = process + "-epB";
+        String epUnknown = process + "-epLater";        // 이 체류의 이벤트는 아직 오지 않았다
+        String a = save(process + "-0", LOITERING, 3, t + 1000, stay(epA, "LOITERING_PHASE_STARTED", t + 5_000));
+        save(process + "-1", LOITERING, 3, t + 28_000, stay(epA, "LOITERING_PHASE_ENDED", t + 5_000));
+        String b = save(process + "-2", LOITERING, 7, t + 20_000, stay(epB, "LOITERING_PHASE_STARTED", t + 25_000));
+        save(process + "-3", LOITERING, 7, t + 38_000, stay(epB, "LOITERING_PHASE_ENDED", t + 25_000));
+        String run = process + "-r1";
+        long now = System.currentTimeMillis();
+        segment(run, 0, t, t + 10_000, List.of(epA));                    // 지운 체류만
+        segment(run, 1, t + 10_000, t + 20_000, List.of(epA));           // 지운 체류만
+        segment(run, 2, t + 20_000, t + 30_000, List.of(epA, epB));      // 살아 있는 체류와 같이
+        segment(run, 3, t + 30_000, t + 40_000, List.of(epB));           // 살아 있는 체류만
+        segment(run, 4, t + 300_000, t + 310_000, List.of(epA, epUnknown));   // 아직 모르는 체류와 같이
+        segment(run, 5, now - 10_000, now, List.of(epA));                // 지운 체류만이지만 방금 끝남
+        String playlistB = "/api/events/" + b + "/hls/index.m3u8";
+        String before = body(alice, playlistB);
+
+        assertThat(delete(alice, a)).isEqualTo(204);
+        gc.sweepDeleted(camera);   // 삭제 커밋 뒤 GC 스레드가 하는 일(여기서는 직접 불러 끝난 것을 확인한다)
+        purger.purge();
+
+        assertThat(jdbc.sql("select segment_index from recording_segments where camera_id = ? order by 1").param(camera)
+                .query(Integer.class).list()).containsExactly(2, 3, 4, 5);
+        assertThat(storage.read(segmentKey(run, 0))).isEmpty();
+        assertThat(storage.read(segmentKey(run, 1))).isEmpty();
+        for (int kept : List.of(2, 3, 4, 5)) {
+            assertThat(storage.read(segmentKey(run, kept))).as("segment %d", kept).isPresent();
+        }
+        assertThat(body(alice, playlistB)).as("the other stay's playlist is unchanged").isEqualTo(before);
+        assertThat(status(alice, "/api/events/" + b + "/hls/seg/" + run + "/2.ts")).isEqualTo(200);
+        assertThat(gc.sweepDeleted(camera)).isZero();
+    }
+
     // ───────────────────────── 삭제와 겹친 수신 ─────────────────────────
 
     /**

@@ -1,5 +1,8 @@
 package com.spatialcam.server.recording;
 
+import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.event.TransactionPhase;
+import java.time.Duration;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -111,6 +114,66 @@ public class SegmentGc {
         }
     }
 
+    /** 지운 체류만 쓰던 조각은 끝난 지 이만큼 지난 것부터 바로 지운다 — {@link #sweepDeleted} 설명. */
+    static final Duration DELETED_GRACE = Duration.ofSeconds(60);
+
+    /** 이벤트 삭제가 커밋되면 그 카메라의 "지운 체류만 쓰던 조각" 을 바로 지운다(GC 스레드에서). */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(com.spatialcam.server.event.EventsDeleted e) {
+        try {
+            worker.execute(() -> {
+                try {
+                    int removed = sweepDeleted(e.cameraId());
+                    if (removed > 0) {
+                        log.info("segment gc: removed {} segment(s) used only by deleted stays", removed);
+                    }
+                } catch (RuntimeException ex) {
+                    log.warn("segment gc after a deletion failed: {}", ex.toString());   // 다음 주기가 다시 한다
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            // 종료 중 — 다음 기동의 주기가 한다
+        }
+    }
+
+    /**
+     * 지운 체류만 쓰던 조각을 보존 기간(24 h)을 기다리지 않고 지운다(사용자 결정 12-07). 지우는 조각은 <b>전부</b> 만족해야 한다:
+     * <ul>
+     *   <li>그 조각을 적은 체류(segment_episodes)가 하나 이상이고, <b>전부</b> 지운 체류다(V23 deleted_events.episode_id).
+     *       살아 있는 체류나, 이벤트가 아직 오지 않아 지워졌는지 알 수 없는 체류가 하나라도 적었으면 손대지 않는다.</li>
+     *   <li>이벤트가 남은 어느 체류의 재생 창(시작 전 여유 포함)에도 걸리지 않는다 — 주기 GC 와 같은 판정.</li>
+     *   <li>끝난 지 60 s 가 지났다. 조각에 적히지 않는 "시작 전 여유" 구간을 쓰는 체류의 시작 이벤트가 아직 오는
+     *       중일 수 있어서다. 그보다 새 조각은 다음 주기에 다시 본다.</li>
+     * </ul>
+     * 그 밖의 조각은 지금처럼 보존 기간 뒤 주기 GC 가 판정한다. 지운 체류의 "적힘" 행은 여기서 지운다(재생에 쓰이지 않는다).
+     *
+     * @param camera null 이면 모든 카메라(주기 실행)
+     * @return 지운 조각(행) 수
+     */
+    public synchronized int sweepDeleted(String camera) {
+        List<String[]> runs = jdbc.sql("""
+                        select distinct se.camera_id, se.run_id from segment_episodes se
+                        join deleted_events d on d.camera_id = se.camera_id and d.episode_id = se.episode_id
+                        where cast(:camera as text) is null or se.camera_id = :camera
+                        order by 1, 2 limit :limit
+                        """)
+                .param("camera", camera, java.sql.Types.VARCHAR).param("limit", runsPerTick)
+                .query((rs, n) -> new String[] {rs.getString(1), rs.getString(2)}).list();
+        int removed = 0;
+        for (String[] run : runs) {
+            try {
+                Integer n = tx.execute(status -> {
+                    segments.lockRun(run[0], run[1]);
+                    return sweepLocked(run[0], run[1], null);
+                });
+                removed += n == null ? 0 : n;
+            } catch (RuntimeException e) {
+                log.warn("segment gc: run {} skipped: {}", run[1], e.toString());
+            }
+        }
+        return removed;
+    }
+
     /** 시험용: 커서를 처음으로. */
     synchronized void resetCursor() {
         cursor = null;
@@ -130,6 +193,11 @@ public class SegmentGc {
                 .query((rs, n) -> new String[] {rs.getString(1), rs.getString(2)}).list();
         cursor = runs.size() < runsPerTick ? null : runs.get(runs.size() - 1);
         int removed = 0;
+        try {
+            removed += sweepDeleted(null);   // 삭제 직후 실행이 놓친 것(재시작, 그때는 너무 새 조각)
+        } catch (RuntimeException e) {
+            log.warn("segment gc: deleted-stay pass skipped: {}", e.toString());
+        }
         for (String[] run : runs) {
             try {
                 removed += sweepRun(run[0], run[1], cutoff);
@@ -151,6 +219,7 @@ public class SegmentGc {
         return n == null ? 0 : n;
     }
 
+    /** @param cutoff 보존 기간 기준(주기 GC). null = 지운 체류만 쓰던 조각만 본다({@link #sweepDeleted}). */
     private int sweepLocked(String camera, String run, Instant cutoff) {
         List<Seg> segs = jdbc.sql("""
                         select segment_index, start_wall_ms, end_wall_ms, received_at, object_key
@@ -175,10 +244,33 @@ public class SegmentGc {
                 });
         Map<String, EpisodeTimes> alive = store.times(camera, lastWritten.keySet());   // 이벤트가 남은 체류
 
+        Set<String> goneStays = Set.of();
+        long graceEndMs = 0;
+        if (cutoff == null) {
+            Set<String> listedStays = new HashSet<>();
+            listedOn.values().forEach(listedStays::addAll);
+            if (listedStays.isEmpty()) {
+                return 0;
+            }
+            goneStays = new HashSet<>(jdbc.sql("""
+                            select distinct episode_id from deleted_events
+                            where camera_id = :camera and episode_id in (:episodes)
+                            """)
+                    .param("camera", camera).param("episodes", listedStays).query(String.class).list());
+            graceEndMs = clock.instant().minus(DELETED_GRACE).toEpochMilli();
+        }
+
         List<Integer> orphans = new ArrayList<>();
         for (Seg s : segs) {
-            if (!s.received().isBefore(cutoff)) {
-                continue;
+            if (cutoff != null) {
+                if (!s.received().isBefore(cutoff)) {
+                    continue;
+                }
+            } else {
+                Set<String> on = listedOn.getOrDefault(s.index(), Set.of());
+                if (on.isEmpty() || !goneStays.containsAll(on) || s.end() > graceEndMs) {
+                    continue;   // 지운 체류만 적은 조각이 아니다(또는 아직 너무 새것) — 손대지 않는다
+                }
             }
             boolean listed = listedOn.getOrDefault(s.index(), Set.of()).stream().anyMatch(alive::containsKey);
             boolean windowed = alive.entrySet().stream().anyMatch(e -> overlaps(s, e.getValue(), lastWritten.get(e.getKey())));
@@ -186,11 +278,24 @@ public class SegmentGc {
                 orphans.add(s.index());
             }
         }
+        if (cutoff == null && !goneStays.isEmpty()) {
+            // 지운 체류의 "적힘" 행은 더 쓰이지 않는다(재생은 이벤트에서 출발한다). 남겨 두면 같이 쓰는 조각 때문에 이 run 을 매번 다시 본다
+            jdbc.sql("delete from segment_episodes where camera_id = :camera and run_id = :run and episode_id in (:gone)")
+                    .param("camera", camera).param("run", run).param("gone", goneStays).update();
+        }
         if (orphans.isEmpty()) {
             return 0;
         }
         // 기준 조건을 다시 건다(심층 방어 — 잠금 밖에서 행이 바뀌는 경로가 생겨도 방금 받은 조각은 지우지 않게)
-        List<Integer> deleted = jdbc.sql("""
+        List<Integer> deleted = cutoff == null
+                ? jdbc.sql("""
+                                delete from recording_segments
+                                where camera_id = :camera and run_id = :run and segment_index in (:idx) and end_wall_ms <= :graceEnd
+                                returning segment_index
+                                """)
+                        .param("camera", camera).param("run", run).param("idx", orphans).param("graceEnd", graceEndMs)
+                        .query(Integer.class).list()
+                : jdbc.sql("""
                         delete from recording_segments
                         where camera_id = :camera and run_id = :run and segment_index in (:idx) and received_at < :cutoff
                         returning segment_index
