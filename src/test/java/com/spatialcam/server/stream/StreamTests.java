@@ -284,6 +284,42 @@ class StreamTests {
         }
     }
 
+    /**
+     * 체류 카드 합치기(12-07): ENDED 의 event.created 는 folds 에 같은 체류(같은 카메라·episode_id)의 STARTED 를, ENDED 보다 늦게 온
+     * STARTED 의 event.created 는 foldedInto 에 그 ENDED 를 싣는다. episode_id 가 없는 ENDED 는 folds [] — 새 신호 종류는 없다.
+     */
+    @Test
+    void eventCreatedCarriesTheStayFold() throws Exception {
+        long j = System.currentTimeMillis() - 600_000;
+        String process = cameraA + "-" + j;
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = record(process + "-0", 1, 4, j, "{\"phase\":\"LOITERING_PHASE_STARTED\",\"episode_id\":\"ep-1\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + started + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+            // handover 로 track 이 달라도 같은 episode 면 접힌다
+            String ended = record(process + "-1", 1, 9, j + 60_000, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"episode_id\":\"ep-1\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + ended + "\"").contains("\"folds\":[\"" + started + "\"]")
+                    .contains("\"foldedInto\":null");
+
+            // 순서가 뒤집힌 경우(재연결 뒤 일괄 전송): ENDED 가 먼저
+            String ended2 = record(process + "-3", 1, 5, j + 200_000, "{\"phase\":2,\"episode_id\":\"ep-2\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + ended2 + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+            String started2 = record(process + "-2", 1, 5, j + 100_000, "{\"episode_id\":\"ep-2\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + started2 + "\"").contains("\"folds\":[]")
+                    .contains("\"foldedInto\":\"" + ended2 + "\"");
+
+            // episode_id 가 없는 옛 엣지의 ENDED 는 아무것도 접지 않는다(앞의 STARTED 들이 섞여 들어가지 않는다)
+            record(process + "-4", 1, 6, j + 300_000, "{\"phase\":\"LOITERING_PHASE_STARTED\"}");
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            String bare = record(process + "-5", 1, 6, j + 400_000, "{\"phase\":\"LOITERING_PHASE_ENDED\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + bare + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+        }
+    }
+
     /** 조각 도착 → 그 조각에 적힌 체류의 이벤트마다 event.updated(주인에게만). 다른 카메라의 같은 episode_id 는 건드리지 않는다. */
     @Test
     void segmentArrivalSignalsTheStayEventsUpdated() throws Exception {

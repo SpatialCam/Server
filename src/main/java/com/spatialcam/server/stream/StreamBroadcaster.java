@@ -203,8 +203,10 @@ public class StreamBroadcaster {
 
     /**
      * @param type       피드와 같은 종류 이름 ("FALL", "LOITERING" 등 — EventFeedService.typeName) — 화면이 알림 문구를 고를 때 쓴다
-     * @param folds      이 체류 시작(LOITERING STARTED)으로 접힌 이동 멈춤(TRANSIT SETTLED) id 들 — 화면은 그 카드를 지운다. 없으면 []
-     * @param foldedInto 이 이동 멈춤이 이미 도착한 체류 시작으로 접혔으면 그 id — 화면은 이 카드를 그리지 않는다. 없으면 null
+     * @param folds      이 카드로 접혀 목록에서 빠지는 id 들 — 이 체류 시작(LOITERING STARTED)으로 접힌 이동 멈춤(TRANSIT SETTLED),
+     *                   그리고 이 체류 끝(ENDED)으로 접힌 같은 체류의 STARTED(체류 카드 합치기 12-07). 화면은 그 카드를 지운다. 없으면 []
+     * @param foldedInto 이 이벤트가 이미 도착한 카드로 접혔으면 그 id — 이동 멈춤이면 체류 시작, ENDED 보다 늦게 온 STARTED 면 그
+     *                   ENDED. 화면은 이 카드를 그리지 않는다. 없으면 null
      *                   (둘 다 필드 추가만 12-04 — 모르는 화면은 무시해도 재연결·재조회로 서버 목록에 수렴)
      */
     public record EventSignal(String eventId, String cameraId, String type, java.util.List<String> folds,

@@ -83,8 +83,10 @@ public interface EventFeedStore {
     /**
      * 새 이벤트의 접기 관계(SSE event.created 에 싣는다). 같은 카메라 안에서만 본다.
      *
-     * @param folds      이 STARTED 로 접힌 SETTLED 들(판정 순) — 화면은 그 카드를 지운다. 없으면 빈 목록
-     * @param foldedInto 이 SETTLED 를 접은 STARTED(늦게 도착한 SETTLED) — 화면은 그리지 않는다. 없으면 null
+     * @param folds      이 카드로 접혀 목록에서 빠지는 id 들 — 이 STARTED 로 접힌 SETTLED 들(판정 순), 그리고 이 ENDED 로 접힌 같은
+     *                   체류의 STARTED 들(발생 순, 체류 카드 접기 12-07). 화면은 그 카드를 지운다. 없으면 빈 목록
+     * @param foldedInto 이 이벤트를 접은 카드 — 늦게 도착한 SETTLED 면 STARTED, ENDED 보다 늦게 도착한 STARTED 면 그 ENDED.
+     *                   화면은 그리지 않는다. 없으면 null
      */
     record Folds(java.util.List<String> folds, String foldedInto) {
         public static final Folds NONE = new Folds(java.util.List.of(), null);
@@ -100,13 +102,18 @@ public interface EventFeedStore {
      *                   모르면 null
      * @param clipKey    클립 오브젝트 키. 클립이 아직 안 왔으면 null
      * @param unread     읽음 지점 이후에 서버가 받은 이벤트
-     * @param arrivedViaId   이 STARTED 로 접힌 SETTLED({@link EventFolds}) — 없으면 null. arrivedViaTime 은 그 발생 시각
-     * @param foldedInto     이 SETTLED 를 접은 STARTED — 없으면 null(피드·사람별 목록에는 접힌 행이 없으니 id 조회에서만 값이 있다)
+     * @param arrivedViaId   이 STARTED 로 접힌 SETTLED({@link EventFolds}) — 없으면 null. arrivedViaTime 은 그 발생 시각.
+     *                       ENDED 는 같은 체류 STARTED 의 값을 물려받는다(체류 카드 접기)
+     * @param foldedInto     이 SETTLED 를 접은 STARTED, 또는 이 STARTED 를 접은 같은 체류의 ENDED — 없으면 null(피드·사람별 목록에는
+     *                       접힌 행이 없으니 id 조회에서만 값이 있다)
+     * @param stayStartId    이 ENDED 와 같은 체류(같은 카메라·episode_id)의 STARTED 중 가장 이른 것 — 없으면 null.
+     *                       stayStartTime 은 그 발생 시각(머물기 시작한 때)
      */
     record FeedRow(String eventId, String cameraId, int type, int classId, Instant occurredAt,
                    String localId, String personName,
                    String clipKey, String clipContentType, Instant clipStartTime, Instant clipEndTime,
                    Instant clipEventTime, String keyframeKey, String snapshotKey, boolean unread, String phase,
-                   Double dwellSec, String arrivedViaId, Instant arrivedViaTime, String foldedInto) {
+                   Double dwellSec, String arrivedViaId, Instant arrivedViaTime, String foldedInto,
+                   String stayStartId, Instant stayStartTime) {
     }
 }
