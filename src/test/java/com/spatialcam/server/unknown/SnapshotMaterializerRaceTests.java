@@ -59,6 +59,64 @@ class SnapshotMaterializerRaceTests {
     @Autowired
     SnapshotMaterializer materializer;
 
+    /**
+     * 수신 직후 업로드와 주기 sweep 이 같은 감지에 겹친 경우: 늦게 끝난 쪽은 상태가 이미 'stored' 인 것을 보고 아무것도 하지 않는다.
+     * 고치기 전에는 이것을 "사람이 지워짐" 으로 읽고 방금 올린 사진을 지워, 상태는 'stored' 인데 오브젝트가 없었다.
+     */
+    @Test
+    void overlappingRunsKeepThePhoto() {
+        String id = detection();
+
+        materializer.materialize(id);
+        materializer.materialize(id);   // 늦은 쪽: markSnapshotStored 가 false
+
+        assertThat(s3.getObjectAsBytes(b -> b.bucket(s3Props.bucket()).key("snapshots/" + id + ".jpg")).asByteArray())
+                .isEqualTo(JPEG);
+        assertThat(jdbc.sql("select snapshot_status || '|' || snapshot_key from unknowns where event_id = ?").param(id)
+                .query(String.class).single()).isEqualTo("stored|snapshots/" + id + ".jpg");
+    }
+
+    /** 겹친 실행이 사진 없음('absent')으로 끝냈다 = 그 사이 raw 에서 얼굴 데이터가 빠졌다 — 늦은 쪽이 올린 사진은 남기지 않는다. */
+    @Test
+    void photoIsRemovedWhenTheDetectionTurnedAbsentWhileUploading() {
+        String id = detection();
+        jdbc.sql("update unknowns set snapshot_status = 'absent' where event_id = ?").param(id).update();
+
+        materializer.materialize(id);
+
+        assertThatThrownBy(() -> s3.headObject(b -> b.bucket(s3Props.bucket()).key("snapshots/" + id + ".jpg")))
+                .isInstanceOf(NoSuchKeyException.class);
+    }
+
+    /** 감지 행이 사라진 경우(감지 삭제)도 올린 사진을 남기지 않는다. */
+    @Test
+    void photoIsRemovedWhenTheDetectionRowIsGone() {
+        String id = detection();
+        jdbc.sql("delete from unknowns where event_id = ?").param(id).update();
+
+        materializer.materialize(id);
+
+        assertThatThrownBy(() -> s3.headObject(b -> b.bucket(s3Props.bucket()).key("snapshots/" + id + ".jpg")))
+                .isInstanceOf(NoSuchKeyException.class);
+    }
+
+    private static final byte[] JPEG = {(byte) 0xFF, (byte) 0xD8, 4, 2};
+
+    /** 사진이 든 감지 하나(상태 pending). */
+    private String detection() {
+        String id = "test-" + UUID.randomUUID();
+        String camera = "cam-" + UUID.randomUUID();
+        Instant at = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        byte[] raw = EventDTO.newBuilder().setEventId(id).setCameraId(camera)
+                .setType(EventType.EVENT_TYPE_UNKNOWN_DETECTED).setWallTimeUnixMs(at.toEpochMilli())
+                .setUnknown(UnknownData.newBuilder().setProfileId("unknown-1").setSnapshotJpeg(ByteString.copyFrom(JPEG)))
+                .build().toByteArray();
+        events.saveIfAbsent(new EventRecord(id, camera, EventType.EVENT_TYPE_UNKNOWN_DETECTED.getNumber(), 1, 0,
+                null, null, null, null, "unknown-1", false, null, at, raw, List.of()));
+        unknowns.insertIfAbsent(new UnknownDetection(id, camera, "unknown-1", at, new float[512], -1f, null));
+        return id;
+    }
+
     @Test
     void personDeletedWhileUploadingLeavesNoPhotoBehind() {
         String id = "test-" + UUID.randomUUID();

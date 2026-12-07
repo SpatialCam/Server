@@ -51,9 +51,13 @@ public interface UnknownStore {
     Optional<byte[]> loadRawEvent(String eventId);
 
     /**
-     * pending 인 감지만 stored 로. @return false = 그 사이 상태가 바뀜(사람이 지워져 'deleted') — 방금 올린 사진은 호출한 쪽이 지운다.
+     * pending 인 감지만 stored 로. @return false = pending 이 아니었다 — 이유는 {@link #snapshotStatus} 로 구분한다: 겹친 다른 실행이
+     * 먼저 'stored' 로 끝냈으면 방금 올린 사진은 그대로 두고, 사람이 지워졌으면('deleted') 호출한 쪽이 지운다.
      */
     boolean markSnapshotStored(String eventId, String objectKey);
+
+    /** 감지의 현재 snapshot_status. 감지 행이 없으면 empty. */
+    Optional<String> snapshotStatus(String eventId);
     /** 엣지가 스냅샷을 비워 보냈거나 원본을 해석할 수 없음 — 더 시도하지 않는다. pending 인 감지만(지우기로 확정된 감지는 그대로). */
     void markSnapshotAbsent(String eventId);
     /**

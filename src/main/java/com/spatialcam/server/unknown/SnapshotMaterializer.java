@@ -24,8 +24,9 @@ import java.util.concurrent.RejectedExecutionException;
  * 뒤의 모든 이벤트가 멈춘다. 원본 JPEG 는 이미 events.raw 에 커밋돼 있으므로, 수신은 DB 만으로 끝내고
  * 업로드는 여기서 비동기·재시도한다 — 메타 수신이 스토리지 가용성과 무관해진다.
  *
- * <p>같은 감지를 수신 직후 트리거와 주기 sweep 이 동시에 처리해도 안전하다:
- * 같은 키 덮어쓰기 + 같은 값으로 상태 갱신이라 결과가 같다.
+ * <p>같은 감지를 수신 직후 트리거(업로더 스레드)와 주기 sweep(스케줄러 스레드)이 동시에 처리할 수 있다. 둘은 같은 키에 같은
+ * 바이트를 올리고, 먼저 끝난 쪽만 상태를 'stored' 로 바꾼다. 늦은 쪽은 상태를 다시 읽어 'stored' 면 아무것도 하지 않는다 — 이것을
+ * "사람이 지워짐" 으로 읽고 사진을 지우면 상태는 'stored' 인데 오브젝트가 없게 된다(12-07 수정, 6 MiB 사진 테스트에서 드러남).
  */
 @Slf4j
 @Component
@@ -117,13 +118,30 @@ public class SnapshotMaterializer {
         String key = "snapshots/" + eventId + ".jpg";
         storage.put(key, jpeg.toByteArray(), "image/jpeg");
         if (!unknowns.markSnapshotStored(eventId, key)) {
-            // 업로드하는 사이 그 사람이 지워짐(상태 'deleted') — 방금 올린 사진을 바로 지운다. 못 지우면 키를 남겨 삭제 sweep 이 지우게
+            // pending 이 아니었다. 올린 <뒤에> 읽은 상태로 정한다 — 이 읽기 뒤에 사람이 지워지는 경우는 삭제 쪽이 처리한다:
+            // markDetectionErased 가 키를 채우고(coalesce) 삭제 sweep 이 그 키를 지우는데, 그때 오브젝트는 이미 올라와 있다.
+            String status = unknowns.snapshotStatus(eventId).orElse(null);
+            if ("stored".equals(status) || "pending".equals(status)) {
+                // stored: 겹친 다른 실행이 같은 키·같은 바이트로 먼저 끝냈다 — 지우면 그 감지의 사진이 사라진다. 신호도 그쪽이 냈다.
+                // pending: 지금 코드에는 pending 으로 되돌리는 경로가 없다. 생기더라도 다음 sweep 이 같은 키로 다시 끝낸다.
+                log.debug("snapshot already handled by an overlapping run event_id={} status={}", eventId, status);
+                return;
+            }
+            // deleted: 업로드하는 사이 그 사람이 지워짐 — 방금 올린 사진을 바로 지운다. 못 지우면 키를 남겨 삭제 sweep 이 지우게.
+            // absent: 겹친 실행이 raw 에서 사진을 찾지 못했다 = 그 사이 raw 에서 얼굴 데이터가 빠졌다 — 남기지 않는다.
+            // 행 없음: 감지가 지워졌다 — 남기지 않는다.
+            // (absent·행 없음에서 삭제가 실패하면 keepSnapshotForPurge 는 아무것도 하지 않는다 — 'deleted' 행에만 키를 남긴다.
+            //  그때는 오브젝트가 남으므로 warn 으로 남긴다.)
             try {
                 storage.delete(key);
             } catch (ObjectStorageException e) {
                 unknowns.keepSnapshotForPurge(eventId, key);
+                if (!"deleted".equals(status)) {
+                    log.warn("snapshot of event_id={} (status={}) could not be removed and is not tracked for purge",
+                            eventId, status);
+                }
             }
-            log.info("snapshot discarded event_id={} (person deleted while uploading)", eventId);
+            log.info("snapshot discarded event_id={} (status {} while uploading)", eventId, status);
             return;
         }
         log.info("snapshot stored event_id={} ({} bytes)", eventId, jpeg.size());

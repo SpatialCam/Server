@@ -165,6 +165,14 @@ public class JdbcUnknownStore implements UnknownStore {
     }
 
     @Override
+    public Optional<String> snapshotStatus(String eventId) {
+        return jdbc.sql("select snapshot_status from unknowns where event_id = :eventId")
+                .param("eventId", eventId)
+                .query(String.class)
+                .optional();
+    }
+
+    @Override
     public void markSnapshotAbsent(String eventId) {
         jdbc.sql("update unknowns set snapshot_status = 'absent' where event_id = :eventId and snapshot_status = 'pending'")
                 .param("eventId", eventId)
