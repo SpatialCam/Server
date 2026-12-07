@@ -21,7 +21,8 @@ package com.spatialcam.server.event;
  * 않는다(가림 뒤 handover 로 track·사람이 바뀌어도 엣지가 같은 episode 로 묶은 것이 한 체류이고, 체류 길이에는 상한이 없다).
  * episode_id 가 없거나 빈 이벤트(구 엣지)는 짝짓지 않는다. 같은 카메라 조건이 곧 계정 격리다(카메라의 주인은 하나).
  * 한 행에서 짝을 찾는 lateral 은 두 쪽 모두 {@code type = 1} 이라 partial index events_loitering_episode_idx
- * (camera_id, payload-&gt;&gt;'episode_id') 로 찾는다. 목록에서 빼는 조건은 {@link #notStayFolded} 참고(hash 집합).
+ * (camera_id, payload-&gt;&gt;'episode_id') 로 찾는다. 목록에서 빼는 조건은 {@link #notStayFolded}(피드·안 읽음 수, hash
+ * 집합)·{@link #notStayFoldedForPerson}(사람별 목록, 행마다 색인) 참고.
  * SETTLED 는 그대로 STARTED 로 접히고, ENDED 가 그 STARTED 의 arrivedVia 를 물려받는다.
  */
 public final class EventFolds {
@@ -108,30 +109,40 @@ public final class EventFolds {
                 and %3$s.event_id <> %4$s.event_id""".formatted(started(st), ended(en), st, en);
     }
 
-    /** 별칭 e 가 끝난 체류의 STARTED 가 아님(피드·안 읽음 수의 조건). 파라미터 :owner 가 있는 문장에서만 쓴다. */
-    public static String notStayFolded(String e) {
-        return notStayFolded(e, "");
-    }
-
     /**
-     * 조건을 더 건 체류 접기 — {@code alsoOnFoldInto} 는 접는 ENDED(별칭 stay_into)에 붙는다. 사람별 목록은 ENDED 도 그 사람 목록에
-     * 있을 때만 STARTED 를 뺀다({@link #notFolded(String, String)} 의 S-1 과 같은 규칙 — 아니면 그 사람 목록에서 체류가 통째로 사라진다).
+     * 별칭 e 가 끝난 체류의 STARTED 가 아님(피드·안 읽음 수의 조건). 파라미터 :owner 가 있는 문장에서만 쓴다.
      *
      * <p>뜻은 {@code not exists (select 1 from events stay_into where stayPair(e, stay_into))} 와 같다 — STARTED·ENDED 는 같은 행일 수
      * 없어 event_id 비교가 필요 없고, ENDED 의 episode_id 가 비어 있지 않으니 e 쪽도 비어 있지 않아야 같다. 대신 "내 카메라의 끝난
-     * 체류 (camera_id, episode_id)" 집합을 <b>한 번</b> 만들어 hash 로 찾는 꼴로 쓴다: not exists 로 쓰면 jsonb 조건의 행 수 추정이
-     * 크게 낮아(실측 76 vs 3600) planner 가 모든 ENDED 를 materialize 해 행마다 전부 비교하는 anti join 을 고르거나(O(행 × ENDED),
-     * 이벤트 5.5k 에서 2.1 s), 행마다 찌르는 하위 계획의 추정 비용이 커져 JIT inlining 으로 2 s 를 쓴다(12-08 VM EXPLAIN).
+     * 체류 (camera_id, episode_id)" 집합을 <b>한 번</b> 만들어 hash 로 찾는 꼴로 쓴다: 상관 not exists 는 jsonb 조건의 행 수 추정이
+     * 크게 낮아(실측 76 vs 3600) planner 가 모든 ENDED 를 materialize 해 행마다 전부 비교하는 anti join 을 고를 수 있고(O(행 × ENDED),
+     * 이벤트 5.5k 에서 2.1 s), 행마다 찌르도록 고정하면 추정 비용이 커져 JIT inlining 이 붙는다(12-08 VM EXPLAIN). 통계가 맞을 때
+     * 상관 not exists 와 이 꼴은 거의 같고(이벤트 9.3만·ENDED 2.9만에서 안 읽음 수 143 vs 186 ms, 피드 2.2 vs 2.1 s), 이 꼴은 계획이
+     * 통계에 덜 흔들린다. 대가: 요청마다 그 계정의 ENDED 전체로 집합을 만든다(2.9만 개에 약 35 ms, 선형).
      * 집합은 이 문장의 :owner 카메라로 좁힌다 — e 는 언제나 그 카메라의 행이라 결과는 같다(같은 카메라 = 계정 격리).
      */
-    public static String notStayFolded(String e, String alsoOnFoldInto) {
+    public static String notStayFolded(String e) {
         return """
                 not (%1$s and coalesce(%2$s.payload ->> 'episode_id', '') <> ''
                      and (%2$s.camera_id, %2$s.payload ->> 'episode_id') in (
                          select stay_into.camera_id, stay_into.payload ->> 'episode_id' from events stay_into
                          where %3$s and coalesce(stay_into.payload ->> 'episode_id', '') <> ''
-                           and stay_into.camera_id in (select camera_id from cameras where owner_id = :owner)
-                           %4$s))""".formatted(started(e), e, ended("stay_into"), alsoOnFoldInto);
+                           and stay_into.camera_id in (select camera_id from cameras where owner_id = :owner)))"""
+                .formatted(started(e), e, ended("stay_into"));
+    }
+
+    /**
+     * 사람별 목록의 체류 접기 — {@code alsoOnFoldInto} 는 접는 ENDED(별칭 stay_into)에 붙는다. ENDED 도 그 사람 목록에 있을 때만
+     * STARTED 를 뺀다({@link #notFolded(String, String)} 의 S-1 과 같은 규칙 — 아니면 그 사람 목록에서 체류가 통째로 사라진다).
+     *
+     * <p>피드와 달리 행마다 찌른다(같은 카메라·episode 의 ENDED 를 events_loitering_episode_idx 로, {@code offset 0} 은 결과를 바꾸지
+     * 않는 계획 고정): 사람 조건이 ENDED 쪽에 붙어 집합을 만들면 그 카메라의 모든 ENDED 에 사람 풀이가 돈다(검토 S1). 후보는 그 사람의
+     * STARTED 몇 개뿐이라 찌르는 쪽이 싸다 — 12-08 VM EXPLAIN 첫 페이지 10 ms vs 집합 27–34 ms(이벤트 1.1만), 1.18 s vs 1.67 s(9.3만,
+     * 대부분은 다른 조건의 비용).
+     */
+    public static String notStayFoldedForPerson(String e, String alsoOnFoldInto) {
+        return "not exists (select 1 from events stay_into where %s %s offset 0)"
+                .formatted(stayPair(e, "stay_into"), alsoOnFoldInto);
     }
 
     /**
@@ -146,26 +157,23 @@ public final class EventFolds {
     }
 
     /**
-     * e 가 ENDED 면 그 체류의 STARTED 로 접힌 SETTLED 중 판정이 가장 늦은 것(물려받는 arrivedVia) — 열 via_id·via_time.
+     * 체류 끝(ENDED)이 물려받는 arrivedVia — {@link #stayStart} 가 고른 STARTED 하나({@code startId}, 피드 문장에서는
+     * {@code stay.stay_start_id})로 접힌 SETTLED 중 판정이 가장 늦은 것, 열 via_id·via_time. 한 episode 에 STARTED 가 여럿이어도
+     * 시작 카드(stayStart)와 도착이 같은 STARTED 에서 온다(검토 N1). startId 가 null(ENDED 가 아니거나 STARTED 없음)이면 비어 있다.
      * ENDED 는 {@link #started} 가 거짓이라 {@link #arrivedVia} 쪽이 항상 비어 있다 — 둘은 겹치지 않는다.
      *
-     * <p>STARTED 마다 SETTLED 를 안쪽 lateral(limit 1)로 찾는다 — 평범한 join 이면 planner 가 카메라의 모든 SETTLED 를 읽어 hash join
-     * 하고(12-08 VM EXPLAIN: ENDED 한 행에 1 ms, 카메라 이벤트 수에 비례), {@link #pair} 의 ±2분은 STARTED 쪽 열에 걸려 있어 SETTLED 를
-     * 찾을 때 색인 조건이 못 된다. 그래서 같은 창을 SETTLED 쪽 열로 한 번 더 써서(결과는 같다) events_camera_time_idx 범위 조회로 만든다.
-     * 결과는 "모든 (STARTED, SETTLED) 쌍 중 판정이 가장 늦은 SETTLED" 와 같다(각 STARTED 의 최댓값 중 최댓값, 같은 순서 키).
+     * <p>{@link #pair} 의 ±2분은 STARTED 쪽 열에 걸려 있어 SETTLED 를 찾을 때 색인 조건이 못 된다 — 같은 창을 SETTLED 쪽 열로 한 번
+     * 더 써서(결과는 같다) events_camera_time_idx 범위 조회로 만든다(없으면 ENDED 마다 카메라의 모든 이벤트를 읽는다, 12-08 VM EXPLAIN).
      */
-    static String arrivedViaStay(String e) {
+    static String arrivedViaStay(String startId) {
         return """
-                left join lateral (select via.via_id, via.via_time from events st
-                                   cross join lateral (select v.event_id as via_id, v.wall_time as via_time, %3$s as via_judged
-                                                       from events v
-                                                       where %1$s
-                                                         and v.wall_time between st.wall_time - interval '2 minutes'
-                                                                             and st.wall_time + interval '2 minutes'
-                                                       order by %3$s desc, v.event_id desc limit 1) via
-                                   where %2$s
-                                   order by via.via_judged desc, via.via_id desc limit 1) arrived_stay on true"""
-                .formatted(pair("v", "st"), stayPair("st", e), judgedMs("v"));
+                left join lateral (select v.event_id as via_id, v.wall_time as via_time
+                                   from events st join events v on %1$s
+                                    and v.wall_time between st.wall_time - interval '2 minutes'
+                                                        and st.wall_time + interval '2 minutes'
+                                   where st.event_id = %2$s
+                                   order by %3$s desc, v.event_id desc limit 1) arrived_stay on true"""
+                .formatted(pair("v", "st"), startId, judgedMs("v"));
     }
 
     /** e 가 접힌 STARTED 면 그것을 접은 ENDED 중 가장 이른 것(foldedInto) — 열 end_id. */

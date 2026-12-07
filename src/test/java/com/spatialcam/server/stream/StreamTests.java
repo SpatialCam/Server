@@ -320,6 +320,38 @@ class StreamTests {
         }
     }
 
+    /**
+     * 검토 N6: 끝난 체류의 STARTED 쪽 변화가 ENDED 카드의 표시를 바꾸면 그 ENDED 에도 event.updated — 늦게 온 SETTLED(ENDED 의
+     * arrivedVia 가 생김)와 STARTED 의 설명 수정(ENDED 가 그 수정본을 보여 줌). ENDED 자신의 수정은 ENDED 하나만.
+     */
+    @Test
+    void changesOnAFoldedStartAlsoSignalItsEndedCard() throws Exception {
+        long j = System.currentTimeMillis() - 900_000;
+        String process = cameraA + "-" + j;
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = record(process + "-1", 1, 4, j + 2000, stay("ep-n6", "LOITERING_PHASE_STARTED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            String ended = record(process + "-2", 1, 4, j + 60_000, stay("ep-n6", "LOITERING_PHASE_ENDED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            String settled = record(process + "-0", 3, 4, j, "{\"end\":\"TRANSIT_END_SETTLED\"}");
+            String[] created = a.nextEvent(ARRIVES);
+            assertThat(created[0]).isEqualTo(StreamBroadcaster.EVENT_CREATED);
+            assertThat(created[1]).contains("\"eventId\":\"" + settled + "\"").contains("\"foldedInto\":\"" + started + "\"");
+            String[] updated = a.nextEvent(ARRIVES);
+            assertThat(updated[0]).isEqualTo(StreamBroadcaster.EVENT_UPDATED);
+            assertThat(updated[1]).contains("\"eventId\":\"" + ended + "\"");
+
+            publisher.publishEvent(new com.spatialcam.server.event.EventTagEdited(started, cameraA));
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + started + "\"");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + ended + "\"");
+
+            publisher.publishEvent(new com.spatialcam.server.event.EventTagEdited(ended, cameraA));
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + ended + "\"");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+        }
+    }
+
     /** 조각 도착 → 그 조각에 적힌 체류의 이벤트마다 event.updated(주인에게만). 다른 카메라의 같은 episode_id 는 건드리지 않는다. */
     @Test
     void segmentArrivalSignalsTheStayEventsUpdated() throws Exception {

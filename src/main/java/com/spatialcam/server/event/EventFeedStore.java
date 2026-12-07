@@ -95,6 +95,15 @@ public interface EventFeedStore {
     Folds foldsOf(String cameraId, String eventId);
 
     /**
+     * 이 STARTED 를 접은 같은 체류의 ENDED(그 카메라 안, 가장 이른 것) — 체류 접기가 꺼져 있거나 STARTED 가 아니거나 아직 안 끝났으면
+     * 비어 있다. STARTED 쪽의 변화(설명 수정, 늦게 온 SETTLED)가 ENDED 카드의 표시를 바꿀 때 그 ENDED 에도 event.updated 를 보내려고
+     * 쓴다(검토 N6).
+     */
+    default Optional<String> stayEndOf(String cameraId, String startedId) {
+        return Optional.empty();
+    }
+
+    /**
      * 저장 모델 (오브젝트 키 그대로 — 링크는 서비스가 만든다).
      *
      * @param localId    엣지가 보낸 profile_id (보통 카메라 로컬 unknown-N). 주체가 사람 클래스가 아니면 null

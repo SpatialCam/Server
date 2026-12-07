@@ -22,10 +22,13 @@ import org.springframework.web.client.RestClient;
 
 import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.TestcontainersConfiguration;
+import com.spatialcam.server.unknown.UnknownDetection;
+import com.spatialcam.server.unknown.UnknownStore;
 
 /**
  * 체류 카드 합치기의 스위치(spatialcam.feed.fold-stays=false): 이 기능 이전과 같다 — STARTED·ENDED 카드 두 장, 안 읽음 2, ENDED 는
  * stayStart·arrivedVia 를 싣지 않고 STARTED 는 foldedInto 가 없으며 SSE 접기 관계도 SETTLED 것만. SETTLED → STARTED 접기는 그대로.
+ * 사람별 목록도 같다. 문장은 이전과 뜻이 같고 타입만 맞춘 null 열 2개(stay_start_id·stay_start_time)가 더 붙는다.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.grpc.server.port=0",
@@ -51,6 +54,9 @@ class StayFoldSwitchedOffTests {
 
     @Autowired
     EventFeedStore feedStore;
+
+    @Autowired
+    UnknownStore unknowns;
 
     @Test
     @SuppressWarnings("unchecked")
@@ -95,10 +101,29 @@ class StayFoldSwitchedOffTests {
 
         assertThat(feedStore.foldsOf(camera, ended)).isEqualTo(EventFeedStore.Folds.NONE);
         assertThat(feedStore.foldsOf(camera, started)).isEqualTo(new EventFeedStore.Folds(List.of(settled), null));
+        assertThat(feedStore.stayEndOf(camera, started)).isEmpty();
+
+        // 사람별 목록(검토 N4)도 이전과 같다 — 셋 다 그 사람: STARTED·ENDED 두 장, SETTLED 는 STARTED 로 접힌다
+        String detection = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknowns.insertIfAbsent(new UnknownDetection(detection, camera, "unknown-70", base.minusSeconds(100), embedding,
+                -1f, null));
+        ResponseEntity<Map> registered = http.post().uri("/api/profiles")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", "엄마", "unknownEventIds", List.of(detection))).retrieve().toEntity(Map.class);
+        assertThat(registered.getStatusCode().value()).as("register %s", registered.getBody()).isEqualTo(201);
+        ResponseEntity<List> person = http.get().uri("/api/events?profileId=" + registered.getBody().get("profileId"))
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toEntity(List.class);
+        assertThat(person.getStatusCode().value()).as("person %s", person.getBody()).isEqualTo(200);
+        List<Map<String, Object>> personList = person.getBody();
+        assertThat(personList.stream().map(e -> e.get("eventId")).toList()).containsExactly(ended, started);
+        assertThat(personList.get(0)).containsEntry("stayStart", null).containsEntry("arrivedVia", null);
+        assertThat(personList.get(1).get("arrivedVia")).isEqualTo(Map.of("eventId", settled, "occurredAt", base.toString()));
     }
 
     private String save(String camera, String id, int type, Instant at, Instant judged, String payload) {
-        assertThat(events.saveIfAbsent(new EventRecord(id, camera, type, 4, 0, null, null, null, null, null,
+        assertThat(events.saveIfAbsent(new EventRecord(id, camera, type, 4, 0, null, null, null, null, "unknown-70",
                 false, payload, at, new byte[] {1}, List.of(), List.of(), judged == null ? null : judged.toEpochMilli())))
                 .isTrue();
         return id;

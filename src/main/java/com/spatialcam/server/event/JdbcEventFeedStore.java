@@ -114,7 +114,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 EventFolds.arrivedVia("e"),
                 EventFolds.foldedInto("e"),
                 foldStays ? FOLD_COLUMNS : FOLD_COLUMNS_WITHOUT_STAYS,
-                foldStays ? EventFolds.stayStart("e") + "\n" + EventFolds.arrivedViaStay("e") + "\n" + EventFolds.stayEnd("e")
+                foldStays ? EventFolds.stayStart("e") + "\n" + EventFolds.arrivedViaStay("stay.stay_start_id") + "\n"
+                        + EventFolds.stayEnd("e")
                         : "",
                 foldStays ? "" : "where " + SCOPE);
     }
@@ -134,6 +135,10 @@ public class JdbcEventFeedStore implements EventFeedStore {
     /**
      * 사람별 목록의 접기: 접는 쪽(STARTED / ENDED)도 같은 사람 조건을 만족할 때만(검토 S-1) — 아니면 접히는 쪽을 그 사람 목록에 남긴다
      * (둘 다 사라지지 않게).
+     * <p>알려진 한계(검토 N2, 고치지 않음): SETTLED·ENDED 는 그 사람이고 STARTED 만 다른 사람이면 SETTLED 카드가 남고, ENDED 도 같은
+     * SETTLED 를 arrivedVia 로 싣는다(대시보드 hideFolded 가 그 SETTLED 를 숨겨 그 페이지가 한 장 짧아진다 — 반복은 없다). SETTLED 를
+     * 접는 조건을 더하면 결과는 맞지만 추정 비용이 커져 JIT inlining 이 붙어, 이벤트 9.3만에서 사람별 첫 페이지가 1.2 s → 3.6 s 가
+     * 됐다(JIT 를 끄면 1.1 s 로 같다, 12-08 VM EXPLAIN). StayFoldTests 가 지금 동작을 고정한다.
      */
     private final String notFoldedForPerson;
 
@@ -145,7 +150,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
         this.notFolded = " and " + EventFolds.notFolded("e")
                 + (foldStays ? " and " + EventFolds.notStayFolded("e") : "") + " ";
         this.notFoldedForPerson = " and " + EventFolds.notFolded("e", PERSON_ON.formatted(person, "fold_into"))
-                + (foldStays ? " and " + EventFolds.notStayFolded("e", PERSON_ON.formatted(person, "stay_into")) : "") + " ";
+                + (foldStays ? " and " + EventFolds.notStayFoldedForPerson("e", PERSON_ON.formatted(person, "stay_into")) : "")
+                + " ";
     }
 
     @Override
@@ -333,11 +339,18 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 folds.addAll(stays);
             }
             if (into == null) {
-                into = jdbc.sql(STAY_FOLDED_INTO).param("id", eventId).param("camera", cameraId)
-                        .query(String.class).optional().orElse(null);
+                into = stayEndOf(cameraId, eventId).orElse(null);
             }
         }
         return folds.isEmpty() && into == null ? Folds.NONE : new Folds(folds, into);
+    }
+
+    @Override
+    public Optional<String> stayEndOf(String cameraId, String startedId) {
+        if (!foldStays) {
+            return Optional.empty();
+        }
+        return jdbc.sql(STAY_FOLDED_INTO).param("id", startedId).param("camera", cameraId).query(String.class).optional();
     }
 
     @Override

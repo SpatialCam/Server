@@ -153,6 +153,31 @@ class StayFoldTests {
         assertThat(feedStore.foldsOf(camera, ended)).isEqualTo(new EventFeedStore.Folds(List.of(started), null));
     }
 
+    /**
+     * 검토 N1: 한 episode 에 STARTED 가 여럿이면(handover 등) 시작 카드(stayStart = 가장 이른 STARTED)와 물려받는 도착(arrivedVia)이
+     * 같은 STARTED 에서 온다 — 판정이 더 늦은 다른 STARTED 의 도착이 끼어들지 않는다.
+     */
+    @Test
+    void theInheritedArrivalComesFromTheNamedStart() {
+        String settled1 = save(camera, process + "-0", TRANSIT, 4, base, base.plusMillis(4000), SETTLED, null);
+        String started1 = save(camera, process + "-1", LOITERING, 4, base.plusMillis(700), base.plusMillis(6000),
+                payload("LOITERING_PHASE_STARTED", "ep-1"), null);
+        String settled2 = save(camera, process + "-2", TRANSIT, 9, base.plusSeconds(30), base.plusSeconds(34), SETTLED, null);
+        String started2 = save(camera, process + "-3", LOITERING, 9, base.plusSeconds(31), base.plusSeconds(36),
+                payload("LOITERING_PHASE_STARTED", "ep-1"), null);
+        String ended = stay(process + "-4", "LOITERING_PHASE_ENDED", "ep-1", 9, base.plusSeconds(120));
+
+        List<Map<String, Object>> feed = feed(alice, "");
+        assertThat(ids(feed)).containsExactly(ended);
+        assertThat(feed.get(0).get("stayStart"))
+                .isEqualTo(Map.of("eventId", started1, "occurredAt", base.plusMillis(700).toString()));
+        assertThat(feed.get(0).get("arrivedVia")).isEqualTo(Map.of("eventId", settled1, "occurredAt", base.toString()));
+        assertThat(one(ended).get("arrivedVia")).isEqualTo(Map.of("eventId", settled1, "occurredAt", base.toString()));
+        // 두 번째 STARTED 는 자기 도착을 그대로 싣는다(단건 조회)
+        assertThat(one(started2).get("arrivedVia"))
+                .isEqualTo(Map.of("eventId", settled2, "occurredAt", base.plusSeconds(30).toString()));
+    }
+
     /** 가림 뒤 handover: track·사람·엣지 프로세스가 달라도 엣지가 같은 episode 로 묶었으면 한 체류다. */
     @Test
     void handoverWithAnotherTrackIdentityAndProcessStillFolds() {
@@ -316,6 +341,35 @@ class StayFoldTests {
         assertThat(ids(feed(alice, ""))).containsExactly(endedHers, endedOther, endedBoth);
     }
 
+    /**
+     * 검토 N2 — 지금 동작을 고정한다(알려진 한계, JdbcEventFeedStore.notFoldedForPerson): 사람별 목록에서 도착(SETTLED)·떠남(ENDED)은
+     * 그 사람이고 시작(STARTED)만 재식별 차이로 다른 사람이면 SETTLED 카드가 남고 ENDED 도 그 SETTLED 를 arrivedVia 로 싣는다(화면의
+     * hideFolded 가 SETTLED 를 숨긴다). 페이지는 그래도 겹침·누락 없이 끝난다. 체류가 안 끝났으면 SETTLED 만 남는다(S-1 그대로).
+     */
+    @Test
+    void personListMixedArrivalKeepsTheSettledCardForNow() {
+        String mom = registerMom();
+        String settled = save(camera, process + "-0", TRANSIT, 4, base, base.plusMillis(4000), SETTLED, "unknown-70");
+        String started = save(camera, process + "-1", LOITERING, 4, base.plusMillis(700), base.plusMillis(6000),
+                payload("LOITERING_PHASE_STARTED", "ep-1"), "unknown-71");
+        String ended = save(camera, process + "-2", LOITERING, 4, base.plusSeconds(120), null,
+                payload("LOITERING_PHASE_ENDED", "ep-1"), "unknown-70");
+        // 아직 안 끝난 체류: SETTLED 는 그 사람, STARTED 는 다른 사람
+        String settledOpen = save(camera, process + "-3", TRANSIT, 5, base.plusSeconds(300), base.plusSeconds(304), SETTLED,
+                "unknown-70");
+        save(camera, process + "-4", LOITERING, 5, base.plusMillis(300_700), base.plusSeconds(306),
+                payload("LOITERING_PHASE_STARTED", "ep-2"), "unknown-71");
+
+        List<Map<String, Object>> momList = feed(alice, "?profileId=" + mom);
+        assertThat(ids(momList)).containsExactly(settledOpen, ended, settled);
+        assertThat(momList.get(1).get("arrivedVia")).isEqualTo(Map.of("eventId", settled, "occurredAt", base.toString()));
+        assertThat(momList.get(1).get("stayStart"))
+                .isEqualTo(Map.of("eventId", started, "occurredAt", base.plusMillis(700).toString()));
+        assertThat(walk(alice, "profileId=" + mom + "&", 1)).containsExactly(settledOpen, ended, settled);
+        // 전체 피드는 한 장(ENDED)
+        assertThat(ids(feed(alice, ""))).doesNotContain(settled, started).contains(ended);
+    }
+
     // ---------------------------------------------------------------- 페이지·읽음·삭제·설명·검색
 
     /**
@@ -426,6 +480,21 @@ class StayFoldTests {
 
     private static String payload(String phase, String episode) {
         return "{\"phase\":\"" + phase + "\",\"episode_id\":\"" + episode + "\"}";
+    }
+
+    /** 카메라의 로컬 id unknown-70 을 "엄마" 프로필로 등록한다 — 그 프로필 id. */
+    @SuppressWarnings("unchecked")
+    private String registerMom() {
+        String detection = "test-" + UUID.randomUUID();
+        float[] embedding = new float[512];
+        embedding[0] = 1f;
+        unknowns.insertIfAbsent(new UnknownDetection(detection, camera, "unknown-70", base.minusSeconds(100), embedding,
+                -1f, null));
+        ResponseEntity<Map> registered = http.post().uri("/api/profiles")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + alice).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("name", "엄마", "unknownEventIds", List.of(detection))).retrieve().toEntity(Map.class);
+        assertThat(registered.getStatusCode().value()).as("register %s", registered.getBody()).isEqualTo(201);
+        return (String) registered.getBody().get("profileId");
     }
 
     private String stay(String id, String phase, String episode, int track, Instant at) {
