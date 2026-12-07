@@ -13,10 +13,21 @@ import lombok.RequiredArgsConstructor;
  * 오브젝트 스토리지 삭제 대기열(V22 storage_deletions). 행을 지우는 쪽이 <b>같은 트랜잭션에서</b> 지울 key 를 적고, 커밋 뒤
  * {@link StoragePurger} 가 실제로 지운다. 롤백되면 적은 것도 같이 사라진다 — 커밋되지 않은 삭제로 오브젝트가 지워지는 일이 없다.
  *
- * <p><b>잠금 key 는 필수</b>다(검토 12-07 S1): purger 는 "살아 있는 행 없음 확인 → 오브젝트 삭제" 를 그 advisory lock 안에서 한다.
- * 그 key 를 다시 살릴 수 있는 수신 경로가 "오브젝트 put → 행 insert" 를 <b>같은 잠금 안에서</b> 해야 둘이 섞이지 않는다. 조각은
- * 이미 그렇다(SegmentIngest 의 run 잠금). 클립·대표 프레임은 수신이 아직 잠금을 잡지 않는다 — 그 종류를 적는 코드(이벤트 삭제)를
- * 넣을 때 수신 쪽 잠금을 먼저 넣어야 한다.
+ * <p><b>잠금 key 는 필수</b>다(검토 12-07): purger 는 "살아 있는 행 없음 확인 → 오브젝트 삭제" 를 그 advisory lock 안에서 한다.
+ * 그것만으로 안전하려면 종류마다 아래 조건이 지켜져야 한다 — <b>key 를 적는 코드를 넣을 때 이 조건을 먼저 확인할 것</b>.
+ * <ul>
+ *   <li><b>조각(SEGMENT)</b>: 수신이 "오브젝트 put → 행 insert" 를 같은 잠금(run 잠금) 안에서 한다(SegmentIngest). 그래서 재전송으로
+ *       되살아난 key 는 purger 가 행을 보고 지우지 않는다.</li>
+ *   <li><b>클립·대표 프레임(CLIP·KEYFRAME)</b>: 수신의 put 은 잠금 <b>밖</b>이다(최대 512 MB 업로드 동안 커넥션을 잡지 않으려고).
+ *       그래서 조건이 다르다: <b>대기열에 적힌 key 는, 그 뒤의 어떤 수신도 그 key 를 가리키는 행을 다시 쓰지 못할 때만 적는다.</b>
+ *       <ul>
+ *         <li>CLIP: 대표 이벤트와 헤더의 모든 연결 이벤트가 지워진(V23 deleted_events) 클립만. 기록은 영구이고 재전송 헤더의 목록은
+ *             바뀌지 않으므로 그 클립의 {@code ClipStore.save} 는 언제나 행을 쓰지 않는다.</li>
+ *         <li>KEYFRAME: 대표 이벤트가 지워진 클립만. 그 뒤의 save 는 keyframe_key 를 항상 null 로 쓴다.</li>
+ *       </ul>
+ *       대표가 지워지지 않은 클립의 key 를 적으면(예: 연결 이벤트만 전부 지워짐) 깨진다 — 재전송 put → purger 삭제 → save 가 행을
+ *       쓰면 행은 있는데 오브젝트가 없다.</li>
+ * </ul>
  */
 @Repository
 @RequiredArgsConstructor

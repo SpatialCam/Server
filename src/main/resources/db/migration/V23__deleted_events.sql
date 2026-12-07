@@ -9,8 +9,8 @@
 -- episode_id: 지운 것이 체류(LOITERING)면 그 체류. 체류는 통째로 지우므로(같은 episode 의 STARTED·ENDED 전부), 삭제 뒤에 처음 오는
 --   그 체류의 이벤트(진행 중이던 체류의 ENDED 등 — event_id 가 새것)도 이 열로 막는다. 체류가 아니면 null.
 -- deleted_by: 지운 사용자(users.id). FK 를 걸지 않는다 — 계정이 없어져도 기록은 남아야 한다.
--- vectors_purged_at: 검색 벡터(Qdrant 포인트)를 지운 시각. null = 아직. 인덱싱 워커가 채운다(event_index 행은 events 삭제와 함께
---   cascade 로 사라져, 지울 포인트를 아는 곳이 여기뿐이다).
+-- vectors_purged_at: 검색 벡터(Qdrant 포인트)를 지운 시각. null = 아직. 벡터 정리 작업이 채운다(event_index 행은 events 삭제와 함께
+--   cascade 로 사라져, 지울 포인트를 아는 곳이 여기뿐이다). 저장된 적 없는 이벤트의 기록은 처음부터 채워서 넣는다.
 create table deleted_events (
     event_id           text        primary key,
     camera_id          text        not null,

@@ -38,6 +38,7 @@ public interface EventStore {
     /**
      * 지운 체류의 이벤트가 삭제 뒤에 처음 왔을 때(진행 중이던 체류의 ENDED 등 — event_id 가 새것) 그 event_id 도 지운 것으로 적는다.
      * 그래야 그 이벤트의 클립(event_id 로만 식별된다)도 저장되지 않는다. 이미 적혀 있으면 그대로(멱등).
+     * 그 event_id 의 events 행이 살아 있으면 <b>적지 않는다</b> — 기기가 보낸 내용만으로 살아 있는 이벤트가 지운 것이 되지 않게.
      */
     void rememberDeleted(EventRecord event);
 }

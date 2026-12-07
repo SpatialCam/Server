@@ -162,7 +162,14 @@ class StoragePurgerTests {
         assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
         CompletableFuture<Integer> purge = CompletableFuture.supplyAsync(purger::purge);
 
-        Thread.sleep(700);
+        // purger 가 그 잠금을 실제로 기다리는 것을 DB 에서 확인한다(시간에 기대지 않는다): 부여되지 않은 advisory lock 요청이 생긴다
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (jdbc.sql("select count(*) from pg_locks where locktype = 'advisory' and not granted")
+                .query(Integer.class).single() == 0) {
+            assertThat(purge).as("purger finished without waiting for the run lock").isNotDone();
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(20);
+        }
         assertThat(purge).isNotDone();          // 잠금을 기다리는 중
         assertThat(storage.deleted).isEmpty();
         release.countDown();

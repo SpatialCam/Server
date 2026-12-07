@@ -37,9 +37,14 @@ public class ClipIngest {
     /**
      * @param header 엣지가 보낸 헤더 (event_id 비어 있지 않음, total_bytes = 파일 크기 검증 완료)
      * @param staged 수신 완료된 임시 파일
-     * @return true = 최초 수신, false = 재전송
+     * @return true = 최초 수신, false = 재전송(또는 지운 이벤트의 클립이라 저장하지 않음)
      */
     public boolean commit(ClipHeader header, Path staged) {
+        return store(header, staged) == ClipStore.Saved.FIRST;
+    }
+
+    /** {@link #commit} 과 같되 "지운 이벤트의 클립이라 저장하지 않음" 을 구분해 돌려준다(지표·로그용). */
+    public ClipStore.Saved store(ClipHeader header, Path staged) {
         String eventId = header.getEventId();
         String contentType = header.getContentType().isBlank()
                 ? "application/octet-stream" : header.getContentType();
@@ -54,7 +59,7 @@ public class ClipIngest {
         // 잠금 없는 사전 확인이다 — 이 뒤에 삭제가 끼어드는 경우는 clips.save 가 잠금 안에서 다시 확인해 처리한다.
         if (clips.allDeleted(eventId, cameraId, extraEventIds(header))) {
             log.info("clip event_id={} belongs to deleted event(s) -> ack without storing", eventId);
-            return false;
+            return ClipStore.Saved.DELETED;
         }
 
         // 키에 카메라를 넣는다: 위 검사와 행 저장 사이에 다른 카메라가 같은 id 로 들어와도 남의 오브젝트를 덮어쓰지 못하게.
@@ -87,9 +92,8 @@ public class ClipIngest {
         if (saved == ClipStore.Saved.DELETED) {
             // 올리는 사이에 삭제가 끝났다 — 행은 없고 오브젝트는 삭제 대기열에 있다. 신호도 내지 않는다
             log.info("clip event_id={} was deleted while uploading -> ack, objects queued for deletion", eventId);
-            return false;
+            return saved;
         }
-        boolean first = saved == ClipStore.Saved.FIRST;
         // 피드가 재생 링크를 채우게 신호 (행 저장 = 커밋 뒤). 부가 기능이라 실패해도 ack 를 막지 않는다.
         // 연결된 이벤트도 이 클립으로 재생 링크가 생겼으니 각각 알린다(메타가 아직 없으면 받는 쪽이 아무것도 못 찾을 뿐 — 무해)
         signal(eventId, header.getCameraId());
@@ -101,7 +105,7 @@ public class ClipIngest {
         if (keyframeKey != null) {
             publishSafely(new StayFrameStored(eventId, cameraId), eventId);
         }
-        return first;
+        return saved;
     }
 
     /**

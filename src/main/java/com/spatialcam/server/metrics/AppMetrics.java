@@ -43,7 +43,11 @@ public class AppMetrics {
      * {@code kind=event,result=failed} 는 나오지 않는다 — 이벤트 저장 중 서버 쪽 예외는 전역 gRPC 처리로 가므로
      * {@code grpc_server_seconds_count{grpc_status_code=…}} 로 본다. ABORTED 도 스트림(클립·조각)에만 있다.
      */
-    public enum IngestResult { STORED, DUPLICATE, REJECTED, FAILED, ABORTED }
+    public enum IngestResult {
+        STORED, DUPLICATE, REJECTED, FAILED, ABORTED,
+        /** 사용자가 지운 이벤트·클립의 재전송 — 저장하지 않고 받은 것으로 응답했다(V23). */
+        DELETED
+    }
 
     /** 검색 한 번의 결과. */
     public enum SearchOutcome { RESULTS, NO_MATCH, INVALID, DISABLED, UNAVAILABLE, BUSY, ERROR }

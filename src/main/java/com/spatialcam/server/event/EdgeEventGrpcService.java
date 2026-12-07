@@ -112,8 +112,9 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
             // 사용자가 지운 이벤트(또는 지운 체류의 이벤트)의 재전송·늦은 도착 — 저장하지 않고 받은 것으로 응답한다. 거부하면 엣지가
             // dead-letter 로 보내거나 계속 재전송한다. 감지 행(unknowns)도 만들지 않는다: 이벤트 없는 감지가 후보 목록에 다시 나타난다.
             store.rememberDeleted(record);   // 지운 체류의 새 event_id — 그 클립도 막히게
-            metrics.ingest(IngestKind.EVENT, IngestResult.DUPLICATE);
-            log.info("event id={} was deleted by its owner -> ack without storing", request.getEventId());
+            metrics.ingest(IngestKind.EVENT, IngestResult.DELETED);
+            log.info("event id={} camera={} was deleted by its owner -> ack without storing",
+                    request.getEventId(), request.getCameraId());
             responseObserver.onNext(ACCEPTED);
             responseObserver.onCompleted();
             return;

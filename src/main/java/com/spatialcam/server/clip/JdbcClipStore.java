@@ -1,5 +1,13 @@
 package com.spatialcam.server.clip;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import com.spatialcam.server.storage.StorageDeletions;
+import com.spatialcam.server.storage.StoragePurger;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -40,7 +48,8 @@ public class JdbcClipStore implements ClipStore {
                 height       = excluded.height,
                 fps          = excluded.fps,
                 truncated    = excluded.truncated,
-                keyframe_key = coalesce(excluded.keyframe_key, clips.keyframe_key),
+                keyframe_key = case when cast(:dropKeyframe as boolean) then null
+                                    else coalesce(excluded.keyframe_key, clips.keyframe_key) end,
                 updated_at   = now()
             where clips.camera_id = excluded.camera_id
             returning (xmax = 0) as inserted
@@ -61,7 +70,8 @@ public class JdbcClipStore implements ClipStore {
             """;
 
     private final JdbcClient jdbc;
-    private final com.spatialcam.server.storage.StorageDeletions deletions;
+    private final StorageDeletions deletions;
+    private final StoragePurger purger;
 
     @Override
     @Transactional
@@ -69,19 +79,36 @@ public class JdbcClipStore implements ClipStore {
         String lock = ClipStore.lockKey(c.cameraId(), c.eventId());
         jdbc.sql("select pg_advisory_xact_lock(hashtextextended(:k, 0))").param("k", lock).query((rs, n) -> 1).list();
         // 잠금 뒤에 읽는다: 삭제가 먼저 커밋됐으면 여기서 보인다(read committed)
-        java.util.Set<String> gone = deletedAmong(c.eventId(), c.cameraId(), c.extraEventIds());
-        java.util.List<String> live = c.extraEventIds().stream().filter(id -> !gone.contains(id)).toList();
+        Set<String> gone = deletedAmong(c.eventId(), c.cameraId(), c.extraEventIds());
+        List<String> live = c.extraEventIds().stream().filter(id -> !gone.contains(id)).toList();
         if (gone.contains(c.eventId()) && live.isEmpty()) {
             // 이 클립을 쓰는 이벤트가 하나도 남지 않았다 — 행을 쓰지 않는다. 방금 올라온 오브젝트는 커밋 뒤 purger 가 지운다
             // (그 key 를 가리키는 행이 남아 있으면 purger 가 지우지 않는다 — StorageDeletions.referenced)
-            deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.CLIP, c.objectKey(), lock);
+            deletions.enqueue(StorageDeletions.Kind.CLIP, c.objectKey(), lock);
             if (c.keyframeKey() != null) {
-                deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.KEYFRAME, c.keyframeKey(), lock);
+                deletions.enqueue(StorageDeletions.Kind.KEYFRAME, c.keyframeKey(), lock);
             }
+            kickPurgerAfterCommit();
             return Saved.DELETED;
         }
-        // 대표만 지워지고 연결이 남았으면 행은 그대로 쓴다(대표 event_id 는 클립의 키일 뿐 — 남은 이벤트가 이 클립을 본다)
-        boolean inserted = upsertClip(c);
+        // 대표만 지워지고 연결이 남았으면 행은 그대로 쓴다(대표 event_id 는 클립의 키일 뿐 — 남은 이벤트가 이 클립을 본다).
+        // 대표 프레임은 지운 이벤트의 사진이라 남기지 않는다: key 를 null 로 쓰고, 이번에 올라온 것과 행에 남아 있던 것을 지운다.
+        boolean repGone = gone.contains(c.eventId());
+        if (repGone) {
+            Set<String> frames = new HashSet<>(jdbc.sql(
+                            "select keyframe_key from clips where event_id = :id and keyframe_key is not null")
+                    .param("id", c.eventId()).query(String.class).list());
+            if (c.keyframeKey() != null) {
+                frames.add(c.keyframeKey());
+            }
+            for (String frame : frames) {
+                deletions.enqueue(StorageDeletions.Kind.KEYFRAME, frame, lock);
+            }
+            if (!frames.isEmpty()) {
+                kickPurgerAfterCommit();
+            }
+        }
+        boolean inserted = upsertClip(c, repGone);
         if (live.isEmpty()) {
             jdbc.sql(DROP_ALL_LINKS).param("clipEventId", c.eventId()).update();
         } else {
@@ -101,16 +128,16 @@ public class JdbcClipStore implements ClipStore {
     }
 
     @Override
-    public boolean allDeleted(String eventId, String cameraId, java.util.List<String> extraEventIds) {
-        java.util.Set<String> gone = deletedAmong(eventId, cameraId, extraEventIds);
+    public boolean allDeleted(String eventId, String cameraId, List<String> extraEventIds) {
+        Set<String> gone = deletedAmong(eventId, cameraId, extraEventIds);
         return gone.contains(eventId) && gone.containsAll(extraEventIds);
     }
 
     /** 대표·연결 이벤트 중 그 카메라에서 지워진 것(V23). */
-    private java.util.Set<String> deletedAmong(String eventId, String cameraId, java.util.List<String> extraEventIds) {
-        java.util.List<String> ids = new java.util.ArrayList<>(extraEventIds);
+    private Set<String> deletedAmong(String eventId, String cameraId, List<String> extraEventIds) {
+        List<String> ids = new ArrayList<>(extraEventIds);
         ids.add(eventId);
-        return new java.util.HashSet<>(jdbc.sql(
+        return new HashSet<>(jdbc.sql(
                         "select event_id from deleted_events where camera_id = :camera and event_id in (:ids)")
                 .param("camera", cameraId).param("ids", ids).query(String.class).list());
     }
@@ -127,7 +154,17 @@ public class JdbcClipStore implements ClipStore {
                 .single();
     }
 
-    private boolean upsertClip(ClipRecord c) {
+    /** 대기열에 적은 것을 커밋 뒤 바로 지우게 깨운다(안 깨워도 주기 sweep 이 지운다). */
+    private void kickPurgerAfterCommit() {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                purger.kick();
+            }
+        });
+    }
+
+    private boolean upsertClip(ClipRecord c, boolean dropKeyframe) {
         return jdbc.sql(UPSERT)
                 .param("eventId", c.eventId())
                 .param("cameraId", c.cameraId())
@@ -141,7 +178,8 @@ public class JdbcClipStore implements ClipStore {
                 .param("height", c.height(), Types.INTEGER)
                 .param("fps", c.fps(), Types.INTEGER)
                 .param("truncated", c.truncated())
-                .param("keyframeKey", c.keyframeKey(), Types.VARCHAR)
+                .param("keyframeKey", dropKeyframe ? null : c.keyframeKey(), Types.VARCHAR)
+                .param("dropKeyframe", dropKeyframe)
                 .query(Boolean.class)
                 .optional()
                 .orElseThrow(() -> new ClipOwnershipConflict(c.eventId(), c.cameraId()));

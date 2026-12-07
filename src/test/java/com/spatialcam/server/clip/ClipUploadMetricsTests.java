@@ -49,7 +49,7 @@ class ClipUploadMetricsTests {
 
     @Test
     void storedAndRetransmittedClipsAndSegmentsAreCountedWithTheirBytes() {
-        when(clips.commit(any(), any())).thenReturn(true, false);
+        when(clips.store(any(), any())).thenReturn(ClipStore.Saved.FIRST, ClipStore.Saved.AGAIN);
         when(segments.commit(any(), any())).thenReturn(true);
 
         upload(clip(1000), 1000);
@@ -65,7 +65,7 @@ class ClipUploadMetricsTests {
 
     @Test
     void rejectionsAndServerFailuresAreSeparate() {
-        when(clips.commit(any(), any())).thenThrow(new ObjectStorageException("s3 down", new IOException("timeout")))
+        when(clips.store(any(), any())).thenThrow(new ObjectStorageException("s3 down", new IOException("timeout")))
                 .thenThrow(new IllegalStateException("bug"));
 
         upload(clip(1000), 999);                                                          // 바이트 수 불일치 → INVALID_ARGUMENT
@@ -103,7 +103,7 @@ class ClipUploadMetricsTests {
                 throw new IllegalStateException("registry broken");
             }
         });
-        when(clips.commit(any(), any())).thenReturn(true);
+        when(clips.store(any(), any())).thenReturn(ClipStore.Saved.FIRST);
         Recorder response = new Recorder();
         ClipUploadObserver observer = new ClipUploadObserver(clips, segments, staging, 1 << 20, response, new AppMetrics(broken));
         DeviceTestCredentials.runAs(CAMERA, () -> {

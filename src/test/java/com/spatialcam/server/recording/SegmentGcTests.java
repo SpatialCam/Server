@@ -36,7 +36,9 @@ import com.spatialcam.server.search.SearchStore;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.grpc.server.port=0",
         "spatialcam.auth.admin-password=gc-test-admin",
-        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY="
+        "spatialcam.auth.jwt-secret=dGVzdC1qd3Qtc2VjcmV0LTAxMjM0NTY3ODlhYmNkZWY=",
+        // purger 의 주기 sweep 이 "대기열에 적음 → 행을 되살림" 사이에 끼어들지 않게(검토 12-07) — 테스트가 직접 purge() 를 부른다
+        "spatialcam.storage.purge-initial-delay-ms=3600000"
 })
 @Import({TestcontainersConfiguration.class, com.spatialcam.server.S3TestcontainersConfiguration.class})
 @SuppressWarnings("unchecked")

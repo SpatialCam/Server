@@ -198,19 +198,24 @@ final class ClipUploadObserver implements StreamObserver<ClipChunk> {
         }
 
         try {
-            boolean first = SegmentIngest.isSegment(header)
-                    ? segments.commit(header, staged)          // 연속 녹화 조각(V21)
-                    : ingest.commit(header, staged);           // 오브젝트 → 행 (반환 = 커밋 완료)
+            // 오브젝트 → 행 (반환 = 커밋 완료). 조각은 연속 녹화(V21)
+            ClipStore.Saved saved = SegmentIngest.isSegment(header)
+                    ? (segments.commit(header, staged) ? ClipStore.Saved.FIRST : ClipStore.Saved.AGAIN)
+                    : ingest.store(header, staged);
+            boolean first = saved == ClipStore.Saved.FIRST;
             if (SegmentIngest.isSegment(header)) {   // 10 s 마다 오므로 DEBUG(검토 nit)
                 log.debug("{} segment {} camera={} {} bytes {}", first ? "stored" : "replaced (retransmit)",
                         header.getEventId(), header.getCameraId(), received, header.getContentType());
             } else {
+                // 지운 이벤트의 클립은 저장하지 않았다 — 재전송과 구분해 남긴다(삭제 뒤 재전송을 볼 수 있게)
                 log.info("{} clip event_id={} camera={} {} bytes {}",
-                        first ? "stored" : "replaced (retransmit)", header.getEventId(),
+                        first ? "stored" : saved == ClipStore.Saved.DELETED ? "skipped (deleted event)"
+                                : "replaced (retransmit)", header.getEventId(),
                         header.getCameraId(), received, header.getContentType());
             }
             done = true;
-            metrics.ingest(kind, first ? IngestResult.STORED : IngestResult.DUPLICATE);
+            metrics.ingest(kind, first ? IngestResult.STORED
+                    : saved == ClipStore.Saved.DELETED ? IngestResult.DELETED : IngestResult.DUPLICATE);
             metrics.ingestBytes(kind, received);
             response.onNext(ACCEPTED);
             response.onCompleted();

@@ -166,6 +166,7 @@ public class StoragePurger {
                     }
                 } catch (RuntimeException e) {
                     // 스토리지 장애가 아니다(DB 오류, 잠금 대기 timeout 등) — 이 항목만 미루고 계속
+                    storageFailuresInARow = 0;
                     log.warn("storage purge: one deletion failed and will be retried: {}", e.getClass().getSimpleName());
                     log.debug("storage purge: {} failed", p.objectKey(), e);
                     deletions.retryAfter(p.id(), backoff(p.attempts()));

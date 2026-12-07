@@ -108,6 +108,43 @@ class DeletedEventIngestTests {
         assertThat(clips.save(clip(endedId, camera, List.of()))).isEqualTo(ClipStore.Saved.DELETED);
     }
 
+    /**
+     * 기기가 자기 카메라의 <b>살아 있는</b> 이벤트 id 를 "지운 체류의 이벤트" 모양(type 1 + 지운 episode_id)으로 다시 보내도 그 id 는
+     * 지운 것으로 기록되지 않는다 — 기기가 보낸 내용만으로 서버의 이벤트·클립이 지워지는 길이 되지 않게.
+     */
+    @Test
+    void aLiveEventCannotBeTurnedIntoADeletedOneByResendingItAsPartOfADeletedStay() {
+        String episode = camera + "-ep1";
+        tombstone(camera + "-1-0", camera, episode);
+        String live = camera + "-1-5";
+        assertThat(events.saveIfAbsent(event(live, camera, TRANSIT, null))).isTrue();
+
+        EventRecord forged = event(live, camera, LOITERING, "{\"episode_id\":\"" + episode + "\"}");
+        assertThat(events.saveIfAbsent(forged)).isFalse();
+        assertThat(events.deleted(forged)).isTrue();   // gRPC 가 타는 분기
+        events.rememberDeleted(forged);
+
+        assertThat(count("deleted_events", live)).isZero();
+        assertThat(exists(live)).isTrue();
+        assertThat(clips.save(clip(live, camera, List.of()))).isEqualTo(ClipStore.Saved.FIRST);   // 그 클립도 그대로 받는다
+    }
+
+    /** episode 없는 체류 이벤트(payload 의 episode_id 가 "")의 기록은 episode 를 비워 둔다 — '' 로 적으면 그런 이벤트가 모두 막힌다. */
+    @Test
+    void rememberDeletedNeverRecordsAnEmptyEpisode() {
+        String id = camera + "-1-0";
+        tombstone(id, camera, null);
+        EventRecord noEpisode = event(id, camera, LOITERING, "{\"episode_id\":\"\"}");
+        jdbc.sql("delete from deleted_events where event_id = ?").param(id).update();
+        tombstone(camera + "-1-9", camera, null);
+
+        events.rememberDeleted(noEpisode);
+
+        assertThat(jdbc.sql("select episode_id is null from deleted_events where event_id = ?").param(id)
+                .query(Boolean.class).single()).isTrue();
+        assertThat(events.saveIfAbsent(event(camera + "-1-3", camera, LOITERING, "{\"episode_id\":\"\"}"))).isTrue();
+    }
+
     /** 기록은 카메라와 함께 본다: 다른 카메라가 같은 event_id 문자열을 쓰면 막지 않는다. */
     @Test
     void tombstoneOfAnotherCameraDoesNotApply() {
@@ -156,8 +193,14 @@ class DeletedEventIngestTests {
         assertThat(clips.save(clip(rep, camera, List.of(kept, gone)))).isEqualTo(ClipStore.Saved.AGAIN);
         assertThat(links(rep)).containsExactly(kept);
         assertThat(count("clips", rep)).isEqualTo(1);
-        assertThat(jdbc.sql("select count(*) from storage_deletions where lock_key = ?").param(ClipStore.lockKey(camera, rep))
-                .query(Integer.class).single()).isZero();   // 지울 것으로 적히지 않았다
+        // 영상은 지울 것으로 적히지 않는다. 대표 프레임은 지운 대표의 사진이라 행에서 빠지고 지울 것으로 적힌다(재전송이 되살리지 않는다)
+        assertThat(jdbc.sql("select kind from storage_deletions where lock_key = ?").param(ClipStore.lockKey(camera, rep))
+                .query(String.class).list()).containsExactly("keyframe");
+        assertThat(jdbc.sql("select keyframe_key is null from clips where event_id = ?").param(rep)
+                .query(Boolean.class).single()).isTrue();
+        assertThat(clips.save(clip(rep, camera, List.of(kept, gone)))).isEqualTo(ClipStore.Saved.AGAIN);   // 또 재전송
+        assertThat(jdbc.sql("select keyframe_key is null from clips where event_id = ?").param(rep)
+                .query(Boolean.class).single()).isTrue();
 
         // 마지막 이벤트까지 지워지면 재전송은 저장되지 않는다
         tombstone(kept, camera, null);

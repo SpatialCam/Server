@@ -60,7 +60,7 @@ class ClipUploadObserverTests {
 
     private Status uploadWithCommitFailure(RuntimeException failure) {
         ClipIngest ingest = mock(ClipIngest.class);
-        when(ingest.commit(any(), any())).thenThrow(failure);
+        when(ingest.store(any(), any())).thenThrow(failure);
         Recorder response = new Recorder();
         byte[] video = new byte[1000];
         ClipUploadObserver observer = new ClipUploadObserver(ingest, mock(SegmentIngest.class), staging, 1 << 20, response);

@@ -153,11 +153,15 @@ public class JdbcEventStore implements EventStore {
 
     @Override
     public void rememberDeleted(EventRecord e) {
-        // 벡터는 만들어진 적이 없다(저장되지 않았으므로) → vectors_purged_at 을 바로 채워 워커의 할 일로 남지 않게
+        // events 행이 <없을 때만> 적는다(검토 12-07): 기기가 자기 카메라의 살아 있는 이벤트 id 를 "지운 체류의 이벤트" 모양으로 다시
+        // 보내도 그 id 가 지운 것으로 기록되지 않는다 — 기록은 사용자의 삭제(와 그 보정)만 살아 있는 이벤트에 만들 수 있다.
+        // 행이 없으면 벡터도 만들어진 적이 없다 → vectors_purged_at 을 바로 채워 벡터 정리의 할 일로 남지 않게.
+        // episode_id 는 빈 문자열로 적지 않는다(nullif): '' 로 적으면 episode 없는 모든 체류 이벤트가 막힌다.
         jdbc.sql("""
                         insert into deleted_events (event_id, camera_id, episode_id, vectors_purged_at)
-                        values (:eventId, :cameraId,
-                                case when :type = 1 then nullif(cast(:payload as jsonb) ->> 'episode_id', '') end, now())
+                        select :eventId, :cameraId,
+                               case when :type = 1 then nullif(cast(:payload as jsonb) ->> 'episode_id', '') end, now()
+                        where not exists (select 1 from events where event_id = :eventId)
                         on conflict (event_id) do nothing
                         """)
                 .param("eventId", e.eventId())
