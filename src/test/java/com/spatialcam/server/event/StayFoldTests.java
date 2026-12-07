@@ -178,6 +178,28 @@ class StayFoldTests {
                 .isEqualTo(Map.of("eventId", settled2, "occurredAt", base.plusSeconds(30).toString()));
     }
 
+    /**
+     * d017a9a 검토 n1: 가장 이른 STARTED 에 도착이 없고 뒤의 STARTED 에만 있으면 ENDED 가 그 도착을 싣는다 — 그 SETTLED 는 뒤의
+     * STARTED 로 접혀 숨고 그 STARTED 도 ENDED 로 접혀 있어, 여기서 빠지면 피드 어디에도 없다.
+     */
+    @Test
+    void theInheritedArrivalFallsBackToALaterStart() {
+        String started1 = save(camera, process + "-0", LOITERING, 4, base, base.plusMillis(3000),
+                payload("LOITERING_PHASE_STARTED", "ep-1"), null);
+        String settled2 = save(camera, process + "-1", TRANSIT, 9, base.plusSeconds(30), base.plusSeconds(34), SETTLED, null);
+        String started2 = save(camera, process + "-2", LOITERING, 9, base.plusSeconds(31), base.plusSeconds(36),
+                payload("LOITERING_PHASE_STARTED", "ep-1"), null);
+        String ended = stay(process + "-3", "LOITERING_PHASE_ENDED", "ep-1", 9, base.plusSeconds(120));
+
+        List<Map<String, Object>> feed = feed(alice, "");
+        assertThat(ids(feed)).containsExactly(ended);
+        assertThat(feed.get(0).get("stayStart")).isEqualTo(Map.of("eventId", started1, "occurredAt", base.toString()));
+        assertThat(feed.get(0).get("arrivedVia"))
+                .isEqualTo(Map.of("eventId", settled2, "occurredAt", base.plusSeconds(30).toString()));
+        assertThat(one(started2).get("arrivedVia"))
+                .isEqualTo(Map.of("eventId", settled2, "occurredAt", base.plusSeconds(30).toString()));
+    }
+
     /** 가림 뒤 handover: track·사람·엣지 프로세스가 달라도 엣지가 같은 episode 로 묶었으면 한 체류다. */
     @Test
     void handoverWithAnotherTrackIdentityAndProcessStillFolds() {

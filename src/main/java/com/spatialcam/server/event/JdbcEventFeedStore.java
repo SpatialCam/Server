@@ -114,7 +114,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
                 EventFolds.arrivedVia("e"),
                 EventFolds.foldedInto("e"),
                 foldStays ? FOLD_COLUMNS : FOLD_COLUMNS_WITHOUT_STAYS,
-                foldStays ? EventFolds.stayStart("e") + "\n" + EventFolds.arrivedViaStay("stay.stay_start_id") + "\n"
+                foldStays ? EventFolds.stayStart("e") + "\n" + EventFolds.arrivedViaStay("e", "stay.stay_start_id") + "\n"
                         + EventFolds.stayEnd("e")
                         : "",
                 foldStays ? "" : "where " + SCOPE);

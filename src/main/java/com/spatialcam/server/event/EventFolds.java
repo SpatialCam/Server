@@ -157,23 +157,25 @@ public final class EventFolds {
     }
 
     /**
-     * 체류 끝(ENDED)이 물려받는 arrivedVia — {@link #stayStart} 가 고른 STARTED 하나({@code startId}, 피드 문장에서는
-     * {@code stay.stay_start_id})로 접힌 SETTLED 중 판정이 가장 늦은 것, 열 via_id·via_time. 한 episode 에 STARTED 가 여럿이어도
-     * 시작 카드(stayStart)와 도착이 같은 STARTED 에서 온다(검토 N1). startId 가 null(ENDED 가 아니거나 STARTED 없음)이면 비어 있다.
-     * ENDED 는 {@link #started} 가 거짓이라 {@link #arrivedVia} 쪽이 항상 비어 있다 — 둘은 겹치지 않는다.
+     * 체류 끝(ENDED) e 가 물려받는 arrivedVia — 같은 체류의 STARTED 들로 접힌 SETTLED 중 하나, 열 via_id·via_time.
+     * {@link #stayStart} 가 고른 STARTED({@code startId}, 피드 문장에서는 {@code stay.stay_start_id})로 접힌 것을 먼저, 그 안에서
+     * 판정이 가장 늦은 것: 한 episode 에 STARTED 가 여럿이면 시작 카드와 도착이 같은 STARTED 에서 온다(검토 N1). 그 STARTED 에 SETTLED 가
+     * 없으면 다른 STARTED 의 것을 쓴다 — 그 SETTLED 는 접힌 STARTED 로 접혀 숨으므로 여기서마저 빠지면 피드 어디에도 없다(d017a9a 검토 n1).
+     * e 가 ENDED 가 아니면 비어 있다. ENDED 는 {@link #started} 가 거짓이라 {@link #arrivedVia} 쪽이 항상 비어 있다 — 둘은 겹치지 않는다.
      *
      * <p>{@link #pair} 의 ±2분은 STARTED 쪽 열에 걸려 있어 SETTLED 를 찾을 때 색인 조건이 못 된다 — 같은 창을 SETTLED 쪽 열로 한 번
      * 더 써서(결과는 같다) events_camera_time_idx 범위 조회로 만든다(없으면 ENDED 마다 카메라의 모든 이벤트를 읽는다, 12-08 VM EXPLAIN).
      */
-    static String arrivedViaStay(String startId) {
+    static String arrivedViaStay(String e, String startId) {
         return """
                 left join lateral (select v.event_id as via_id, v.wall_time as via_time
                                    from events st join events v on %1$s
                                     and v.wall_time between st.wall_time - interval '2 minutes'
                                                         and st.wall_time + interval '2 minutes'
-                                   where st.event_id = %2$s
-                                   order by %3$s desc, v.event_id desc limit 1) arrived_stay on true"""
-                .formatted(pair("v", "st"), startId, judgedMs("v"));
+                                   where %2$s
+                                   order by (st.event_id = %3$s) desc, %4$s desc, v.event_id desc
+                                   limit 1) arrived_stay on true"""
+                .formatted(pair("v", "st"), stayPair("st", e), startId, judgedMs("v"));
     }
 
     /** e 가 접힌 STARTED 면 그것을 접은 ENDED 중 가장 이른 것(foldedInto) — 열 end_id. */
