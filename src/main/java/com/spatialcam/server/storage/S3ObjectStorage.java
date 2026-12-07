@@ -127,12 +127,27 @@ public class S3ObjectStorage implements ObjectStorage {
         }
     }
 
-    /** 접두어 목록을 페이지로 받아 하나씩 지운다(조각 run 하나 — 수십~수백 개). */
+    /**
+     * 접두어 목록을 페이지(최대 1000개)로 받아 페이지마다 DeleteObjects 한 번으로 지운다(조각 run 하나 — 수십~수백 개면 목록 1번 +
+     * 삭제 1번). 예전처럼 하나씩 지우면 호출 수가 오브젝트 수만큼이라, 부르는 쪽(StoragePurger)이 잠금을 잡고 있는 시간이 길어진다.
+     * 일부 key 만 실패해도 실패로 올린다 — 부르는 쪽이 다시 시도한다(이미 지워진 key 는 다시 지워도 같다).
+     */
     @Override
     public void deletePrefix(String prefix) {
         try {
-            s3.listObjectsV2Paginator(b -> b.bucket(props.bucket()).prefix(prefix)).contents()
-                    .forEach(o -> s3.deleteObject(b -> b.bucket(props.bucket()).key(o.key())));
+            for (var page : s3.listObjectsV2Paginator(b -> b.bucket(props.bucket()).prefix(prefix))) {
+                java.util.List<software.amazon.awssdk.services.s3.model.ObjectIdentifier> ids = page.contents().stream()
+                        .map(o -> software.amazon.awssdk.services.s3.model.ObjectIdentifier.builder().key(o.key()).build())
+                        .toList();
+                if (ids.isEmpty()) {
+                    continue;
+                }
+                var res = s3.deleteObjects(b -> b.bucket(props.bucket()).delete(d -> d.objects(ids).quiet(true)));
+                if (res.hasErrors() && !res.errors().isEmpty()) {
+                    throw new ObjectStorageException("prefix delete failed for " + res.errors().size() + " object(s): "
+                            + res.errors().get(0).code(), null);
+                }
+            }
         } catch (NoSuchBucketException e) {
             // 지울 대상이 있을 수 없다
         } catch (SdkException e) {

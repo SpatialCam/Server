@@ -195,8 +195,8 @@ class SegmentGcTests {
         storage.put(key(run, 7, ".ts"), new byte[] {1}, "video/mp2t");   // 행 없음 — 지난번에 지우지 못한 고아
         String lock = com.spatialcam.server.clip.SegmentStore.lockKey(camera, run);
         tx.executeWithoutResult(status -> {
-            deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.SEGMENT, key(run, 0, ".ts"), false, lock);
-            deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.SEGMENT, key(run, 7, ".ts"), false, lock);
+            deletions.enqueueSegment(camera, run, key(run, 0, ".ts"), lock);
+            deletions.enqueueSegment(camera, run, key(run, 7, ".ts"), lock);
         });
 
         gc.sweep();
@@ -238,6 +238,49 @@ class SegmentGcTests {
         assertThat(indexes(lonely)).isEmpty();
         assertThat(storage.read(key(lonely, 0, ".ts"))).isEmpty();
         assertThat(pendingDeletions()).isZero();
+    }
+
+    /** 실제 S3 의 접두어 삭제 + 되살아난 run: 접두어를 적은 뒤 그 run 에 조각이 다시 생겼으면 아무것도 지우지 않는다. 없으면 통째로. */
+    @Test
+    void runPrefixIsDeletedOnlyWhileTheRunHasNoRows() {
+        long t = base.toEpochMilli();
+        String revived = process + "-r1";
+        String empty = process + "-r2";
+        for (String run : List.of(revived, empty)) {
+            storage.put(key(run, 0, ".ts"), new byte[] {1}, "video/mp2t");
+            storage.put(key(run, 1, ".m4s"), new byte[] {1}, "video/mp4");
+            String prefix = "segments/" + camera + "/" + run + "/";
+            tx.executeWithoutResult(status -> deletions.enqueueRun(camera, run, prefix,
+                    com.spatialcam.server.clip.SegmentStore.lockKey(camera, run)));
+        }
+        segment(camera, revived, 0, t, t + 10_000, 1, List.of());   // 재전송으로 조각 0 이 다시 왔다
+
+        purger.purge();
+
+        assertThat(storage.read(key(revived, 0, ".ts"))).isPresent();
+        assertThat(storage.read(key(revived, 1, ".m4s"))).isPresent();   // 접두어 삭제 자체를 하지 않는다
+        assertThat(storage.read(key(empty, 0, ".ts"))).isEmpty();
+        assertThat(storage.read(key(empty, 1, ".m4s"))).isEmpty();
+        assertThat(pendingDeletions()).isZero();
+    }
+
+    /** tick 과 같은 경로: sweep 의 커밋 뒤 purger 가 스스로 깨어나 지운다(시험이 purge() 를 부르지 않는다). */
+    @Test
+    void committedSweepWakesThePurger() throws InterruptedException {
+        long t = base.toEpochMilli();
+        String lonely = process + "-r2";
+        segment(camera, lonely, 0, t, t + 10_000, 2, List.of(process + "-ep9"));
+        storage.put(key(lonely, 0, ".ts"), new byte[] {1}, "video/mp2t");
+        jdbc.sql("update recording_segments set received_at = now() - interval '25 hours' where run_id = ?")
+                .param(lonely).update();
+
+        assertThat(gc.sweepRun(camera, lonely, Instant.now().minus(24, ChronoUnit.HOURS))).isEqualTo(1);
+
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+        while (storage.read(key(lonely, 0, ".ts")).isPresent() && System.nanoTime() < deadline) {
+            Thread.sleep(100);
+        }
+        assertThat(storage.read(key(lonely, 0, ".ts"))).isEmpty();
     }
 
     /** 이 시험 카메라의 조각 삭제 대기 수(다른 시험이 남긴 행과 섞이지 않게 카메라 접두어로). */

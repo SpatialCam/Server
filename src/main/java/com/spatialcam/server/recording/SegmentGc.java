@@ -211,12 +211,14 @@ public class SegmentGc {
             }
             EXTENSIONS.forEach(ext -> keys.add(prefix + i + ext));   // 재전송으로 확장자가 바뀐 옛 오브젝트
         }
-        keys.forEach(key -> deletions.enqueue(StorageDeletions.Kind.SEGMENT, key, false, lock));
         boolean runEmpty = jdbc.sql("select not exists (select 1 from recording_segments where camera_id = :camera and run_id = :run)")
                 .param("camera", camera).param("run", run).query(Boolean.class).single();
         if (runEmpty) {
-            deletions.enqueue(StorageDeletions.Kind.SEGMENT, prefix, true, lock);   // run 전체 — 먼저 처리되고 위 key 들도 같이 끝낸다
+            // run 전체(확장자가 바뀐 옛 오브젝트까지). key 들보다 먼저 적는다 → 먼저 처리되고, 그때 아래 key 할 일도 같이 끝난다
+            deletions.enqueueRun(camera, run, prefix, lock);
         }
+        // run 이 비어도 key 별로 적어 둔다: 접두어를 처리하기 전에 재전송으로 run 이 되살아나면 접두어는 버려지고 key 별로 확인된다
+        keys.forEach(key -> deletions.enqueueSegment(camera, run, key, lock));
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
