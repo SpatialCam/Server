@@ -20,6 +20,7 @@ import com.spatialcam.edge.event.v1.EventType;
 import com.spatialcam.server.clip.ClipStore;
 import com.spatialcam.server.common.ConflictException;
 import com.spatialcam.server.common.NotFoundException;
+import com.spatialcam.server.profile.DetectionRemoval;
 import com.spatialcam.server.storage.StorageDeletions;
 import com.spatialcam.server.storage.StoragePurger;
 
@@ -36,7 +37,8 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>체류(LOITERING) 이벤트: 같은 카메라·같은 episode_id 의 이벤트 전부(시작·종료)와, 그 체류의 시작 카드로 접혀 있던 도착
  *       (Transit SETTLED — 다른 체류 카드로도 접힐 수 있으면 남긴다). 체류를 반만 지우면 남은 쪽이 영상 구간을 잃는다.</li>
  *   <li>그 밖(쓰러짐·이동): 그 이벤트 하나.</li>
- *   <li>처음 보는 사람 감지(UNKNOWN_DETECTED)는 아직 지울 수 없다(409) — 얼굴 사진·프로필과 얽혀 있어 따로 넣는다.</li>
+ *   <li>처음 보는 사람 감지(UNKNOWN_DETECTED): 그 이벤트 하나 + 그 감지의 얼굴 사진. 후보·프로필 쪽 처리는
+ *       {@link DetectionRemoval}(후보 목록에서 빠짐, 대표 사진이었으면 다른 사진으로).</li>
  * </ul>
  *
  * <h2>다른 이벤트의 영상은 지우지 않는다</h2>
@@ -84,6 +86,7 @@ public class EventDeletionService {
     private final StorageDeletions deletions;
     private final StoragePurger purger;
     private final ApplicationEventPublisher events;
+    private final DetectionRemoval detections;
 
     private record Target(String cameraId, int type, String episodeId) {
     }
@@ -91,7 +94,7 @@ public class EventDeletionService {
     /**
      * @return 이번에 지워진 이벤트 id(이미 지워져 있었으면 빈 목록 — 멱등)
      * @throws NotFoundException 없는 이벤트이거나 내 카메라의 것이 아니다(구분하지 않는다)
-     * @throws ConflictException 아직 지울 수 없는 종류
+     * @throws ConflictException 지우는 사이 그 감지가 다른 사람에 합쳐졌다(다시 시도)
      */
     public List<String> delete(long ownerId, String eventId) {
         List<String> deleted = tx.execute(status -> deleteOwned(ownerId, eventId));
@@ -120,9 +123,6 @@ public class EventDeletionService {
                 throw new NotFoundException("event not found");
             }
             return List.of();
-        }
-        if (t.type() == UNKNOWN_DETECTED) {
-            throw new ConflictException("events of this kind cannot be deleted yet");
         }
         lockCamera(t.cameraId());
         // 잠금 뒤에 대상을 읽는다 — 같은 체류를 지우는 다른 요청이 먼저 끝냈으면 비어 있다
@@ -156,6 +156,7 @@ public class EventDeletionService {
     /** 카메라 잠금을 쥔 채 부른다. */
     private List<String> remove(String cameraId, Set<String> ids, Long deletedBy) {
         Set<String> reps = lockClipsOf(cameraId, ids);
+        detections.forget(cameraId, ids);   // 감지(UNKNOWN_DETECTED)의 사진·후보 자격 — 프로필 → unknowns 행 잠금
         // 지운 기록. episode_id 는 빈 문자열로 적지 않는다(nullif) — '' 로 적으면 episode 없는 모든 체류 이벤트가 막힌다.
         // 이미 기록이 있던 id(재전송이 삭제와 겹쳐 다시 들어온 것)는 벡터 정리를 다시 하게 vectors_purged_at 을 비운다.
         // 그때 episode_id 는 <바꾸지 않는다>: 다시 들어온 행의 값은 기기가 보낸 것이다(클래스 설명 "보정이 지울 수 있는 범위").
@@ -267,7 +268,8 @@ public class EventDeletionService {
 
     /**
      * 지운 기록이 있는데 남아 있는 것을 지운다: (1) 이벤트 — 같은 id 의 재전송, 지운 체류의 이벤트 (2) 대표가 지워졌는데 남은 클립
-     * 행·대표 프레임, 지운 이벤트의 연결 행(메타보다 먼저 온 클립, 잠금 없이 생긴 기록). 평소에는 두 조회 모두 비어 있다.
+     * 행·대표 프레임, 지운 이벤트의 연결 행(메타보다 먼저 온 클립, 잠금 없이 생긴 기록) (3) 삭제 뒤에 들어온 감지 행
+     * ({@link DetectionRemoval#sweep}). 평소에는 세 조회 모두 비어 있다.
      *
      * @return 이번에 지운 이벤트 수
      */
@@ -276,6 +278,7 @@ public class EventDeletionService {
         Map<String, Set<String>> strayClips = byCamera(STRAY_CLIPS);
         Set<String> cameras = new TreeSet<>(strayEvents.keySet());
         cameras.addAll(strayClips.keySet());
+        cameras.addAll(detections.camerasToSweep());
         int removed = 0;
         for (String camera : cameras) {
             try {
@@ -305,17 +308,20 @@ public class EventDeletionService {
             cleanClips(camera, reps);
             kickPurgerAfterCommit();
         }
+        if (detections.sweep(camera) > 0) {   // 삭제 뒤에 들어온 감지 행
+            events.publishEvent(new EventsDeleted(camera, List.of()));   // 사진 정리를 깨운다(화면에 알릴 id 는 없다)
+        }
         return n;
     }
 
     /**
-     * 지운 기록에 걸리는데 남아 있는 이벤트(감지는 아직 삭제 대상이 아니다). 두 조건을 OR 로 한 조인에 넣지 않고 UNION 으로 나눈다 —
+     * 지운 기록에 걸리는데 남아 있는 이벤트. 두 조건을 OR 로 한 조인에 넣지 않고 UNION 으로 나눈다 —
      * 각각 인덱스를 탈 수 있게(기록의 키 / deleted_events_episode_idx). %s = 카메라 조건(양쪽에 같은 것).
      */
     private static final String STRAY_EVENTS = """
             select e.camera_id, e.event_id from events e
             join deleted_events d on d.camera_id = e.camera_id and d.event_id = e.event_id
-            where e.type <> 4 %1$s
+            where true %1$s
             union
             select e.camera_id, e.event_id from events e
             join deleted_events d on d.camera_id = e.camera_id and d.episode_id = e.payload ->> 'episode_id'

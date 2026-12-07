@@ -1,6 +1,7 @@
 package com.spatialcam.server.event;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -90,6 +91,9 @@ class EventDeletionTests {
     EventDeletionService deletion;
 
     @Autowired
+    com.spatialcam.server.profile.ProfileService people;
+
+    @Autowired
     SegmentGc gc;
 
     @Autowired
@@ -144,17 +148,14 @@ class EventDeletionTests {
     @Test
     void unknownIdsOtherAccountsLongIdsAndDetectionsAreRefused() {
         String fall = save(process + "-0", FALL, 4, t, null);
-        String detection = save(process + "-1", UNKNOWN, 5, t, null);
         String mallory = signUp("u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
 
         assertThat(delete(alice, process + "-999")).isEqualTo(404);
         assertThat(delete(mallory, fall)).isEqualTo(404);          // 남의 것 — 없는 것과 같은 답
         assertThat(delete(null, fall)).isEqualTo(401);
         assertThat(delete(alice, "x".repeat(200))).isEqualTo(400);
-        assertThat(delete(alice, detection)).isEqualTo(409);       // 감지는 아직 지울 수 없다
 
         assertThat(status(alice, "/api/events/" + fall)).isEqualTo(200);
-        assertThat(count("select count(*) from events where event_id = ?", detection)).isEqualTo(1);
         assertThat(count("select count(*) from deleted_events where camera_id = ?", camera)).isZero();
         // 지운 뒤에도 남의 계정에는 404(지운 기록의 존재를 흘리지 않는다)
         assertThat(delete(alice, fall)).isEqualTo(204);
@@ -570,6 +571,134 @@ class EventDeletionTests {
         assertThat(segmentIndexes(run)).containsExactly(1, 2, 3, 4);
         assertThat(segmentIndexes(gap)).containsExactly(0);
         assertThat(gc.sweepDeleted(camera)).isZero();
+    }
+
+    // ───────────────────────── 처음 보는 사람 감지 ─────────────────────────
+
+    /**
+     * 이름 없는 후보의 감지를 지우면: 이벤트·얼굴 사진·Re-ID 벡터가 지워지고 후보 목록에서 빠지며 등록 대상이 될 수 없다. 감지 행의
+     * 뼈대(카메라·로컬 id·시각)는 남는다 — 다른 이벤트의 이름 풀이가 그 행을 본다.
+     */
+    @Test
+    void deletingAnUnnamedDetectionRemovesTheCandidateItsPhotoAndItsVector() throws Exception {
+        long owner = ownerId();
+        String gone = detection(process + "-0", "unknown-1", t);
+        String kept = detection(process + "-1", "unknown-2", t + 1000);
+        assertThat(candidateIds(owner)).contains(gone, kept);
+
+        assertThat(delete(alice, gone)).isEqualTo(204);
+
+        assertThat(status(alice, "/api/events/" + gone)).isEqualTo(404);
+        assertThat(candidateIds(owner)).contains(kept).doesNotContain(gone);
+        assertThat(jdbc.sql("select local_id || '|' || snapshot_status || '|' || (embedding is null) from unknowns where event_id = ?")
+                .param(gone).query(String.class).single()).isEqualTo("unknown-1|deleted|true");
+        awaitNoObject("snapshots/" + gone + ".jpg");               // 삭제가 사진 정리를 깨운다
+        assertThat(storage.read("snapshots/" + kept + ".jpg")).isPresent();
+        assertThatThrownBy(() -> people.register(owner, "누군가", List.of(gone)))
+                .isInstanceOf(com.spatialcam.server.common.NotFoundException.class);
+        assertThat(delete(alice, gone)).isEqualTo(204);
+        assertThat(events.saveIfAbsent(event(gone, UNKNOWN, 5, t, null))).as("a resend is not stored").isFalse();
+    }
+
+    /**
+     * 사람에 합쳐진 감지를 지우면: 그 사진만 지워진다. 사람·대표 벡터·version 은 그대로이고, 그 사진이 대표 사진(고른 것)이었으면
+     * 남은 사진으로 바뀐다. 남은 사진이 없으면 대표 사진이 없어진다.
+     */
+    @Test
+    void deletingADetectionOfANamedPersonMovesTheirPhotoAndKeepsThePerson() throws Exception {
+        long owner = ownerId();
+        String first = detection(process + "-0", "unknown-1", t);
+        String second = detection(process + "-1", "unknown-2", t + 1000);
+        String person = people.register(owner, "어머니", List.of(first, second)).profileId();
+        people.pinSnapshot(owner, person, first, new com.spatialcam.server.profile.SnapshotCrop(0.1, 0.1, 0.5, 0.5));
+        String before = profileState(person);
+        assertThat(photoOf(person)).isEqualTo("snapshots/" + first + ".jpg|" + first + "|true");
+
+        assertThat(delete(alice, first)).isEqualTo(204);
+
+        assertThat(photoOf(person)).as("photo moved, pin and circle cleared")
+                .isEqualTo("snapshots/" + second + ".jpg|null|false");
+        assertThat(profileState(person)).as("name, vector and version untouched").isEqualTo(before);
+        assertThat(jdbc.sql("select profile_id || '|' || snapshot_status || '|' || (embedding is not null) from unknowns where event_id = ?")
+                .param(first).query(String.class).single()).isEqualTo(person + "|deleted|true");
+        var linked = people.listLinked(owner, person);
+        assertThat(linked).filteredOn(l -> l.eventId().equals(first)).singleElement()
+                .satisfies(l -> assertThat(l.snapshotUrl()).isNull());
+        assertThat(linked).filteredOn(l -> l.eventId().equals(second)).singleElement()
+                .satisfies(l -> assertThat(l.representative()).isTrue());
+        assertThatThrownBy(() -> people.pinSnapshot(owner, person, first))
+                .isInstanceOf(com.spatialcam.server.common.ConflictException.class);
+        awaitNoObject("snapshots/" + first + ".jpg");
+        assertThat(storage.read("snapshots/" + second + ".jpg")).isPresent();
+
+        assertThat(delete(alice, second)).isEqualTo(204);
+        assertThat(photoOf(person)).isEqualTo("null|null|false");
+        assertThat(profileState(person)).isEqualTo(before);
+        assertThat(people.list(owner)).extracting(r -> r.profileId()).contains(person);
+    }
+
+    /** 삭제가 끝난 뒤에 감지 행이 들어온 경우(수신과 겹침): 이벤트 없는 후보로 남지 않게 보정이 같은 처리를 한다. */
+    @Test
+    void aDetectionRowWrittenAfterTheDeletionIsCleanedByTheSweep() {
+        long owner = ownerId();
+        String id = save(process + "-0", UNKNOWN, 5, t, null);
+        assertThat(delete(alice, id)).isEqualTo(204);
+        unknownRow(id, "unknown-1", t, "pending");
+        assertThat(candidateIds(owner)).contains(id);
+
+        deletion.sweep();
+
+        assertThat(candidateIds(owner)).doesNotContain(id);
+        assertThat(jdbc.sql("select snapshot_status from unknowns where event_id = ?").param(id).query(String.class).single())
+                .isEqualTo("deleted");
+    }
+
+    private long ownerId() {
+        return jdbc.sql("select id from users where username = ?").param(aliceName).query(Long.class).single();
+    }
+
+    /** 감지 이벤트 + 감지 행(사진 올라감, Re-ID 벡터 있음) + 사진 오브젝트. */
+    private String detection(String id, String localId, long atMs) {
+        save(id, UNKNOWN, 5, atMs, null);
+        unknownRow(id, localId, atMs, "stored");
+        storage.put("snapshots/" + id + ".jpg", FRAME, "image/jpeg");
+        return id;
+    }
+
+    private void unknownRow(String id, String localId, long atMs, String status) {
+        jdbc.sql("""
+                        insert into unknowns (event_id, camera_id, local_id, detected_at, embedding, snapshot_status, snapshot_key)
+                        values (:id, :camera, :local, :at,
+                                (select array_agg((case when i = 1 then 1 else 0 end)::real order by i) from generate_series(1, 512) i),
+                                :status, case when :status = 'stored' then 'snapshots/' || :id || '.jpg' end)
+                        """).param("id", id).param("camera", camera).param("local", localId)
+                .param("at", java.time.OffsetDateTime.ofInstant(Instant.ofEpochMilli(atMs), java.time.ZoneOffset.UTC))
+                .param("status", status).update();
+    }
+
+    private List<String> candidateIds(long owner) {
+        return people.listCandidates(owner, 200).stream().map(c -> c.eventId()).toList();
+    }
+
+    /** 대표 사진: 키 | 고른 감지 | 원형 영역 있음. */
+    private String photoOf(String profileId) {
+        return jdbc.sql("select snapshot_key || '|' || coalesce(snapshot_event_id, 'null') || '|' || (snapshot_crop_x is not null) "
+                        + "from (select coalesce(snapshot_key, 'null') as snapshot_key, snapshot_event_id, snapshot_crop_x "
+                        + "from profiles where profile_id = ?) p").param(profileId).query(String.class).single();
+    }
+
+    private String profileState(String profileId) {
+        return jdbc.sql("select name || '|' || version || '|' || deleted || '|' || md5(embedding::text) || '|' "
+                + "|| coalesce(rebuild_version::text, '-') from profiles where profile_id = ?")
+                .param(profileId).query(String.class).single();
+    }
+
+    private void awaitNoObject(String key) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (storage.read(key).isPresent() && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+        }
+        assertThat(storage.read(key)).as("object %s", key).isEmpty();
     }
 
     // ───────────────────────── 삭제와 겹친 수신 ─────────────────────────

@@ -1,0 +1,131 @@
+package com.spatialcam.server.profile;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+import com.spatialcam.server.common.ConflictException;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * 이벤트 삭제가 "처음 보는 사람 감지"(UnknownDetected)를 지울 때 unknowns·프로필 쪽에서 할 일(사용자 결정 12-07).
+ * 호출자(이벤트 삭제)의 트랜잭션 안에서 돈다. 이벤트 행·클립·검색 벡터는 호출자가 다른 이벤트와 같은 규칙으로 지운다.
+ *
+ * <p><b>unknowns 행은 지우지 않는다</b> — 사진만 지우기로 표시한다({@code snapshot_status = 'deleted'}, 사람 삭제 V12 와 같은 모양).
+ * 그 행의 camera·local_id·감지 시각·profile_id 는 다른 이벤트의 이름 풀이({@link LocalIdResolution}, as-of)의 근거다: 지우면 같은
+ * 로컬 id 의 나중 이벤트가 더 예전 감지의 사람으로 잘못 풀린다.
+ * <ul>
+ *   <li><b>이름 없는 후보</b>(profile_id 없음): Re-ID 벡터도 지운다. 후보 목록에서 빠지고 등록·합치기 대상이 될 수 없다
+ *       ({@link JdbcProfileStore} 의 후보 조회가 거른다).</li>
+ *   <li><b>사람에 합쳐진 감지</b>: 사진만 지운다. 연결(profile_id)과 벡터는 그대로 — 그 사람의 대표 벡터·엣지 동기화·version 을
+ *       바꾸지 않는다. 이벤트 카드 하나를 지웠다고 그 사람을 못 알아보게 되면 안 되고, 그 사람의 얼굴 데이터를 지우는 수단은 사람
+ *       삭제다(그때 {@link DetectionEraser#eraseLinkedTo} 가 이 행의 벡터도 지운다). 그 감지의 사진이 대표 사진이었으면(고른 것이든
+ *       자동이든) 남은 후보의 가장 최근 사진으로 바꾸고 고른 표시·원형 영역을 푼다 — 지워질 사진을 가리키는 프로필이 남지 않게.</li>
+ * </ul>
+ * 사진 오브젝트는 여기서 지우지 않는다. 커밋 뒤 {@link DetectionEraser} 가 지운다('deleted' 인데 snapshot_key 가 남은 행 —
+ * 사람 삭제와 같은 길, 실패하면 그 주기 sweep 이 다시). 업로드와 겹치면 올리던 쪽이 'deleted' 를 보고 방금 올린 사진을 지운다
+ * (SnapshotMaterializer).
+ *
+ * <p>잠금 순서: 프로필 행 → unknowns 행(event_id 순). 프로필 변경(합치기·빼기·대표 사진·삭제)과 같은 순서다. 잠그는 사이 그 감지가
+ * 다른 사람에 합쳐졌으면 {@link ConflictException}(다시 시도) — 잠그지 않은 프로필의 대표 사진을 건드리지 않는다.
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class DetectionRemoval {
+
+    private final JdbcClient jdbc;
+    private final ProfileStore store;
+    private final ApplicationEventPublisher events;
+
+    /** 그 이벤트들 중 감지(unknowns 행이 있는 것)의 사진·후보 자격을 지운다. 감지가 없으면 아무 일도 하지 않는다. */
+    public void forget(String cameraId, Collection<String> eventIds) {
+        if (eventIds.isEmpty()) {
+            return;
+        }
+        Set<String> profiles = new TreeSet<>(jdbc.sql("""
+                        select distinct profile_id from unknowns
+                        where camera_id = :camera and event_id in (:ids) and profile_id is not null
+                        """)
+                .param("camera", cameraId).param("ids", eventIds).query(String.class).list());
+        if (!profiles.isEmpty()) {
+            jdbc.sql("select profile_id from profiles where profile_id in (:ids) order by profile_id for update")
+                    .param("ids", profiles).query(String.class).list();
+        }
+        List<String> linkedNow = jdbc.sql("""
+                        select coalesce(profile_id, '') from unknowns
+                        where camera_id = :camera and event_id in (:ids) order by event_id for update
+                        """)
+                .param("camera", cameraId).param("ids", eventIds).query(String.class).list();
+        if (linkedNow.isEmpty()) {
+            return;
+        }
+        if (linkedNow.stream().anyMatch(p -> !p.isEmpty() && !profiles.contains(p))) {
+            throw new ConflictException("candidate changed concurrently, retry");
+        }
+        int marked = jdbc.sql("""
+                        update unknowns set snapshot_status = 'deleted',
+                               embedding = case when profile_id is null then null else embedding end,
+                               snapshot_key = coalesce(snapshot_key, 'snapshots/' || event_id || '.jpg')
+                        where camera_id = :camera and event_id in (:ids)
+                        """)
+                .param("camera", cameraId).param("ids", eventIds).update();
+        for (String profileId : profiles) {
+            store.findProfile(profileId).ifPresent(p -> repoint(p, cameraId));
+        }
+        log.info("camera {}: {} detection(s) removed with their events", cameraId, marked);
+    }
+
+    /** 대표 사진이 방금 지운 감지의 것이면 남은 사진으로 바꾼다(ProfileService.snapshotOf 와 같은 규칙: 고른 것이 남아 있으면 유지). */
+    private void repoint(Profile p, String cameraId) {
+        List<UnknownCandidate> linked = store.linkedCandidates(p.profileId());   // 지운 감지의 사진 키는 null 로 읽힌다
+        String pin = p.snapshotEventId();
+        String key = null;
+        if (pin != null) {
+            key = linked.stream().filter(u -> u.eventId().equals(pin)).map(UnknownCandidate::snapshotKey)
+                    .filter(Objects::nonNull).findFirst().orElse(null);
+        }
+        String keptPin = key == null ? null : pin;
+        if (key == null) {
+            key = linked.stream().filter(u -> u.snapshotKey() != null)
+                    .max((a, b) -> a.detectedAt().compareTo(b.detectedAt())).map(UnknownCandidate::snapshotKey).orElse(null);
+        }
+        if (Objects.equals(key, p.snapshotKey()) && Objects.equals(keptPin, p.snapshotEventId())) {
+            return;
+        }
+        store.updateSnapshot(p.profileId(), key, keptPin);   // 사진이 바뀌면 원형 영역도 지워진다
+        log.info("profile {} representative photo changed (its detection was deleted)", p.profileId());
+        events.publishEvent(new ProfileChanged(p.profileId(), cameraId, p.version(), ProfileChanged.Kind.SNAPSHOT));
+    }
+
+    /**
+     * 보정: 지운 이벤트의 감지 행이 삭제 뒤에 들어온 경우(수신이 이벤트를 저장한 뒤 감지 행을 쓰기 전에 삭제가 끝남) — 이벤트는 없는데
+     * 후보로 남는다. 같은 처리를 한다. 호출자가 그 카메라의 삭제 잠금을 쥐고 부른다.
+     */
+    public int sweep(String cameraId) {
+        List<String> late = jdbc.sql(LATE.formatted("u.event_id") + " and u.camera_id = :camera")
+                .param("camera", cameraId).query(String.class).list();
+        forget(cameraId, late);
+        return late.size();
+    }
+
+    /** {@link #sweep} 이 할 일이 있는 카메라. 평소에는 비어 있다. */
+    public List<String> camerasToSweep() {
+        return jdbc.sql(LATE.formatted("distinct u.camera_id")).query(String.class).list();
+    }
+
+    /** 지운 기록이 있고 이벤트 행은 없는데 아직 'deleted' 가 아닌 감지 행. %s = 고를 컬럼. */
+    private static final String LATE = """
+            select %s from unknowns u
+            join deleted_events d on d.camera_id = u.camera_id and d.event_id = u.event_id
+            where u.snapshot_status <> 'deleted'
+              and not exists (select 1 from events e where e.event_id = u.event_id)""";
+}

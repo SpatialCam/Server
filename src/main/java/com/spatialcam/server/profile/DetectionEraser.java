@@ -129,6 +129,16 @@ public class DetectionEraser {
         }
     }
 
+    /** 감지 이벤트를 지웠으면 그 사진도 바로 지운다({@link DetectionRemoval} 이 'deleted' 로 적어 둔 것). 감지가 없었으면 할 일 없음. */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(com.spatialcam.server.event.EventsDeleted e) {
+        try {
+            purger.execute(this::purgeQuietly);
+        } catch (RejectedExecutionException ex) {
+            log.debug("snapshot purge not scheduled (shutting down)");
+        }
+    }
+
     /**
      * 기동 직후 1회(이미 삭제된 프로필의 데이터) + 주기 재시도. 1단계는 감지마다 따로 — 한 감지가 계속 실패해도 나머지는 진행하고
      * (그 감지는 다음 주기에 다시), 2단계(스토리지 삭제)는 1단계 성패와 무관하게 돈다.

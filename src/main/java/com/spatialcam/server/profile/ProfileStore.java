@@ -19,7 +19,7 @@ import java.util.Optional;
  */
 public interface ProfileStore {
 
-    /** 내 카메라의, 아직 이름이 없는 후보, 최근 감지부터. */
+    /** 내 카메라의, 아직 이름이 없는 후보, 최근 감지부터. 이벤트를 지운 감지(사진 'deleted')는 빠진다. */
     List<UnknownCandidate> listUnassignedUnknowns(long ownerId, int limit);
 
     /**

@@ -52,10 +52,11 @@ public class JdbcProfileStore implements ProfileStore {
     @Override
     public List<UnknownCandidate> listUnassignedUnknowns(long ownerId, int limit) {
         return jdbc.sql("""
-                        select event_id, camera_id, local_id, detected_at, snapshot_key,
+                        select event_id, camera_id, local_id, detected_at,
+                               case when snapshot_status = 'deleted' then null else snapshot_key end as snapshot_key,
                                best_score, best_profile_id, profile_id, detached_from
                         from unknowns
-                        where profile_id is null and camera_id in %s
+                        where profile_id is null and snapshot_status <> 'deleted' and camera_id in %s
                         order by detected_at desc
                         limit :limit
                         """.formatted(OWNED_CAMERAS))
@@ -71,11 +72,15 @@ public class JdbcProfileStore implements ProfileStore {
         // 없으면 실행계획(bitmap scan 등)에 따라 잠금 순서가 요청마다 달라질 수 있고, {a,b} 와 {b,a} 를
         // 동시에 등록하면 서로를 기다리는 교착 → Postgres 가 한쪽을 40P01 로 죽여 409 가 아니라 500 이 된다.
         // 소유 조건은 같은 문장의 서브쿼리 — 남의 Unknown 은 잠기지도 않고 결과에서 빠진다(서비스가 404).
+        // 이벤트를 지운 이름 없는 후보(profile_id 없음 + 'deleted', DetectionRemoval)도 없는 것과 같다 — 등록·합치기 대상이 아니다.
+        // 사진 키는 지우기로 한 사진이면 null 로 읽는다(아직 스토리지에 남아 있어도 대표 사진으로 고르거나 링크를 내지 않게).
         return jdbc.sql("""
-                        select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
+                        select event_id, camera_id, local_id, detected_at,
+                               case when snapshot_status = 'deleted' then null else snapshot_key end as snapshot_key, embedding,
                                best_score, best_profile_id, profile_id, detached_from
                         from unknowns
                         where event_id in (:ids) and camera_id in %s
+                          and not (profile_id is null and snapshot_status = 'deleted')
                         order by event_id
                         for update
                         """.formatted(OWNED_CAMERAS))
@@ -140,7 +145,8 @@ public class JdbcProfileStore implements ProfileStore {
     @Override
     public List<UnknownCandidate> unknownsOf(String profileId) {
         return jdbc.sql("""
-                        select event_id, camera_id, local_id, detected_at, snapshot_key, embedding,
+                        select event_id, camera_id, local_id, detected_at,
+                               case when snapshot_status = 'deleted' then null else snapshot_key end as snapshot_key, embedding,
                                best_score, best_profile_id, profile_id, detached_from
                         from unknowns
                         where profile_id = :profile
@@ -242,7 +248,8 @@ public class JdbcProfileStore implements ProfileStore {
     @Override
     public List<UnknownCandidate> linkedCandidates(String profileId) {
         return jdbc.sql("""
-                        select event_id, camera_id, local_id, detected_at, snapshot_key,
+                        select event_id, camera_id, local_id, detected_at,
+                               case when snapshot_status = 'deleted' then null else snapshot_key end as snapshot_key,
                                best_score, best_profile_id, profile_id, detached_from
                         from unknowns
                         where profile_id = :profile
