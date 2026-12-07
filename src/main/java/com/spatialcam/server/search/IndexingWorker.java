@@ -184,6 +184,8 @@ public class IndexingWorker implements SmartLifecycle {
     /** Spring 이 쓰는 생성자 — 생성자가 둘이라 명시해야 한다(없으면 rag.enabled=true 기동이 "No default constructor" 로 실패). */
     /** 한 사이클에 지우는 지운 이벤트의 포인트 수 상한(나머지는 다음 사이클). */
     static final int VECTOR_PURGE_BATCH = 200;
+    /** 포인트 삭제가 이만큼 연속 실패하면 그 사이클의 정리를 멈춘다(Qdrant 장애 — 남은 건마다 timeout 을 치르지 않게). */
+    static final int VECTOR_PURGE_STOP_AFTER = 3;
     private DeletedVectorStore deletedVectors;
 
     /** 없으면(단위 테스트) 지운 이벤트의 벡터 정리를 하지 않는다. */
@@ -394,13 +396,16 @@ public class IndexingWorker implements SmartLifecycle {
 
     /**
      * 지운 이벤트의 Qdrant 포인트를 지운다(V23 deleted_events 의 vectors_purged_at 이 비어 있는 것). 사이클 맨 앞, 할 일을 읽기 전에
-     * 한다. 포인트를 쓰는 것은 이 스레드뿐이므로 순서는 둘 중 하나다:
+     * 한다. 포인트를 쓰는 것은 이 스레드뿐이므로(<b>서버 인스턴스가 하나라는 전제</b> — 여러 인스턴스가 같은 색인에 쓰면 다른
+     * 인스턴스의 쓰기와는 순서가 보장되지 않는다) 순서는 둘 중 하나다:
      * <ul>
      *   <li>삭제가 이 사이클의 할 일 읽기보다 먼저 커밋 — 이벤트 행이 없어 이 사이클은 그 포인트를 쓰지 않는다.</li>
      *   <li>이 사이클이 이벤트를 읽은 뒤 삭제가 커밋 — 이 사이클이 포인트를 쓸 수 있지만, 지운 기록이 "아직" 으로 남아 다음
      *       사이클의 이 단계가 지운다(삭제가 워커를 깨운다).</li>
      * </ul>
-     * 실패(Qdrant·DB 장애)는 기록을 그대로 두고 다음 사이클에 다시 한다 — 인덱싱은 막지 않는다. 포인트 삭제는 멱등이다.
+     * 컬렉션·포인트가 없으면(404) 지울 것이 없는 것이므로 끝난 것으로 적는다. 그 밖의 실패는 기록을 그대로 두고 다음 사이클에 다시
+     * 한다 — 한 건의 실패가 뒤 기록을 막지 않게 계속 진행하되, 연속 {@value #VECTOR_PURGE_STOP_AFTER}건이면 Qdrant 장애로 보고 이번
+     * 사이클은 멈춘다. 인덱싱은 막지 않는다. 포인트 삭제는 멱등이다.
      * 그동안에도 검색 결과에는 나오지 않는다: 검색은 색인에서 찾은 id 를 DB 에 있는 이벤트로 다시 거른다.
      */
     private void purgeDeletedVectors() {
@@ -408,20 +413,38 @@ public class IndexingWorker implements SmartLifecycle {
             return;
         }
         int purged = 0;
+        int failed = 0;
+        int failedInARow = 0;
         try {
-            for (DeletedVectorStore.Deleted d : deletedVectors.pending(VECTOR_PURGE_BATCH)) {
-                qdrant.delete(d.eventId());
+            List<DeletedVectorStore.Deleted> batch = deletedVectors.pending(VECTOR_PURGE_BATCH);
+            for (DeletedVectorStore.Deleted d : batch) {
+                try {
+                    qdrant.delete(d.eventId());
+                } catch (RagDependencyException e) {
+                    if (e.status() == null || e.status() != 404) {
+                        failed++;
+                        if (++failedInARow >= VECTOR_PURGE_STOP_AFTER) {
+                            break;
+                        }
+                        continue;
+                    }
+                    // 404: 컬렉션이 없다 — 그 포인트도 없다
+                }
+                failedInARow = 0;
                 deletedVectors.purged(d);
                 purged++;
             }
-        } catch (RagDependencyException | DataAccessException e) {
-            log.warn("removing vectors of deleted events deferred: {}", e.getClass().getSimpleName());
-        }
-        if (purged > 0) {
-            log.info("removed the vectors of {} deleted event(s)", purged);
             if (purged == VECTOR_PURGE_BATCH) {
                 wake();   // 남은 것 — 이 사이클 뒤에 이어서
             }
+        } catch (DataAccessException e) {
+            log.warn("removing vectors of deleted events deferred: {}", e.getClass().getSimpleName());
+        }
+        if (failed > 0) {
+            log.warn("removing vectors of deleted events: {} deferred to the next cycle (qdrant)", failed);
+        }
+        if (purged > 0) {
+            log.info("removed the vectors of {} deleted event(s)", purged);
         }
     }
 
@@ -429,6 +452,9 @@ public class IndexingWorker implements SmartLifecycle {
 
     /** 한 사이클(동기). 워커 스레드에서만 — 테스트는 executor 없이 직접 부른다. */
     Cycle cycle() {
+        // 지운 이벤트의 벡터 정리는 인덱싱 상태와 무관하게 먼저 한다 — 인덱싱이 꺼졌거나(INDEXING_STOPPED) 임베딩 서비스 장애로
+        // 쉬는 중이어도 지운 것은 지워야 한다(Qdrant 만 있으면 된다)
+        purgeDeletedVectors();
         if (status.state() == RagStatus.State.INDEXING_STOPPED) {
             return Cycle.STOPPED;
         }
@@ -456,7 +482,6 @@ public class IndexingWorker implements SmartLifecycle {
             }
         }
 
-        purgeDeletedVectors();
         lastBatchFull = false;
         ledgerChanges = 0;
         droppedPoints.clear();

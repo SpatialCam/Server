@@ -458,8 +458,8 @@ class SearchApiTests {
                 .contains(kept).doesNotContain(gone);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (qdrantClient.retrieve(gone).isPresent()) {
+            // 워커를 직접 깨우지 않는다 — 삭제가 깨워야 한다(이 테스트의 주기 sweep 은 1 h)
             assertThat(System.nanoTime()).as("vectors of the deleted event were not removed in time").isLessThan(deadline);
-            worker.wake();
             Thread.sleep(50);
         }
         assertThat(qdrantClient.retrieve(kept)).isPresent();

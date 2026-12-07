@@ -1104,6 +1104,53 @@ class IndexingWorkerTests {
                 .query(Boolean.class).single()).isTrue();
     }
 
+    /**
+     * 워커가 이벤트를 읽은 <b>뒤에</b> 삭제가 커밋되면 그 사이클은 포인트를 쓴다(이미 읽었으므로). 지운 기록이 "아직" 이라 다음 사이클이
+     * 지운다.
+     */
+    @Test
+    void aPointWrittenForAnEventDeletedMidCycleIsRemovedByTheNextCycle() {
+        worker.deletedVectors(new DeletedVectorStore(db));
+        String gone = save(fall("unknown-1"));
+        qdrant.beforeWrite = id -> {   // 읽기와 쓰기 사이에 삭제가 커밋된다
+            db.sql("insert into deleted_events (event_id, camera_id) values (?, ?) on conflict do nothing")
+                    .params(gone, CAMERA).update();
+            db.sql("delete from events where event_id = ?").param(gone).update();
+        };
+
+        worker.cycle();
+        qdrant.beforeWrite = null;
+        assertThat(qdrant.retrieve(gone)).as("written by the cycle that had already read the event").isPresent();
+
+        worker.cycle();
+        assertThat(qdrant.retrieve(gone)).isEmpty();
+        assertThat(db.sql("select vectors_purged_at is not null from deleted_events where event_id = ?").param(gone)
+                .query(Boolean.class).single()).isTrue();
+    }
+
+    /**
+     * 정리가 끝난 것으로 적힌 기록은 건드리지 않는다. 삭제 보정이 그 기록을 다시 "아직" 으로 돌리면(삭제와 겹쳐 다시 저장·인덱싱된
+     * 이벤트) 다음 사이클이 다시 지운다. 인덱싱이 꺼진 상태에서도 정리는 한다.
+     */
+    @Test
+    void aRecordResetByTheCorrectionSweepIsPurgedAgainEvenWhileIndexingIsStopped() {
+        worker.deletedVectors(new DeletedVectorStore(db));
+        String again = save(fall("unknown-1"));
+        worker.cycle();
+        assertThat(qdrant.retrieve(again)).isPresent();
+        db.sql("insert into deleted_events (event_id, camera_id, vectors_purged_at) values (?, ?, now())")
+                .params(again, CAMERA).update();
+        db.sql("delete from events where event_id = ?").param(again).update();
+
+        worker.cycle();
+        assertThat(qdrant.retrieve(again)).as("not pending - left alone").isPresent();
+
+        db.sql("update deleted_events set vectors_purged_at = null where event_id = ?").param(again).update();
+        status.stopIndexing("test");
+        assertThat(worker.cycle()).isEqualTo(Cycle.STOPPED);
+        assertThat(qdrant.retrieve(again)).isEmpty();
+    }
+
     @Test
     void firstReadyCreatesTheCollectionAndIndexesTextOnlyForIndexableTypes() {
         String fall = save(fall("unknown-1"));
