@@ -41,8 +41,9 @@ public record SegmentProperties(@DefaultValue("3") double preSec,
         if (runIdle.compareTo(Duration.ofSeconds(10)) < 0 || orphanAfter.compareTo(Duration.ofHours(1)) < 0) {
             throw new IllegalArgumentException("spatialcam.segments.run-idle >= 10s and orphan-after >= 1h");
         }
-        if (leadIn.toMillis() < Math.round(preSec * 1000) + 1000 || leadIn.compareTo(Duration.ofHours(1)) > 0) {
-            throw new IllegalArgumentException("spatialcam.segments.lead-in must be within pre-sec + 1s – 1h: " + leadIn);
+        // 하한 = 창 여유(pre-sec + 1 s) + 15 s: 엣지 기본 설정의 판정·수용 지연(약 5 s)을 넉넉히 덮지 못하는 값은 받지 않는다
+        if (leadIn.toMillis() < Math.round(preSec * 1000) + 16_000 || leadIn.compareTo(Duration.ofHours(1)) > 0) {
+            throw new IllegalArgumentException("spatialcam.segments.lead-in must be within pre-sec + 16s – 1h: " + leadIn);
         }
     }
 

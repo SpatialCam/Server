@@ -160,7 +160,8 @@ public class JdbcProfileStore implements ProfileStore {
     @Override
     public int detachUnknown(String eventId, String profileId) {
         return jdbc.sql("""
-                        update unknowns set profile_id = null, detached_from = :profile
+                        update unknowns set profile_id = null, detached_from = :profile,
+                               embedding = case when snapshot_status = 'deleted' then null else embedding end
                         where event_id = :id and profile_id = :profile
                         """)
                 .param("id", eventId)

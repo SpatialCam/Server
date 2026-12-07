@@ -45,6 +45,8 @@ public interface ProfileStore {
 
     /**
      * 합쳐진 후보 하나를 프로필에서 뺀다(R2): profile_id = null, detached_from = 그 프로필. 이 프로필에 묶여 있을 때만.
+     * 이벤트를 지운 감지('deleted', DetectionRemoval)면 Re-ID 벡터도 지운다 — 빼고 나면 후보 목록에 돌아오지 않는 숨은 행이 되어
+     * 그 벡터를 지울 다른 경로가 없다(사람 삭제는 profile_id 기준).
      * @return 바뀐 행 수 (0 또는 1)
      */
     int detachUnknown(String eventId, String profileId);

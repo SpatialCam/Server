@@ -109,12 +109,14 @@ public class DetectionRemoval {
     /**
      * 보정: 지운 이벤트의 감지 행이 삭제 뒤에 들어온 경우(수신이 이벤트를 저장한 뒤 감지 행을 쓰기 전에 삭제가 끝남) — 이벤트는 없는데
      * 후보로 남는다. 같은 처리를 한다. 호출자가 그 카메라의 삭제 잠금을 쥐고 부른다.
+     *
+     * @return 처리한 감지의 event_id
      */
-    public int sweep(String cameraId) {
+    public List<String> sweep(String cameraId) {
         List<String> late = jdbc.sql(LATE.formatted("u.event_id") + " and u.camera_id = :camera")
                 .param("camera", cameraId).query(String.class).list();
         forget(cameraId, late);
-        return late.size();
+        return late;
     }
 
     /** {@link #sweep} 이 할 일이 있는 카메라. 평소에는 비어 있다. */

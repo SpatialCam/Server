@@ -308,8 +308,10 @@ public class EventDeletionService {
             cleanClips(camera, reps);
             kickPurgerAfterCommit();
         }
-        if (detections.sweep(camera) > 0) {   // 삭제 뒤에 들어온 감지 행
-            events.publishEvent(new EventsDeleted(camera, List.of()));   // 사진 정리를 깨운다(화면에 알릴 id 는 없다)
+        List<String> late = detections.sweep(camera);   // 삭제 뒤에 들어온 감지 행
+        if (!late.isEmpty()) {
+            // 사진 정리를 깨우고, 화면(후보 목록)에서 그 id 를 빼게 한다
+            events.publishEvent(new EventsDeleted(camera, late));
         }
         return n;
     }

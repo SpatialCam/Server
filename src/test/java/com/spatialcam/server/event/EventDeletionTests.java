@@ -585,6 +585,10 @@ class EventDeletionTests {
         String gone = detection(process + "-0", "unknown-1", t);
         String kept = detection(process + "-1", "unknown-2", t + 1000);
         assertThat(candidateIds(owner)).contains(gone, kept);
+        String mallory = signUp("u" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        assertThat(delete(mallory, gone)).as("another account").isEqualTo(404);
+        assertThat(candidateIds(owner)).contains(gone);
+        assertThat(storage.read("snapshots/" + gone + ".jpg")).isPresent();
 
         assertThat(delete(alice, gone)).isEqualTo(204);
 
@@ -598,6 +602,104 @@ class EventDeletionTests {
                 .isInstanceOf(com.spatialcam.server.common.NotFoundException.class);
         assertThat(delete(alice, gone)).isEqualTo(204);
         assertThat(events.saveIfAbsent(event(gone, UNKNOWN, 5, t, null))).as("a resend is not stored").isFalse();
+
+        // 삭제와 겹쳐 다시 들어간 감지 이벤트(저장 문장의 확인을 거치지 않은 행)는 보정이 지운다
+        insertRaw(gone, UNKNOWN, null);
+        assertThat(deletion.sweep()).isEqualTo(1);
+        assertThat(count("select count(*) from events where event_id = ?", gone)).isZero();
+    }
+
+    /**
+     * 감지 행을 남기는 이유: 다른 이벤트의 이름은 "같은 로컬 id 의, 그 시각 이전 최신 감지" 로 푼다. 번호가 다른 사람에게 다시
+     * 쓰인 뒤의 감지를 지워도, 그 뒤 이벤트가 예전 사람의 이름으로 바뀌면 안 된다.
+     */
+    @Test
+    void deletingADetectionDoesNotChangeTheNamesOfOtherEvents() {
+        long owner = ownerId();
+        String early = detection(process + "-0", "unknown-1", t);
+        people.register(owner, "어머니", List.of(early));
+        String reused = detection(process + "-1", "unknown-1", t + 60_000);       // 같은 번호가 다른 사람에게(이름 없음)
+        String between = saveBy(process + "-2", "unknown-1", t + 30_000);
+        String after = saveBy(process + "-3", "unknown-1", t + 90_000);
+        assertThat(body(alice, "/api/events/" + between)).contains("\"personName\":\"어머니\"");
+        assertThat(body(alice, "/api/events/" + after)).contains("\"personName\":null");
+
+        assertThat(delete(alice, reused)).isEqualTo(204);
+
+        assertThat(body(alice, "/api/events/" + between)).contains("\"personName\":\"어머니\"");
+        assertThat(body(alice, "/api/events/" + after)).as("still unnamed - not the earlier person")
+                .contains("\"personName\":null");
+    }
+
+    /** 쓰러짐 이벤트, 주체가 그 로컬 id 의 사람. */
+    private String saveBy(String id, String localId, long atMs) {
+        assertThat(events.saveIfAbsent(new EventRecord(id, camera, FALL, 4, 0, null, null, null, null, localId, false, null,
+                Instant.ofEpochMilli(atMs), new byte[] {1}, List.of(), List.of(), atMs))).isTrue();
+        return id;
+    }
+
+    /**
+     * 사람에 합쳐진 뒤 지운 감지: 대표가 아닌 사진을 지우면 고른 사진·원형 영역은 그대로다. 그 뒤 다른 후보를 합쳐도 지운 사진이
+     * 대표로 돌아오지 않는다. 지운 감지를 그 사람에서 빼면 Re-ID 벡터도 지워지고 후보 목록으로 돌아오지 않는다.
+     */
+    @Test
+    void aDeletedDetectionNeverComesBackAsAPhotoOrACandidate() {
+        long owner = ownerId();
+        String first = detection(process + "-0", "unknown-1", t);
+        String latest = detection(process + "-1", "unknown-2", t + 5000);
+        String person = people.register(owner, "어머니", List.of(first, latest)).profileId();
+        people.pinSnapshot(owner, person, first, new com.spatialcam.server.profile.SnapshotCrop(0.1, 0.1, 0.5, 0.5));
+
+        assertThat(delete(alice, latest)).isEqualTo(204);
+        assertThat(photoOf(person)).as("the chosen photo and its circle stay").isEqualTo("snapshots/" + first + ".jpg|" + first + "|true");
+
+        people.unpinSnapshot(owner, person);
+        String third = save(process + "-2", UNKNOWN, 5, t + 1000, null);
+        unknownRow(third, "unknown-3", t + 1000, "pending");                       // 사진이 아직 없는 후보
+        people.attach(owner, person, List.of(third));
+        assertThat(photoOf(person)).as("the deleted photo (the most recent one) is not picked again")
+                .startsWith("snapshots/" + first + ".jpg|");
+
+        people.detach(owner, person, latest);
+        assertThat(jdbc.sql("select (profile_id is null) || '|' || (embedding is null) from unknowns where event_id = ?")
+                .param(latest).query(String.class).single()).isEqualTo("true|true");
+        assertThat(candidateIds(owner)).doesNotContain(latest);
+    }
+
+    /**
+     * 지우는 사이(프로필을 잠근 뒤, 감지 행을 잠그기 전) 그 감지가 다른 사람에 합쳐지면 409 — 잠그지 않은 프로필의 대표 사진을
+     * 건드리지 않는다. 아무것도 지워지지 않았고, 다시 보내면 지워진다.
+     */
+    @Test
+    void aDetectionMergedIntoAPersonWhileItIsBeingDeletedAnswers409() throws Exception {
+        long owner = ownerId();
+        String member = detection(process + "-0", "unknown-1", t);
+        String person = people.register(owner, "어머니", List.of(member)).profileId();
+        String loose = detection(process + "-1", "unknown-2", t + 1000);
+
+        java.util.concurrent.CompletableFuture<Integer> answer = tx.execute(status -> {
+            jdbc.sql("select 1 from unknowns where event_id = ? for update").param(loose).query(Integer.class).single();
+            java.util.concurrent.CompletableFuture<Integer> request =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> delete(alice, loose));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            // pg_locks 로 본다 — pg_stat_activity 는 트랜잭션 안에서 첫 조회 결과가 고정된다
+            while (jdbc.sql("select count(*) from pg_locks where not granted and locktype in ('transactionid', 'tuple')")
+                    .query(Integer.class).single() == 0) {
+                assertThat(System.nanoTime()).as("the deletion never waited for the detection row").isLessThan(deadline);
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            jdbc.sql("update unknowns set profile_id = ? where event_id = ?").params(person, loose).update();
+            return request;
+        });
+
+        assertThat(answer.get(10, TimeUnit.SECONDS)).isEqualTo(409);
+        assertThat(status(alice, "/api/events/" + loose)).isEqualTo(200);
+        assertThat(count("select count(*) from deleted_events where event_id = ?", loose)).isZero();
+        assertThat(delete(alice, loose)).isEqualTo(204);
     }
 
     /**
@@ -649,8 +751,8 @@ class EventDeletionTests {
         deletion.sweep();
 
         assertThat(candidateIds(owner)).doesNotContain(id);
-        assertThat(jdbc.sql("select snapshot_status from unknowns where event_id = ?").param(id).query(String.class).single())
-                .isEqualTo("deleted");
+        assertThat(jdbc.sql("select snapshot_status || '|' || (embedding is null) from unknowns where event_id = ?")
+                .param(id).query(String.class).single()).isEqualTo("deleted|true");
     }
 
     private long ownerId() {
