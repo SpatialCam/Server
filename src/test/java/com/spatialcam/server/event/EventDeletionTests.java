@@ -59,7 +59,13 @@ import com.spatialcam.server.storage.StoragePurger;
 })
 @Import({TestcontainersConfiguration.class, S3TestcontainersConfiguration.class})
 @SuppressWarnings("unchecked")
+@org.springframework.test.context.event.RecordApplicationEvents
 class EventDeletionTests {
+
+    /** 이 테스트 스레드에서 발행된 이벤트(보정 sweep 을 직접 부를 때의 profile.changed 종류 확인용). */
+    @Autowired
+    org.springframework.test.context.event.ApplicationEvents published;
+
 
     static final String PASSWORD = "quiet-fold-river";
     static final int LOITERING = EventType.EVENT_TYPE_LOITERING.getNumber();
@@ -827,6 +833,113 @@ class EventDeletionTests {
         assertThat(candidateIds(owner)).doesNotContain(id);
         assertThat(jdbc.sql("select snapshot_status || '|' || (embedding is null) from unknowns where event_id = ?")
                 .param(id).query(String.class).single()).isEqualTo("deleted|true");
+    }
+
+    /**
+     * 검토 12-07: 마지막 감지를 지워 저장된 벡터만 남은 사람에게 새 감지를 합치면, 엣지가 그 사람을 새 벡터로 다시 만들어야 한다 —
+     * 안 그러면 엣지는 이름만 갱신하고 지운 감지에서 온 벡터를 계속 쓴다. 평소의 합치기는 다시 만들지 않는다.
+     */
+    @Test
+    void mergingIntoAPersonLeftWithoutAnyDetectionVectorRebuildsThemOnTheEdge() {
+        long owner = ownerId();
+        String only = detection(process + "-0", "unknown-1", t, 1);
+        String person = people.register(owner, "어머니", List.of(only)).profileId();
+        assertThat(delete(alice, only)).isEqualTo(204);
+        assertThat(vectorAxes(person)).as("kept: nothing left to compute from").isEqualTo("1");
+        long kept = versionOf(person);
+        assertThat(rebuildOf(person)).isEqualTo("-");
+
+        String fresh = detection(process + "-1", "unknown-2", t + 1000, 2);
+        people.attach(owner, person, List.of(fresh));
+
+        assertThat(vectorAxes(person)).isEqualTo("2");
+        assertThat(rebuildOf(person)).isEqualTo(String.valueOf(versionOf(person)));
+        assertThat(sync.changes(camera, kept, 100).changes())
+                .extracting(c -> (c.deleted() ? "remove " : "upsert ") + (c.rebuildVersion() > 0))
+                .containsExactly("remove true", "upsert true");
+        // 평소의 합치기(벡터를 가진 감지가 이미 있음)는 다시 만들지 않는다
+        String rebuilt = rebuildOf(person);
+        people.attach(owner, person, List.of(detection(process + "-2", "unknown-3", t + 2000, 3)));
+        assertThat(rebuildOf(person)).isEqualTo(rebuilt);
+        // 지운 감지는 "남은 후보" 로 세지 않는다
+        people.detach(owner, person, fresh);
+        assertThatThrownBy(() -> people.detach(owner, person, process + "-2"))
+                .isInstanceOf(com.spatialcam.server.common.ConflictException.class);
+    }
+
+    /**
+     * 벡터가 없던 감지를 지우면 그 사람의 대표 벡터에 보탠 것이 없으므로 다시 만들지 않는다(사진만 옮긴다). 반대로 벡터를 가진
+     * 감지를 지웠는데 남은 감지에 벡터가 없으면 저장된 대표 벡터를 유지한다(예외 — 마지막 감지가 아니어도).
+     */
+    @Test
+    void aDetectionWithoutAVectorChangesNothingAndNoVectorLeftKeepsTheStoredOne() {
+        long owner = ownerId();
+        String withVector = detection(process + "-0", "unknown-1", t, 1);
+        String bare = detection(process + "-1", "unknown-2", t + 1000, 2);
+        String bare2 = detection(process + "-2", "unknown-3", t + 2000, 3);
+        jdbc.sql("update unknowns set embedding = null where event_id in (?, ?)").params(bare, bare2).update();
+        String person = people.register(owner, "어머니", List.of(withVector, bare, bare2)).profileId();
+        assertThat(photoOf(person)).startsWith("snapshots/" + bare2 + ".jpg|");
+        String state = profileState(person);
+
+        assertThat(delete(alice, bare2)).isEqualTo(204);
+        assertThat(profileState(person)).as("no vector contributed: version and rebuild marker untouched").isEqualTo(state);
+        assertThat(photoOf(person)).startsWith("snapshots/" + bare + ".jpg|");
+
+        assertThat(delete(alice, withVector)).isEqualTo(204);
+        assertThat(profileState(person)).as("the remaining detection has no vector: stored vector kept").isEqualTo(state);
+        assertThat(vectorAxes(person)).isEqualTo("1");
+        assertThat(count("select count(*) from unknowns where profile_id = ? and embedding is not null", person)).isZero();
+    }
+
+    /**
+     * 보정이 한 번에 여러 감지를 처리할 때: 같은 사람의 감지 둘은 한 번만 다시 만들고(둘 다 빠진 평균), 다른 사람은 따로, 마지막
+     * 감지를 잃은 사람은 벡터를 유지한다. 이벤트 없이 감지 행만 늦게 들어와 사람에 붙어 있던 것도 같은 한 번에 처리된다.
+     * 알림 종류: 다시 만든 사람은 detached, 사진만 바뀐 사람은 snapshot.
+     */
+    @Test
+    void oneSweepHandlesSeveralDetectionsOfSeveralPeople() {
+        long owner = ownerId();
+        String a1 = detection(process + "-0", "unknown-1", t, 1);
+        String a2 = detection(process + "-1", "unknown-2", t + 1000, 2);
+        String a3 = detection(process + "-2", "unknown-3", t + 2000, 3);
+        String first = people.register(owner, "어머니", List.of(a1, a2, a3)).profileId();
+        String b1 = detection(process + "-3", "unknown-4", t + 3000, 4);
+        String b2 = detection(process + "-4", "unknown-5", t + 4000, 5);
+        String second = people.register(owner, "아버지", List.of(b1, b2)).profileId();
+        String c1 = detection(process + "-5", "unknown-6", t + 5000, 6);
+        String third = people.register(owner, "이모", List.of(c1)).profileId();
+        // 이벤트는 이미 지워졌는데 감지 행만 늦게 들어와 둘째 사람에 붙어 있다
+        String late = process + "-6";
+        jdbc.sql("insert into deleted_events (event_id, camera_id) values (?, ?)").params(late, camera).update();
+        unknownRow(late, "unknown-7", t + 6000, "pending", 7);
+        jdbc.sql("update unknowns set profile_id = ? where event_id = ?").params(second, late).update();
+        for (String id : List.of(a1, a2, b1, c1)) {
+            jdbc.sql("insert into deleted_events (event_id, camera_id) values (?, ?)").params(id, camera).update();
+        }
+        long v1 = versionOf(first);
+        long v3 = versionOf(third);
+        published.clear();
+
+        assertThat(deletion.sweep()).isEqualTo(4);
+
+        assertThat(vectorAxes(first)).isEqualTo("3");
+        assertThat(vectorAxes(second)).isEqualTo("5");
+        assertThat(vectorAxes(third)).as("last detection: stored vector kept").isEqualTo("6");
+        assertThat(versionOf(third)).isEqualTo(v3);
+        assertThat(versionOf(first)).isGreaterThan(v1);
+        assertThat(rebuildOf(first)).isEqualTo(String.valueOf(versionOf(first)));
+        assertThat(rebuildOf(second)).isEqualTo(String.valueOf(versionOf(second)));
+        assertThat(jdbc.sql("select snapshot_status || '|' || (embedding is null) from unknowns where event_id = ?")
+                .param(late).query(String.class).single()).isEqualTo("deleted|true");
+        assertThat(published.stream(com.spatialcam.server.profile.ProfileChanged.class)
+                .map(e -> e.profileId() + " " + e.kind()).toList())
+                .containsExactlyInAnyOrder(first + " DETACHED", second + " DETACHED", third + " SNAPSHOT");
+    }
+
+    private String rebuildOf(String profileId) {
+        return jdbc.sql("select coalesce(rebuild_version::text, '-') from profiles where profile_id = ?")
+                .param(profileId).query(String.class).single();
     }
 
     private long ownerId() {

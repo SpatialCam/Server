@@ -134,18 +134,18 @@ public class DetectionRemoval {
 
     /**
      * 보정: 지운 이벤트의 감지 행이 삭제 뒤에 들어온 경우(수신이 이벤트를 저장한 뒤 감지 행을 쓰기 전에 삭제가 끝남) — 이벤트는 없는데
-     * 후보로 남는다. 같은 처리를 한다. 호출자가 그 카메라의 삭제 잠금을 쥐고 부른다.
+     * 후보로 남는다. 호출자가 그 카메라의 삭제 잠금을 쥐고 읽어, 지울 이벤트의 감지와 <b>한 번의</b> {@link #forget} 으로 처리한다
+     * (두 번으로 나누면 첫 번째가 version 카운터를 잡은 뒤 두 번째가 다른 프로필 행을 잠근다 — 프로필 변경의 순서 "프로필 →
+     * 카운터" 와 반대).
      *
-     * @return 처리한 감지의 event_id
+     * @return 처리할 감지의 event_id
      */
-    public List<String> sweep(String cameraId) {
-        List<String> late = jdbc.sql(LATE.formatted("u.event_id") + " and u.camera_id = :camera")
+    public List<String> late(String cameraId) {
+        return jdbc.sql(LATE.formatted("u.event_id") + " and u.camera_id = :camera")
                 .param("camera", cameraId).query(String.class).list();
-        forget(cameraId, late);
-        return late;
     }
 
-    /** {@link #sweep} 이 할 일이 있는 카메라. 평소에는 비어 있다. */
+    /** {@link #late} 가 비어 있지 않은 카메라. 평소에는 비어 있다. */
     public List<String> camerasToSweep() {
         return jdbc.sql(LATE.formatted("distinct u.camera_id")).query(String.class).list();
     }

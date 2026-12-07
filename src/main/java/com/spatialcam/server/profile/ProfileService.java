@@ -153,10 +153,14 @@ public class ProfileService {
             }
         }
 
+        // 붙이기 전에 이 사람에게 벡터를 가진 감지가 하나도 없었는가 — 마지막 감지의 이벤트를 지워 저장된 대표 벡터만 남은 사람
+        // (DetectionRemoval 의 예외). 그 벡터는 지운 감지에서 온 것이다
+        boolean hadNoSource = store.unknownsOf(profileId).stream().noneMatch(u -> Embeddings.usableByEdge(u.embedding()));
         long version = store.nextVersion(cameraId);
         assign(ids, profileId);
         List<UnknownCandidate> all = store.unknownsOf(profileId);   // 새로 붙인 것 포함
         float[] embedding = Embeddings.meanDirection(all);
+        boolean rebuild = hadNoSource && Embeddings.usableByEdge(embedding);
         if (!Embeddings.usableByEdge(embedding)) {
             // 붙인 후보 때문에 대표가 엣지가 못 쓰는 값이 되면(상쇄 등) 지금 <b>저장된</b> 대표를 유지한다 — 다시 계산한 "붙이기 전 평균"
             // 은 앞선 붙이기에서 이미 유지된 값과 다를 수 있다(2단계 상쇄). 다시 만든 적 있는 프로필의 Upsert 는 쓸 수 있는
@@ -171,6 +175,11 @@ public class ProfileService {
         }
         Snapshot snapshot = snapshotOf(profileId, all);
         store.updateRepresentation(profileId, embedding, snapshot.key(), snapshot.pinnedEventId(), version);
+        if (rebuild) {
+            // 엣지는 rebuild_version 이 같으면 서버 벡터를 쓰지 않고 이름 갱신 + 로컬 흡수만 한다(proto 적용 A) — 그대로 두면 지운
+            // 감지에서 온 벡터가 엣지 갤러리에 남아 서버와 영영 갈린다. 새 벡터로 다시 만들게 한다(검토 12-07)
+            store.markRebuild(profileId, version);
+        }
 
         log.info("profile {} attached {} unknown(s) v{}", profileId, ids.size(), version);
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.ATTACHED));

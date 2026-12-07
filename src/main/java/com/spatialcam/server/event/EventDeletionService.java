@@ -155,8 +155,16 @@ public class EventDeletionService {
 
     /** 카메라 잠금을 쥔 채 부른다. */
     private List<String> remove(String cameraId, Set<String> ids, Long deletedBy) {
+        return remove(cameraId, ids, deletedBy, List.of());
+    }
+
+    /** @param lateDetections 이벤트는 이미 없는데 감지 행만 남은 것(보정) — 지울 이벤트의 감지와 한 번에 처리한다 */
+    private List<String> remove(String cameraId, Set<String> ids, Long deletedBy, List<String> lateDetections) {
         Set<String> reps = lockClipsOf(cameraId, ids);
-        detections.forget(cameraId, ids);   // 감지(UNKNOWN_DETECTED)의 사진·후보 자격 — 프로필 → unknowns 행 잠금
+        // 감지(UNKNOWN_DETECTED)의 사진·벡터·후보 자격 — 프로필 행 → unknowns 행 → version 카운터 순으로 한 번에 잠근다
+        Set<String> detectionIds = new TreeSet<>(ids);
+        detectionIds.addAll(lateDetections);
+        detections.forget(cameraId, detectionIds);
         // 지운 기록. episode_id 는 빈 문자열로 적지 않는다(nullif) — '' 로 적으면 episode 없는 모든 체류 이벤트가 막힌다.
         // 이미 기록이 있던 id(재전송이 삭제와 겹쳐 다시 들어온 것)는 벡터 정리를 다시 하게 vectors_purged_at 을 비운다.
         // 그때 episode_id 는 <바꾸지 않는다>: 다시 들어온 행의 값은 기기가 보낸 것이다(클래스 설명 "보정이 지울 수 있는 범위").
@@ -269,7 +277,7 @@ public class EventDeletionService {
     /**
      * 지운 기록이 있는데 남아 있는 것을 지운다: (1) 이벤트 — 같은 id 의 재전송, 지운 체류의 이벤트 (2) 대표가 지워졌는데 남은 클립
      * 행·대표 프레임, 지운 이벤트의 연결 행(메타보다 먼저 온 클립, 잠금 없이 생긴 기록) (3) 삭제 뒤에 들어온 감지 행
-     * ({@link DetectionRemoval#sweep}). 평소에는 세 조회 모두 비어 있다.
+     * ({@link DetectionRemoval#late}). 평소에는 세 조회 모두 비어 있다.
      *
      * @return 이번에 지운 이벤트 수
      */
@@ -303,12 +311,17 @@ public class EventDeletionService {
                 .param("camera", camera).query((rs, i) -> rs.getString(2)).list());
         // 쓰기 전에 잠근다: 정리할 클립의 잠금 → (remove 안에서) 지울 이벤트 쪽 클립의 잠금 → 그 뒤에 쓴다
         lockClips(camera, reps);
-        int n = ids.isEmpty() ? 0 : remove(camera, ids, null).size();
+        List<String> late = detections.late(camera);   // 삭제 뒤에 들어온 감지 행
+        int n = 0;
+        if (!ids.isEmpty()) {
+            n = remove(camera, ids, null, late).size();
+        } else if (!late.isEmpty()) {
+            detections.forget(camera, late);
+        }
         if (!reps.isEmpty()) {
             cleanClips(camera, reps);
             kickPurgerAfterCommit();
         }
-        List<String> late = detections.sweep(camera);   // 삭제 뒤에 들어온 감지 행
         if (!late.isEmpty()) {
             // 사진 정리를 깨우고, 화면(후보 목록)에서 그 id 를 빼게 한다
             events.publishEvent(new EventsDeleted(camera, late));

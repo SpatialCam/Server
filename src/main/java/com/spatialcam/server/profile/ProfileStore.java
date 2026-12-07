@@ -40,7 +40,11 @@ public interface ProfileStore {
     /** profile_id 가 비어 있는 것만 연결(전에 빼낸 표시 detached_from 은 지운다). @return 연결된 행 수 */
     int assignUnknowns(Collection<String> eventIds, String profileId);
 
-    /** 프로필에 묶인 Unknown 들 (임베딩 포함, 최근 감지부터). */
+    /**
+     * 프로필에 묶인 Unknown 들 (임베딩 포함, 최근 감지부터) — 대표 벡터·사진을 계산하는 재료. 이벤트를 지운 감지('deleted')는 뺀다:
+     * 벡터를 남기던 버전(7b78a4e–b994f81)에서 지운 행이 평균에 계속 들어가지 않게. 합쳐진 후보 <b>목록</b>({@link #linkedCandidates})
+     * 에는 사진 없는 항목으로 남는다.
+     */
     List<UnknownCandidate> unknownsOf(String profileId);
 
     /**

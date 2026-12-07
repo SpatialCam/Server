@@ -149,7 +149,7 @@ public class JdbcProfileStore implements ProfileStore {
                                case when snapshot_status = 'deleted' then null else snapshot_key end as snapshot_key, embedding,
                                best_score, best_profile_id, profile_id, detached_from
                         from unknowns
-                        where profile_id = :profile
+                        where profile_id = :profile and snapshot_status <> 'deleted'
                         order by detected_at desc
                         """)
                 .param("profile", profileId)

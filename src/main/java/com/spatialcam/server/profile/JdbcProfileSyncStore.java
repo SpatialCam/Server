@@ -120,7 +120,7 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
                    select u.profile_id, u.embedding,
                           row_number() over (partition by u.profile_id order by u.detected_at desc, u.event_id desc) as n
                    from unknowns u
-                   where u.profile_id in (:ids) and u.embedding is not null) s
+                   where u.profile_id in (:ids) and u.embedding is not null and u.snapshot_status <> 'deleted') s
             where s.n <= :scan
             order by s.profile_id, s.n
             """;
