@@ -22,13 +22,19 @@ import lombok.extern.slf4j.Slf4j;
  * <p><b>unknowns 행은 지우지 않는다</b> — 사진만 지우기로 표시한다({@code snapshot_status = 'deleted'}, 사람 삭제 V12 와 같은 모양).
  * 그 행의 camera·local_id·감지 시각·profile_id 는 다른 이벤트의 이름 풀이({@link LocalIdResolution}, as-of)의 근거다: 지우면 같은
  * 로컬 id 의 나중 이벤트가 더 예전 감지의 사람으로 잘못 풀린다.
+ * 사진과 함께 그 감지의 Re-ID 벡터도 지운다(사용자 결정 12-07 — 처음에는 합쳐진 감지의 벡터를 남겼다).
  * <ul>
- *   <li><b>이름 없는 후보</b>(profile_id 없음): Re-ID 벡터도 지운다. 후보 목록에서 빠지고 등록·합치기 대상이 될 수 없다
+ *   <li><b>이름 없는 후보</b>(profile_id 없음): 후보 목록에서 빠지고 등록·합치기 대상이 될 수 없다
  *       ({@link JdbcProfileStore} 의 후보 조회가 거른다).</li>
- *   <li><b>사람에 합쳐진 감지</b>: 사진만 지운다. 연결(profile_id)과 벡터는 그대로 — 그 사람의 대표 벡터·엣지 동기화·version 을
- *       바꾸지 않는다. 이벤트 카드 하나를 지웠다고 그 사람을 못 알아보게 되면 안 되고, 그 사람의 얼굴 데이터를 지우는 수단은 사람
- *       삭제다(그때 {@link DetectionEraser#eraseLinkedTo} 가 이 행의 벡터도 지운다). 그 감지의 사진이 대표 사진이었으면(고른 것이든
- *       자동이든) 남은 후보의 가장 최근 사진으로 바꾸고 고른 표시·원형 영역을 푼다 — 지워질 사진을 가리키는 프로필이 남지 않게.</li>
+ *   <li><b>사람에 합쳐진 감지</b>: 연결(profile_id)은 그대로 둔다 — 다른 이벤트의 이름 풀이가 본다. 그 사람의 대표 벡터는 남은
+ *       감지로 다시 계산하고, 후보 빼기({@link ProfileService#detach})와 같은 방식으로 엣지가 그 사람을 다시 만들게 한다
+ *       (새 version + rebuild_version → 동기화의 Remove + Upsert 쌍. 엣지 갤러리는 합친 벡터의 출처를 모른다).
+ *       <b>예외</b>: 남은 감지로 엣지가 쓸 수 있는 대표 벡터를 만들 수 없으면(마지막 감지를 지움 등) 그 사람의 저장된 대표 벡터는
+ *       그대로 두고 다시 만들지 않는다 — 이벤트 카드 하나를 지웠다고 그 사람이 엣지에서 사라지면 안 되고(proto: 벡터 없는 다시
+ *       만들기는 금지), 이 삭제를 막을 이유도 없다. 이때 그 사람에게 남는 벡터는 지운 감지에서 온 것이다. 지우려면 사람을 지운다.
+ *       지운 감지에 벡터가 없었으면(기여한 것이 없음) 다시 계산하지 않는다.</li>
+ *   <li>그 감지의 사진이 대표 사진이었으면(고른 것이든 자동이든) 남은 감지의 가장 최근 사진으로 바꾸고 고른 표시·원형 영역을
+ *       푼다 — 지워질 사진을 가리키는 프로필이 남지 않게.</li>
  * </ul>
  * 사진 오브젝트는 여기서 지우지 않는다. 커밋 뒤 {@link DetectionEraser} 가 지운다('deleted' 인데 snapshot_key 가 남은 행 —
  * 사람 삭제와 같은 길, 실패하면 그 주기 sweep 이 다시). 업로드와 겹치면 올리던 쪽이 'deleted' 를 보고 방금 올린 사진을 지운다
@@ -60,33 +66,39 @@ public class DetectionRemoval {
             jdbc.sql("select profile_id from profiles where profile_id in (:ids) order by profile_id for update")
                     .param("ids", profiles).query(String.class).list();
         }
-        List<String> linkedNow = jdbc.sql("""
-                        select coalesce(profile_id, '') from unknowns
+        record Row(String eventId, String profileId, boolean hasVector) {
+        }
+        List<Row> rows = jdbc.sql("""
+                        select event_id, profile_id, embedding is not null as has_vector from unknowns
                         where camera_id = :camera and event_id in (:ids) order by event_id for update
                         """)
-                .param("camera", cameraId).param("ids", eventIds).query(String.class).list();
-        if (linkedNow.isEmpty()) {
+                .param("camera", cameraId).param("ids", eventIds)
+                .query((rs, n) -> new Row(rs.getString(1), rs.getString(2), rs.getBoolean(3))).list();
+        if (rows.isEmpty()) {
             return;
         }
-        if (linkedNow.stream().anyMatch(p -> !p.isEmpty() && !profiles.contains(p))) {
+        if (rows.stream().anyMatch(r -> r.profileId() != null && !profiles.contains(r.profileId()))) {
             throw new ConflictException("candidate changed concurrently, retry");
         }
         int marked = jdbc.sql("""
-                        update unknowns set snapshot_status = 'deleted',
-                               embedding = case when profile_id is null then null else embedding end,
+                        update unknowns set snapshot_status = 'deleted', embedding = null,
                                snapshot_key = coalesce(snapshot_key, 'snapshots/' || event_id || '.jpg')
                         where camera_id = :camera and event_id in (:ids)
                         """)
                 .param("camera", cameraId).param("ids", eventIds).update();
         for (String profileId : profiles) {
-            store.findProfile(profileId).ifPresent(p -> repoint(p, cameraId));
+            boolean contributed = rows.stream().anyMatch(r -> profileId.equals(r.profileId()) && r.hasVector());
+            store.findProfile(profileId).ifPresent(p -> recompute(p, cameraId, contributed));
         }
         log.info("camera {}: {} detection(s) removed with their events", cameraId, marked);
     }
 
-    /** 대표 사진이 방금 지운 감지의 것이면 남은 사진으로 바꾼다(ProfileService.snapshotOf 와 같은 규칙: 고른 것이 남아 있으면 유지). */
-    private void repoint(Profile p, String cameraId) {
-        List<UnknownCandidate> linked = store.linkedCandidates(p.profileId());   // 지운 감지의 사진 키는 null 로 읽힌다
+    /**
+     * 감지를 지운 뒤의 그 사람: 대표 사진(ProfileService.snapshotOf 와 같은 규칙 — 고른 것이 남아 있으면 유지, 아니면 가장 최근 사진)과,
+     * 지운 감지가 벡터를 보탰으면 대표 벡터. 프로필 행은 호출자가 잠갔다. 잠금 순서는 detach 와 같다(프로필 → 감지 → version 카운터).
+     */
+    private void recompute(Profile p, String cameraId, boolean contributed) {
+        List<UnknownCandidate> linked = store.unknownsOf(p.profileId());   // 지운 감지는 벡터 없음·사진 키 null 로 읽힌다
         String pin = p.snapshotEventId();
         String key = null;
         if (pin != null) {
@@ -97,6 +109,20 @@ public class DetectionRemoval {
         if (key == null) {
             key = linked.stream().filter(u -> u.snapshotKey() != null)
                     .max((a, b) -> a.detectedAt().compareTo(b.detectedAt())).map(UnknownCandidate::snapshotKey).orElse(null);
+        }
+        float[] embedding = contributed ? Embeddings.meanDirection(linked) : new float[0];
+        if (contributed && Embeddings.usableByEdge(embedding)) {
+            long version = store.nextVersion(cameraId);
+            store.updateRepresentation(p.profileId(), embedding, key, keptPin, version);   // 사진이 바뀌면 원형 영역도 지워진다
+            store.markRebuild(p.profileId(), version);
+            log.info("profile {} rebuilt v{} without a deleted detection", p.profileId(), version);
+            // kind 는 detached: "합쳐진 감지 하나가 그 사람에서 빠져 대표 벡터가 바뀌었다". 후보 목록에는 돌아오지 않는다
+            events.publishEvent(new ProfileChanged(p.profileId(), cameraId, version, ProfileChanged.Kind.DETACHED));
+            return;
+        }
+        if (contributed) {
+            // 예외(클래스 설명): 남은 감지로 대표 벡터를 만들 수 없다 — 저장된 대표 벡터를 유지한다
+            log.info("profile {} keeps its vector: no usable vector left after a detection was deleted", p.profileId());
         }
         if (Objects.equals(key, p.snapshotKey()) && Objects.equals(keptPin, p.snapshotEventId())) {
             return;

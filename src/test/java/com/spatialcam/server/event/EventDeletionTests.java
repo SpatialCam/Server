@@ -94,6 +94,9 @@ class EventDeletionTests {
     com.spatialcam.server.profile.ProfileService people;
 
     @Autowired
+    com.spatialcam.server.profile.ProfileSyncStore sync;
+
+    @Autowired
     SegmentGc gc;
 
     @Autowired
@@ -703,26 +706,38 @@ class EventDeletionTests {
     }
 
     /**
-     * 사람에 합쳐진 감지를 지우면: 그 사진만 지워진다. 사람·대표 벡터·version 은 그대로이고, 그 사진이 대표 사진(고른 것)이었으면
-     * 남은 사진으로 바뀐다. 남은 사진이 없으면 대표 사진이 없어진다.
+     * 사람에 합쳐진 감지를 지우면: 사진과 Re-ID 벡터가 지워지고, 그 사람의 대표 벡터는 남은 감지로 다시 계산된다 — 엣지가 그 사람을
+     * 다시 만들도록 동기화가 Remove + Upsert 쌍을 낸다. 사람(이름)과 다른 이벤트의 이름은 그대로다. 그 사진이 대표 사진(고른 것)
+     * 이었으면 남은 사진으로 바뀐다. 마지막 감지를 지우면 대표 벡터는 그대로 두고(다시 만들지 않는다) 대표 사진만 없어진다.
      */
     @Test
-    void deletingADetectionOfANamedPersonMovesTheirPhotoAndKeepsThePerson() throws Exception {
+    void deletingADetectionOfANamedPersonRebuildsThePersonFromTheRemainingOnes() throws Exception {
         long owner = ownerId();
-        String first = detection(process + "-0", "unknown-1", t);
-        String second = detection(process + "-1", "unknown-2", t + 1000);
+        String first = detection(process + "-0", "unknown-1", t, 1);
+        String second = detection(process + "-1", "unknown-2", t + 1000, 2);
         String person = people.register(owner, "어머니", List.of(first, second)).profileId();
         people.pinSnapshot(owner, person, first, new com.spatialcam.server.profile.SnapshotCrop(0.1, 0.1, 0.5, 0.5));
-        String before = profileState(person);
+        String named = saveBy(process + "-5", "unknown-1", t + 2000);
+        assertThat(vectorAxes(person)).isEqualTo("1,2");
+        long before = versionOf(person);
         assertThat(photoOf(person)).isEqualTo("snapshots/" + first + ".jpg|" + first + "|true");
 
         assertThat(delete(alice, first)).isEqualTo(204);
 
+        assertThat(vectorAxes(person)).as("mean of the remaining detection").isEqualTo("2");
         assertThat(photoOf(person)).as("photo moved, pin and circle cleared")
                 .isEqualTo("snapshots/" + second + ".jpg|null|false");
-        assertThat(profileState(person)).as("name, vector and version untouched").isEqualTo(before);
-        assertThat(jdbc.sql("select profile_id || '|' || snapshot_status || '|' || (embedding is not null) from unknowns where event_id = ?")
+        assertThat(versionOf(person)).isEqualTo(before + 1);
+        assertThat(jdbc.sql("select name || '|' || deleted || '|' || (rebuild_version = version) from profiles where profile_id = ?")
+                .param(person).query(String.class).single()).isEqualTo("어머니|false|true");
+        assertThat(jdbc.sql("select profile_id || '|' || snapshot_status || '|' || (embedding is null) from unknowns where event_id = ?")
                 .param(first).query(String.class).single()).isEqualTo(person + "|deleted|true");
+        // 엣지 동기화: 그 사람을 지우고 남은 감지의 벡터로 다시 만든다
+        var changes = sync.changes(camera, before, 100).changes();
+        assertThat(changes).extracting(c -> c.profileId() + (c.deleted() ? " remove " : " upsert ") + (c.rebuildVersion() > 0)
+                + " " + c.subEmbeddings().size()).containsExactly(person + " remove true 0", person + " upsert true 1");
+        assertThat(body(alice, "/api/events/" + named)).as("events of that local id keep the name")
+                .contains("\"personName\":\"어머니\"");
         var linked = people.listLinked(owner, person);
         assertThat(linked).filteredOn(l -> l.eventId().equals(first)).singleElement()
                 .satisfies(l -> assertThat(l.snapshotUrl()).isNull());
@@ -733,10 +748,69 @@ class EventDeletionTests {
         awaitNoObject("snapshots/" + first + ".jpg");
         assertThat(storage.read("snapshots/" + second + ".jpg")).isPresent();
 
+        // 마지막 감지: 대표 벡터를 만들 감지가 남지 않는다 — 저장된 대표 벡터를 유지하고 다시 만들지 않는다
+        String state = profileState(person);
         assertThat(delete(alice, second)).isEqualTo(204);
         assertThat(photoOf(person)).isEqualTo("null|null|false");
-        assertThat(profileState(person)).isEqualTo(before);
+        assertThat(profileState(person)).as("vector, version and rebuild marker untouched").isEqualTo(state);
+        assertThat(vectorAxes(person)).isEqualTo("2");
+        assertThat(count("select count(*) from unknowns where profile_id = ? and embedding is not null", person)).isZero();
+        assertThat(sync.changes(camera, before + 1, 100).changes()).isEmpty();
         assertThat(people.list(owner)).extracting(r -> r.profileId()).contains(person);
+    }
+
+    /** 삭제와 겹쳐 다시 들어간 합쳐진 감지의 이벤트(보정 경로)도 같은 처리를 받는다 — 벡터 삭제 + 다시 계산. */
+    @Test
+    void theCorrectionSweepRebuildsThePersonToo() {
+        long owner = ownerId();
+        String first = detection(process + "-0", "unknown-1", t, 1);
+        String second = detection(process + "-1", "unknown-2", t + 1000, 2);
+        String person = people.register(owner, "어머니", List.of(first, second)).profileId();
+        long before = versionOf(person);
+        jdbc.sql("insert into deleted_events (event_id, camera_id) values (?, ?)").params(first, camera).update();   // 지운 기록만 먼저
+
+        assertThat(deletion.sweep()).isEqualTo(1);
+
+        assertThat(count("select count(*) from events where event_id = ?", first)).isZero();
+        assertThat(vectorAxes(person)).isEqualTo("2");
+        assertThat(versionOf(person)).isEqualTo(before + 1);
+        assertThat(jdbc.sql("select snapshot_status || '|' || (embedding is null) from unknowns where event_id = ?")
+                .param(first).query(String.class).single()).isEqualTo("deleted|true");
+    }
+
+    /**
+     * 그 사람을 바꾸는 다른 요청(합치기·빼기)과 겹치면 삭제는 프로필 잠금을 기다렸다가, 그 요청이 끝난 뒤의 상태로 다시 계산한다.
+     * 여기서는 다른 요청이 프로필을 잠근 채 감지 하나를 빼는 것을 흉내 낸다 — 삭제 뒤의 대표 벡터에 그 뺀 감지가 들어가면 안 된다.
+     */
+    @Test
+    void aDeletionWaitsForAnotherChangeOfThePersonAndUsesItsResult() throws Exception {
+        long owner = ownerId();
+        String first = detection(process + "-0", "unknown-1", t, 1);
+        String second = detection(process + "-1", "unknown-2", t + 1000, 2);
+        String third = detection(process + "-2", "unknown-3", t + 2000, 3);
+        String person = people.register(owner, "어머니", List.of(first, second, third)).profileId();
+        assertThat(vectorAxes(person)).isEqualTo("1,2,3");
+
+        java.util.concurrent.CompletableFuture<Integer> answer = tx.execute(status -> {
+            jdbc.sql("select 1 from profiles where profile_id = ? for update").param(person).query(Integer.class).single();
+            java.util.concurrent.CompletableFuture<Integer> request =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> delete(alice, first));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (jdbc.sql("select count(*) from pg_locks where not granted and locktype in ('transactionid', 'tuple')")
+                    .query(Integer.class).single() == 0) {
+                assertThat(System.nanoTime()).as("the deletion never waited for the profile").isLessThan(deadline);
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            jdbc.sql("update unknowns set profile_id = null, detached_from = ? where event_id = ?").params(person, second).update();
+            return request;
+        });
+
+        assertThat(answer.get(10, TimeUnit.SECONDS)).isEqualTo(204);
+        assertThat(vectorAxes(person)).as("neither the deleted nor the detached detection").isEqualTo("3");
     }
 
     /** 삭제가 끝난 뒤에 감지 행이 들어온 경우(수신과 겹침): 이벤트 없는 후보로 남지 않게 보정이 같은 처리를 한다. */
@@ -761,21 +835,43 @@ class EventDeletionTests {
 
     /** 감지 이벤트 + 감지 행(사진 올라감, Re-ID 벡터 있음) + 사진 오브젝트. */
     private String detection(String id, String localId, long atMs) {
+        return detection(id, localId, atMs, 1);
+    }
+
+    /** @param axis Re-ID 벡터 = 이 번호 축의 단위 벡터(감지마다 다르게 주면 평균에 누가 들어갔는지 보인다) */
+    private String detection(String id, String localId, long atMs, int axis) {
         save(id, UNKNOWN, 5, atMs, null);
-        unknownRow(id, localId, atMs, "stored");
+        unknownRow(id, localId, atMs, "stored", axis);
         storage.put("snapshots/" + id + ".jpg", FRAME, "image/jpeg");
         return id;
     }
 
     private void unknownRow(String id, String localId, long atMs, String status) {
+        unknownRow(id, localId, atMs, status, 1);
+    }
+
+    /** 대표 벡터에서 0 이 아닌 축(쉼표로) — 어느 감지의 벡터가 평균에 들어갔는지. */
+    private String vectorAxes(String profileId) {
+        return jdbc.sql("""
+                        select coalesce(string_agg(i::text, ',' order by i), '') from profiles p,
+                               generate_subscripts(p.embedding, 1) i
+                        where p.profile_id = ? and p.embedding[i] > 0.01
+                        """).param(profileId).query(String.class).single();
+    }
+
+    private long versionOf(String profileId) {
+        return jdbc.sql("select version from profiles where profile_id = ?").param(profileId).query(Long.class).single();
+    }
+
+    private void unknownRow(String id, String localId, long atMs, String status, int axis) {
         jdbc.sql("""
                         insert into unknowns (event_id, camera_id, local_id, detected_at, embedding, snapshot_status, snapshot_key)
                         values (:id, :camera, :local, :at,
-                                (select array_agg((case when i = 1 then 1 else 0 end)::real order by i) from generate_series(1, 512) i),
+                                (select array_agg((case when i = :axis then 1 else 0 end)::real order by i) from generate_series(1, 512) i),
                                 :status, case when :status = 'stored' then 'snapshots/' || :id || '.jpg' end)
                         """).param("id", id).param("camera", camera).param("local", localId)
                 .param("at", java.time.OffsetDateTime.ofInstant(Instant.ofEpochMilli(atMs), java.time.ZoneOffset.UTC))
-                .param("status", status).update();
+                .param("status", status).param("axis", axis).update();
     }
 
     private List<String> candidateIds(long owner) {

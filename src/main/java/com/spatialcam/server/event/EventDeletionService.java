@@ -37,8 +37,8 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>체류(LOITERING) 이벤트: 같은 카메라·같은 episode_id 의 이벤트 전부(시작·종료)와, 그 체류의 시작 카드로 접혀 있던 도착
  *       (Transit SETTLED — 다른 체류 카드로도 접힐 수 있으면 남긴다). 체류를 반만 지우면 남은 쪽이 영상 구간을 잃는다.</li>
  *   <li>그 밖(쓰러짐·이동): 그 이벤트 하나.</li>
- *   <li>처음 보는 사람 감지(UNKNOWN_DETECTED): 그 이벤트 하나 + 그 감지의 얼굴 사진. 후보·프로필 쪽 처리는
- *       {@link DetectionRemoval}(후보 목록에서 빠짐, 대표 사진이었으면 다른 사진으로).</li>
+ *   <li>처음 보는 사람 감지(UNKNOWN_DETECTED): 그 이벤트 하나 + 그 감지의 얼굴 사진·Re-ID 벡터. 후보·프로필 쪽 처리는
+ *       {@link DetectionRemoval}(후보 목록에서 빠짐, 합쳐진 사람의 대표 벡터·사진을 남은 감지로 다시).</li>
  * </ul>
  *
  * <h2>다른 이벤트의 영상은 지우지 않는다</h2>
