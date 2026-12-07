@@ -165,6 +165,23 @@ class UnknownIngestTests {
         assertThat(objectBytes("snapshots/" + id + ".jpg")).isEqualTo(jpeg);
     }
 
+    /**
+     * 사용자가 지운 감지(V23 deleted_events)의 재전송: 받은 것으로 응답하되 이벤트 행도 감지 행도 만들지 않는다 — 감지 행이 생기면
+     * 이벤트 없는 후보가 목록에 다시 나타나고, 거부하면 엣지가 계속 재전송하거나 dead-letter 로 보낸다.
+     */
+    @Test
+    void aDeletedDetectionIsAcknowledgedButNotStoredAgain() {
+        String id = uniqueId();
+        jdbc.sql("insert into deleted_events (event_id, camera_id) values (?, 'cam-test')").param(id).update();
+
+        assertThat(send(unknownEvent(id, "unknown-3", randomBytes(2_000), 512)).getAccepted()).isTrue();
+
+        assertThat(jdbc.sql("select count(*) from events where event_id = ?").param(id).query(Integer.class).single())
+                .isZero();
+        assertThat(jdbc.sql("select count(*) from unknowns where event_id = ?").param(id).query(Integer.class).single())
+                .isZero();
+    }
+
     @Test
     void aMessageAboveTheLimitIsResourceExhausted() {
         String id = uniqueId();

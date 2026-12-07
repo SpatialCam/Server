@@ -34,7 +34,7 @@ class ClipIngestSignalTests {
 
     @Test
     void aClipWithAFramePublishesTheStayFrameSignal() {
-        when(clips.upsert(any())).thenReturn(true);
+        when(clips.save(any())).thenReturn(ClipStore.Saved.FIRST);
 
         assertThat(ingest.commit(header(true), Path.of("unused"))).isTrue();
 
@@ -44,7 +44,7 @@ class ClipIngestSignalTests {
 
     @Test
     void aClipWithoutAFramePublishesNoStayFrameSignal() {
-        when(clips.upsert(any())).thenReturn(true);
+        when(clips.save(any())).thenReturn(ClipStore.Saved.FIRST);
 
         ingest.commit(header(false), Path.of("unused"));
 
@@ -54,7 +54,7 @@ class ClipIngestSignalTests {
 
     @Test
     void aFailingSignalNeverFailsTheClip() {
-        when(clips.upsert(any())).thenReturn(false);   // 재전송
+        when(clips.save(any())).thenReturn(ClipStore.Saved.AGAIN);   // 재전송
         doThrow(new IllegalStateException("listener broke")).when(events).publishEvent(any(Object.class));
 
         assertThat(ingest.commit(header(true), Path.of("unused"))).isFalse();
@@ -62,7 +62,7 @@ class ClipIngestSignalTests {
 
     @Test
     void aFailedRowSaveSendsNoSignal() {
-        when(clips.upsert(any())).thenThrow(new IllegalStateException("db down"));
+        when(clips.save(any())).thenThrow(new IllegalStateException("db down"));
 
         assertThatThrownBy(() -> ingest.commit(header(true), Path.of("unused")))   // 엣지가 재전송한다
                 .isInstanceOf(IllegalStateException.class);

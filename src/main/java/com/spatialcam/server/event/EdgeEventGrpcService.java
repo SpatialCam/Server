@@ -92,7 +92,8 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
 
         // 지운 사람의 늦게 온 감지면 얼굴 데이터를 뺀 사본으로 저장한다(raw 에 한 번도 들어가지 않게, 사용자 결정 12-03)
         EventDTO event = unknownIngest.withoutErasedFaceData(request);
-        boolean inserted = store.saveIfAbsent(EventMapper.toRecord(event));  // 반환 = 커밋 완료
+        EventRecord record = EventMapper.toRecord(event);
+        boolean inserted = store.saveIfAbsent(record);  // 반환 = 커밋 완료
 
         if (inserted) {
             metrics.ingest(IngestKind.EVENT, IngestResult.STORED);
@@ -107,6 +108,15 @@ public class EdgeEventGrpcService extends EdgeEventServiceGrpc.EdgeEventServiceI
                 publishSafely(new StayEventRecorded(request.getEventId(), request.getCameraId(),
                         request.getLoitering().getEpisodeId()));
             }
+        } else if (store.deleted(record)) {
+            // 사용자가 지운 이벤트(또는 지운 체류의 이벤트)의 재전송·늦은 도착 — 저장하지 않고 받은 것으로 응답한다. 거부하면 엣지가
+            // dead-letter 로 보내거나 계속 재전송한다. 감지 행(unknowns)도 만들지 않는다: 이벤트 없는 감지가 후보 목록에 다시 나타난다.
+            store.rememberDeleted(record);   // 지운 체류의 새 event_id — 그 클립도 막히게
+            metrics.ingest(IngestKind.EVENT, IngestResult.DUPLICATE);
+            log.info("event id={} was deleted by its owner -> ack without storing", request.getEventId());
+            responseObserver.onNext(ACCEPTED);
+            responseObserver.onCompleted();
+            return;
         } else {
             // 이미 있는 event_id 가 다른 카메라의 것이면 재전송이 아니다 — 받은 척하지 않고(남의 행은 그대로) 거부한다.
             // 아래 UnknownIngest 도 타지 않는다: 남의 이벤트 id 로 감지 행을 만들면 사진 업로드·프로필 삭제 정리가 남의 events.raw 를

@@ -27,4 +27,17 @@ public interface EventStore {
      * 가르는 데 쓴다(사용자 격리, 12-03).
      */
     java.util.Optional<String> cameraOf(String eventId);
+
+    /**
+     * 사용자가 지운 이벤트인가(V23 deleted_events) — 같은 카메라의 그 event_id, 또는 체류(LOITERING) 이벤트면 그 episode 가 지워졌다.
+     * 지운 것은 {@link #saveIfAbsent} 가 저장하지 않고 false 를 돌려준다(재전송처럼 보인다). 호출자는 이것으로 "이미 있어서" 와
+     * "지워서" 를 구분한다.
+     */
+    boolean deleted(EventRecord event);
+
+    /**
+     * 지운 체류의 이벤트가 삭제 뒤에 처음 왔을 때(진행 중이던 체류의 ENDED 등 — event_id 가 새것) 그 event_id 도 지운 것으로 적는다.
+     * 그래야 그 이벤트의 클립(event_id 로만 식별된다)도 저장되지 않는다. 이미 적혀 있으면 그대로(멱등).
+     */
+    void rememberDeleted(EventRecord event);
 }

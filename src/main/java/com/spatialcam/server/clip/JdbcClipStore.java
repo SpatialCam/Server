@@ -61,27 +61,58 @@ public class JdbcClipStore implements ClipStore {
             """;
 
     private final JdbcClient jdbc;
+    private final com.spatialcam.server.storage.StorageDeletions deletions;
 
     @Override
     @Transactional
-    public boolean upsert(ClipRecord c) {
+    public Saved save(ClipRecord c) {
+        String lock = ClipStore.lockKey(c.cameraId(), c.eventId());
+        jdbc.sql("select pg_advisory_xact_lock(hashtextextended(:k, 0))").param("k", lock).query((rs, n) -> 1).list();
+        // 잠금 뒤에 읽는다: 삭제가 먼저 커밋됐으면 여기서 보인다(read committed)
+        java.util.Set<String> gone = deletedAmong(c.eventId(), c.cameraId(), c.extraEventIds());
+        java.util.List<String> live = c.extraEventIds().stream().filter(id -> !gone.contains(id)).toList();
+        if (gone.contains(c.eventId()) && live.isEmpty()) {
+            // 이 클립을 쓰는 이벤트가 하나도 남지 않았다 — 행을 쓰지 않는다. 방금 올라온 오브젝트는 커밋 뒤 purger 가 지운다
+            // (그 key 를 가리키는 행이 남아 있으면 purger 가 지우지 않는다 — StorageDeletions.referenced)
+            deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.CLIP, c.objectKey(), lock);
+            if (c.keyframeKey() != null) {
+                deletions.enqueue(com.spatialcam.server.storage.StorageDeletions.Kind.KEYFRAME, c.keyframeKey(), lock);
+            }
+            return Saved.DELETED;
+        }
+        // 대표만 지워지고 연결이 남았으면 행은 그대로 쓴다(대표 event_id 는 클립의 키일 뿐 — 남은 이벤트가 이 클립을 본다)
         boolean inserted = upsertClip(c);
-        if (c.extraEventIds().isEmpty()) {
+        if (live.isEmpty()) {
             jdbc.sql(DROP_ALL_LINKS).param("clipEventId", c.eventId()).update();
         } else {
             jdbc.sql(DROP_STALE_LINKS)
                     .param("clipEventId", c.eventId())
-                    .param("eventIds", c.extraEventIds())
+                    .param("eventIds", live)
                     .update();
         }
-        for (String linked : c.extraEventIds()) {
+        for (String linked : live) {
             jdbc.sql(UPSERT_LINK)
                     .param("eventId", linked)
                     .param("clipEventId", c.eventId())
                     .param("cameraId", c.cameraId())
                     .update();
         }
-        return inserted;
+        return inserted ? Saved.FIRST : Saved.AGAIN;
+    }
+
+    @Override
+    public boolean allDeleted(String eventId, String cameraId, java.util.List<String> extraEventIds) {
+        java.util.Set<String> gone = deletedAmong(eventId, cameraId, extraEventIds);
+        return gone.contains(eventId) && gone.containsAll(extraEventIds);
+    }
+
+    /** 대표·연결 이벤트 중 그 카메라에서 지워진 것(V23). */
+    private java.util.Set<String> deletedAmong(String eventId, String cameraId, java.util.List<String> extraEventIds) {
+        java.util.List<String> ids = new java.util.ArrayList<>(extraEventIds);
+        ids.add(eventId);
+        return new java.util.HashSet<>(jdbc.sql(
+                        "select event_id from deleted_events where camera_id = :camera and event_id in (:ids)")
+                .param("camera", cameraId).param("ids", ids).query(String.class).list());
     }
 
     @Override

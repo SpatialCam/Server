@@ -34,6 +34,19 @@ import java.util.List;
 @Repository
 public class JdbcEventStore implements EventStore {
 
+    /**
+     * "사용자가 지운 이벤트" 조건(V23 deleted_events) — 저장 문장과 {@link #deleted} 가 같은 식을 쓴다. 같은 카메라의 그 event_id 이거나,
+     * 체류(type 1 = LOITERING) 이벤트면 그 episode_id 가 지워졌다(체류는 통째로 지우므로 삭제 뒤에 오는 ENDED 도 막는다).
+     * 저장 문장 안에 두는 이유: "확인 → 저장" 을 두 문장으로 나누면 그 사이에 삭제가 끼어든다. 한 문장이어도 삭제 커밋과 정확히 겹치면
+     * 이 문장이 tombstone 을 못 보고 들어갈 수 있다(read committed) — 그 틈은 삭제 쪽의 보정 sweep 이 다시 지운다.
+     */
+    private static final String DELETED = """
+            select 1 from deleted_events d
+            where d.camera_id = cast(:cameraId as text)
+              and (d.event_id = cast(:eventId as text)
+                   or (cast(:type as integer) = 1 and d.episode_id is not null
+                       and d.episode_id = cast(:payload as jsonb) ->> 'episode_id'))""";
+
     private static final String INSERT = """
             with ins as (
                 insert into events (event_id, camera_id, type, track_id, class_id,
@@ -41,11 +54,14 @@ public class JdbcEventStore implements EventStore {
                                     frame_width, frame_height,
                                     semantic_tag, profile_id, profile_known,
                                     payload, wall_time, raw, judged_wall_ms)
-                values (:eventId, :cameraId, :type, :trackId, :classId,
-                    :boxX, :boxY, :boxW, :boxH,
-                    :frameWidth, :frameHeight,
-                    :semanticTag, :profileId, :profileKnown,
-                    cast(:payload as jsonb), :wallTime, :raw, :judgedWallMs)
+                select cast(:eventId as text), cast(:cameraId as text), cast(:type as integer),
+                    cast(:trackId as integer), cast(:classId as integer),
+                    cast(:boxX as integer), cast(:boxY as integer), cast(:boxW as integer), cast(:boxH as integer),
+                    cast(:frameWidth as integer), cast(:frameHeight as integer),
+                    cast(:semanticTag as text), cast(:profileId as text), cast(:profileKnown as boolean),
+                    cast(:payload as jsonb), cast(:wallTime as timestamptz), cast(:raw as bytea),
+                    cast(:judgedWallMs as bigint)
+                where not exists (%s)
                 on conflict (event_id) do nothing
                 returning event_id, camera_id, wall_time, track_id, class_id,
                           box_x, box_y, box_w, box_h, profile_id, profile_known
@@ -71,7 +87,7 @@ public class JdbcEventStore implements EventStore {
                                        cast(:cBoxW as int[]), cast(:cBoxH as int[]),
                                        cast(:cProfile as text[]), cast(:cKnown as boolean[]))
                  with ordinality as c(track_id, class_id, box_x, box_y, box_w, box_h, profile_id, profile_known, ordinal)
-            """;
+            """.formatted(DELETED);
 
     private final JdbcClient jdbc;
 
@@ -120,8 +136,35 @@ public class JdbcEventStore implements EventStore {
                 .param("pBoxW", array("int4", placeBoxColumn(pl, 2)))
                 .param("pBoxH", array("int4", placeBoxColumn(pl, 3)))
                 .update();
-        // 대상 행 수 = 주체 1 + 동반 n. 0 이면 events 가 충돌(중복 재전송)해 아무것도 안 들어갔다.
+        // 대상 행 수 = 주체 1 + 동반 n. 0 이면 events 가 충돌(중복 재전송)했거나 지운 이벤트라 아무것도 안 들어갔다.
         return rows > 0;
+    }
+
+    @Override
+    public boolean deleted(EventRecord e) {
+        return jdbc.sql("select exists (" + DELETED + ")")
+                .param("eventId", e.eventId())
+                .param("cameraId", e.cameraId())
+                .param("type", e.type())
+                .param("payload", e.payloadJson(), Types.VARCHAR)
+                .query(Boolean.class)
+                .single();
+    }
+
+    @Override
+    public void rememberDeleted(EventRecord e) {
+        // 벡터는 만들어진 적이 없다(저장되지 않았으므로) → vectors_purged_at 을 바로 채워 워커의 할 일로 남지 않게
+        jdbc.sql("""
+                        insert into deleted_events (event_id, camera_id, episode_id, vectors_purged_at)
+                        values (:eventId, :cameraId,
+                                case when :type = 1 then nullif(cast(:payload as jsonb) ->> 'episode_id', '') end, now())
+                        on conflict (event_id) do nothing
+                        """)
+                .param("eventId", e.eventId())
+                .param("cameraId", e.cameraId())
+                .param("type", e.type())
+                .param("payload", e.payloadJson(), Types.VARCHAR)
+                .update();
     }
 
     @Override

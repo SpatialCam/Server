@@ -50,6 +50,13 @@ public class ClipIngest {
             throw new ClipOwnershipConflict(eventId, cameraId);
         }
 
+        // 이 클립을 쓰는 이벤트(대표·연결)를 사용자가 모두 지웠으면 올리지 않고 받은 것으로 끝낸다(재전송마다 업로드하지 않게).
+        // 잠금 없는 사전 확인이다 — 이 뒤에 삭제가 끼어드는 경우는 clips.save 가 잠금 안에서 다시 확인해 처리한다.
+        if (clips.allDeleted(eventId, cameraId, extraEventIds(header))) {
+            log.info("clip event_id={} belongs to deleted event(s) -> ack without storing", eventId);
+            return false;
+        }
+
         // 키에 카메라를 넣는다: 위 검사와 행 저장 사이에 다른 카메라가 같은 id 로 들어와도 남의 오브젝트를 덮어쓰지 못하게.
         // (camera_id 는 '/' 를 포함할 수 없다 — CameraService.CAMERA_ID. 인증을 끈 개발 모드만 대비해 바꿔 둔다)
         String prefix = cameraId.replace('/', '_') + "/" + eventId;
@@ -62,7 +69,7 @@ public class ClipIngest {
             storage.put(keyframeKey, header.getKeyframeJpeg().toByteArray(), "image/jpeg");
         }
 
-        boolean first = clips.upsert(new ClipRecord(
+        ClipStore.Saved saved = clips.save(new ClipRecord(
                 eventId,
                 cameraId,
                 objectKey,
@@ -77,6 +84,12 @@ public class ClipIngest {
                 header.getTruncated(),
                 keyframeKey,
                 extraEventIds(header)));
+        if (saved == ClipStore.Saved.DELETED) {
+            // 올리는 사이에 삭제가 끝났다 — 행은 없고 오브젝트는 삭제 대기열에 있다. 신호도 내지 않는다
+            log.info("clip event_id={} was deleted while uploading -> ack, objects queued for deletion", eventId);
+            return false;
+        }
+        boolean first = saved == ClipStore.Saved.FIRST;
         // 피드가 재생 링크를 채우게 신호 (행 저장 = 커밋 뒤). 부가 기능이라 실패해도 ack 를 막지 않는다.
         // 연결된 이벤트도 이 클립으로 재생 링크가 생겼으니 각각 알린다(메타가 아직 없으면 받는 쪽이 아무것도 못 찾을 뿐 — 무해)
         signal(eventId, header.getCameraId());
