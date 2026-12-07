@@ -920,6 +920,119 @@ class EventDeletionTests {
     }
 
     /**
+     * 검토 12-08 nit A: 처음부터 벡터 없는 감지로 등록된 사람은 저장된 대표 벡터도 없다 — 지운 감지에서 온 벡터가 엣지에 남아 있을
+     * 수 없으므로, 새 감지를 합쳐도 평소의 합치기다(엣지가 쌓은 관측을 버리고 다시 만들지 않는다).
+     */
+    @Test
+    void mergingIntoAPersonRegisteredWithoutVectorsDoesNotRebuild() {
+        long owner = ownerId();
+        String bare = detection(process + "-0", "unknown-1", t, 1);
+        jdbc.sql("update unknowns set embedding = null where event_id = ?").param(bare).update();
+        String person = people.register(owner, "어머니", List.of(bare)).profileId();
+        long before = versionOf(person);
+
+        people.attach(owner, person, List.of(detection(process + "-1", "unknown-2", t + 1000, 2)));
+
+        assertThat(vectorAxes(person)).isEqualTo("2");
+        assertThat(rebuildOf(person)).isEqualTo("-");
+        assertThat(sync.changes(camera, before, 100).changes())
+                .extracting(c -> (c.deleted() ? "remove " : "upsert ") + c.rebuildVersion())
+                .containsExactly("upsert 0");
+    }
+
+    /**
+     * 검토 12-08 nit A·C: 벡터를 가진 감지 둘이 남았는데 서로 상쇄해 평균이 없으면(남은 벡터 = +e1, −e1) 저장된 대표 벡터를 유지한다
+     * (version·다시 만들기 표시 그대로). 그 벡터는 지운 감지의 것이므로, 다음 합치기는 엣지에서 그 사람을 새 벡터로 다시 만든다.
+     */
+    @Test
+    void aCancelledMeanKeepsTheStoredVectorAndTheNextMergeRebuilds() {
+        long owner = ownerId();
+        String plus = detection(process + "-0", "unknown-1", t, 1);
+        String minus = detection(process + "-1", "unknown-2", t + 1000, 1);
+        vector(minus, 512, 1, -1);
+        String third = detection(process + "-2", "unknown-3", t + 2000, 2);
+        String person = people.register(owner, "어머니", List.of(plus, minus, third)).profileId();
+        assertThat(vectorAxes(person)).isEqualTo("2");
+        String state = profileState(person);
+
+        assertThat(delete(alice, third)).isEqualTo(204);
+
+        assertThat(profileState(person)).as("remaining vectors cancel out: stored vector kept").isEqualTo(state);
+        assertThat(jdbc.sql("select (embedding is null) from unknowns where event_id = ?").param(third)
+                .query(Boolean.class).single()).isTrue();
+        long kept = versionOf(person);
+
+        people.attach(owner, person, List.of(detection(process + "-3", "unknown-4", t + 3000, 3)));
+
+        assertThat(vectorAxes(person)).isEqualTo("3");
+        assertThat(rebuildOf(person)).isEqualTo(String.valueOf(versionOf(person)));
+        assertThat(sync.changes(camera, kept, 100).changes())
+                .extracting(c -> (c.deleted() ? "remove " : "upsert ") + (c.rebuildVersion() > 0))
+                .containsExactly("remove true", "upsert true");
+    }
+
+    /**
+     * 검토 12-08 nit C: 남은 감지의 벡터가 다른 차원(다른 모델)이면 엣지가 쓸 수 있는 평균을 못 만든다 — 저장된 대표 벡터 유지.
+     * 다음 합치기(엣지 차원 벡터)는 다시 만든다.
+     */
+    @Test
+    void aRemainingVectorOfAnotherDimensionKeepsTheStoredVector() {
+        long owner = ownerId();
+        String edge = detection(process + "-0", "unknown-1", t, 1);
+        String other = detection(process + "-1", "unknown-2", t + 1000, 2);
+        vector(other, 256, 2, 1);
+        String person = people.register(owner, "어머니", List.of(edge, other)).profileId();
+        assertThat(vectorAxes(person)).as("the 256-d vector is not mixed in").isEqualTo("1");
+        String state = profileState(person);
+
+        assertThat(delete(alice, edge)).isEqualTo(204);
+
+        assertThat(profileState(person)).as("only a 256-d vector left: stored vector kept").isEqualTo(state);
+        long kept = versionOf(person);
+        people.attach(owner, person, List.of(detection(process + "-2", "unknown-3", t + 2000, 3)));
+        assertThat(vectorAxes(person)).isEqualTo("3");
+        assertThat(rebuildOf(person)).isEqualTo(String.valueOf(versionOf(person)));
+        assertThat(sync.changes(camera, kept, 100).changes()).extracting(c -> c.deleted() ? "remove" : "upsert")
+                .containsExactly("remove", "upsert");
+    }
+
+    /**
+     * 검토 12-08 nit B: 이벤트를 지운 합쳐진 감지를 그 사람에서 빼면 평균은 그대로다(이미 재료가 아니다) — 다시 만들기 표시를 새로
+     * 남기지 않는다. 연결은 끊기고 벡터는 지워진다.
+     */
+    @Test
+    void detachingADeletedDetectionDoesNotRebuildAgain() {
+        long owner = ownerId();
+        String gone = detection(process + "-0", "unknown-1", t, 1);
+        String second = detection(process + "-1", "unknown-2", t + 1000, 2);
+        String third = detection(process + "-2", "unknown-3", t + 2000, 3);
+        String person = people.register(owner, "어머니", List.of(gone, second, third)).profileId();
+        assertThat(delete(alice, gone)).isEqualTo(204);
+        String rebuilt = rebuildOf(person);
+        assertThat(rebuilt).isEqualTo(String.valueOf(versionOf(person)));
+        long before = versionOf(person);
+
+        people.detach(owner, person, gone);
+
+        assertThat(rebuildOf(person)).isEqualTo(rebuilt);
+        assertThat(vectorAxes(person)).isEqualTo("2,3");
+        assertThat(jdbc.sql("select (profile_id is null) || '|' || (embedding is null) from unknowns where event_id = ?")
+                .param(gone).query(String.class).single()).isEqualTo("true|true");
+        assertThat(sync.changes(camera, before, 100).changes())
+                .extracting(c -> (c.deleted() ? "remove " : "upsert ") + c.rebuildVersion())
+                .containsExactly("upsert " + rebuilt);
+    }
+
+    /** 감지 행의 Re-ID 벡터 = dim 차원에서 axis 번 축만 sign(±1). */
+    private void vector(String eventId, int dim, int axis, int sign) {
+        jdbc.sql("""
+                        update unknowns set embedding =
+                            (select array_agg((case when i = :axis then :sign else 0 end)::real order by i) from generate_series(1, :dim) i)
+                        where event_id = :id
+                        """).param("axis", axis).param("sign", sign).param("dim", dim).param("id", eventId).update();
+    }
+
+    /**
      * 보정이 한 번에 여러 감지를 처리할 때: 같은 사람의 감지 둘은 한 번만 다시 만들고(둘 다 빠진 평균), 다른 사람은 따로, 마지막
      * 감지를 잃은 사람은 벡터를 유지한다. 이벤트 없이 감지 행만 늦게 들어와 사람에 붙어 있던 것도 같은 한 번에 처리된다.
      * 알림 종류: 다시 만든 사람은 detached, 사진만 바뀐 사람은 snapshot.

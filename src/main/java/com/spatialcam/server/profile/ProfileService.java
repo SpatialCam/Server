@@ -153,19 +153,22 @@ public class ProfileService {
             }
         }
 
-        // 붙이기 전에 이 사람에게 벡터를 가진 감지가 하나도 없었는가 — 마지막 감지의 이벤트를 지워 저장된 대표 벡터만 남은 사람
-        // (DetectionRemoval 의 예외). 그 벡터는 지운 감지에서 온 것이다
-        boolean hadNoSource = store.unknownsOf(profileId).stream().noneMatch(u -> Embeddings.usableByEdge(u.embedding()));
+        // 붙이기 전: 저장된 대표 벡터가 살아 있는 감지에서 나오지 않은 사람인가 — 남은 감지의 평균은 엣지가 못 쓰는 값인데 저장된
+        // 대표는 쓸 수 있는 값. 감지의 이벤트를 지웠는데 남은 감지로 대표를 만들 수 없어 저장된 것을 유지한 경우(DetectionRemoval 의
+        // 예외 — 마지막 감지, 남은 벡터 없음·차원 불일치·상쇄)이고, 그 벡터는 지운 감지에서 온 것이다. 판정은 DetectionRemoval 과 같은
+        // 평균·쓸 수 있음 규칙(Embeddings). 처음부터 벡터 없는 감지로 등록된 사람은 저장된 대표도 못 쓰는 값이라 해당하지 않는다(검토 12-08)
+        float[] stored = store.storedEmbedding(profileId);
+        boolean orphanVector = !Embeddings.usableByEdge(Embeddings.meanDirection(store.unknownsOf(profileId)))
+                && Embeddings.usableByEdge(stored);
         long version = store.nextVersion(cameraId);
         assign(ids, profileId);
         List<UnknownCandidate> all = store.unknownsOf(profileId);   // 새로 붙인 것 포함
         float[] embedding = Embeddings.meanDirection(all);
-        boolean rebuild = hadNoSource && Embeddings.usableByEdge(embedding);
+        boolean rebuild = orphanVector && Embeddings.usableByEdge(embedding);
         if (!Embeddings.usableByEdge(embedding)) {
             // 붙인 후보 때문에 대표가 엣지가 못 쓰는 값이 되면(상쇄 등) 지금 <b>저장된</b> 대표를 유지한다 — 다시 계산한 "붙이기 전 평균"
             // 은 앞선 붙이기에서 이미 유지된 값과 다를 수 있다(2단계 상쇄). 다시 만든 적 있는 프로필의 Upsert 는 쓸 수 있는
             // embedding 을 반드시 싣는다(proto ProfileUpsert.rebuild_version 불변식).
-            float[] stored = store.storedEmbedding(profileId);
             if (Embeddings.usableByEdge(stored)) {
                 log.warn("profile {}: attached candidates give no usable mean vector -> kept the stored one", profileId);
                 embedding = stored;
@@ -213,7 +216,11 @@ public class ProfileService {
         if (target.isEmpty() || !profileId.equals(target.get(0).profileId())) {
             throw new NotFoundException("candidate not linked to this profile: " + eventId);
         }
-        List<UnknownCandidate> remaining = store.unknownsOf(profileId).stream()
+        List<UnknownCandidate> linked = store.unknownsOf(profileId);
+        // 이벤트를 지운 감지(unknownsOf 가 빼는 'deleted' 행)는 이미 대표 벡터의 재료가 아니다 — 빼도 평균이 그대로라 엣지에서 다시
+        // 만들 이유가 없다(검토 12-08). 연결만 끊고 벡터를 지운다(detachUnknown)
+        boolean deletedTarget = linked.stream().noneMatch(u -> u.eventId().equals(eventId));
+        List<UnknownCandidate> remaining = linked.stream()
                 .filter(u -> !u.eventId().equals(eventId)).toList();
         if (remaining.isEmpty()) {
             throw new ConflictException("last candidate of the profile — delete the profile instead", LAST_CANDIDATE);
@@ -230,7 +237,9 @@ public class ProfileService {
         }
         Snapshot snapshot = snapshotOf(profileId, remaining);   // 고른 사진이 뺀 후보의 것이면 자동으로 돌아간다
         store.updateRepresentation(profileId, embedding, snapshot.key(), snapshot.pinnedEventId(), version);
-        store.markRebuild(profileId, version);
+        if (!deletedTarget) {
+            store.markRebuild(profileId, version);
+        }
 
         log.info("profile {} detached candidate {} v{} ({} left)", profileId, eventId, version, remaining.size());
         events.publishEvent(new ProfileChanged(profileId, cameraId, version, ProfileChanged.Kind.DETACHED));
