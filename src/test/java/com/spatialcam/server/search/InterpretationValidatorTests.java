@@ -99,11 +99,58 @@ class InterpretationValidatorTests {
         assertThat(validator.validate(punctuation, new Interpretation(empty, Interpretation.Source.LLM, null)).valid())
                 .isTrue();                                                                       // 원 질의에도 글자가 없음
         assertThat(llm(new ParsedQuery(null, null, null, "", List.of("엄마"))).valid()).isTrue();   // 사람 조건은 남음
+        assertThat(llm(empty.withConditions(List.of("LOITERING"), List.of(), List.of())).valid()).isTrue();   // 종류 조건도
+        assertThat(llm(empty.withConditions(List.of(), List.of(), List.of(new ParsedQuery.Place(57, null)))).valid())
+                .isTrue();
+        // 버려지고 나면 아무 조건도 없는 해석 — 다시 빈 해석(V6)
+        assertThat(llm(empty.withConditions(List.of("SLEEPING"), List.of(), List.of())).violations())
+                .containsExactly(Rule.V6_EMPTY);
+    }
+
+    /** V7: 닫힌 어휘 밖의 종류·주체·위치 값은 버린다(거부 아님) — 개수만 알린다, 나머지 해석은 그대로. */
+    @Test
+    void v7ConditionValuesOutsideTheVocabularyAreDropped() {
+        ParsedQuery p = new ParsedQuery(null, null, null, "거실", List.of("엄마"))
+                .withConditions(List.of("FALL", "fall", "SLEEPING", "UNKNOWN_DETECTED"), List.of("dog", "DOG", "horse"),
+                        List.of(new ParsedQuery.Place(57, "ON"), new ParsedQuery.Place(59, "UNDER"),
+                                new ParsedQuery.Place(-1, null), new ParsedQuery.Place(0, "ON"),
+                                new ParsedQuery.Place(62, "IN_FRONT")));
+        InterpretationValidator.Result r = llm(p);
+        assertThat(r.valid()).isTrue();
+        assertThat(r.dropped()).isEqualTo(2 + 2 + 3);
+        assertThat(r.normalized().types()).containsExactly("FALL", "UNKNOWN_DETECTED");
+        assertThat(r.normalized().subjects()).containsExactly("dog");
+        assertThat(r.normalized().places()).containsExactly(new ParsedQuery.Place(57, "ON"),
+                new ParsedQuery.Place(62, "IN_FRONT"));
+        assertThat(r.normalized().people()).containsExactly("엄마");
+        assertThat(r.normalized().text()).isEqualTo("거실");
+
+        ParsedQuery good = p.withConditions(List.of("TRANSIT"), List.of("person", "cat"), List.of(new ParsedQuery.Place(13, null)));
+        assertThat(llm(good).normalized()).isEqualTo(good);   // 이미 맞는 값은 그대로(규칙 해석의 계약 — normalized == parsed)
+        assertThat(llm(good).dropped()).isZero();
+    }
+
+    /** ParsedQuery 의 조건 정규화 — 정렬·중복 제거, 같은 가구의 관계 무관은 ON·IN_FRONT 를 덮는다. */
+    @Test
+    void conditionsAreCanonical() {
+        ParsedQuery p = new ParsedQuery(null, null, null, "", List.of()).withConditions(
+                List.of("TRANSIT", "FALL", "FALL"), List.of("dog", "cat", "dog"),
+                List.of(new ParsedQuery.Place(62, "IN_FRONT"), new ParsedQuery.Place(57, "ON"),
+                        new ParsedQuery.Place(62, null), new ParsedQuery.Place(57, "ON")));
+        assertThat(p.types()).containsExactly("FALL", "TRANSIT");
+        assertThat(p.subjects()).containsExactly("cat", "dog");
+        assertThat(p.places()).containsExactly(new ParsedQuery.Place(57, "ON"), new ParsedQuery.Place(62, null));
+        assertThat(p.hasEventConditions()).isTrue();
+        assertThat(new ParsedQuery(null, null, null, "x", List.of()).hasEventConditions()).isFalse();
     }
 
     @Test
     void contextAndResultsDoNotPrintPrivateText() {
         assertThat(CTX.toString()).doesNotContain("엄마").doesNotContain("넘어진").contains("length=13").contains("names=2");
         assertThat(llm(range(REF, REF)).violations().toString()).doesNotContain("넘어진");
+        // 검증 전 해석기 출력의 어휘 밖 값(무엇이 들었을지 모른다)은 toString 에 원문으로 나가지 않는다
+        ParsedQuery raw = new ParsedQuery(null, null, null, "넘어진 영상", List.of("엄마"))
+                .withConditions(List.of("FALL", "엄마가 넘어짐"), List.of("엄마"), List.of(new ParsedQuery.Place(57, "엄마")));
+        assertThat(raw.toString()).doesNotContain("엄마").doesNotContain("넘어진").contains("FALL").contains("57/?");
     }
 }

@@ -114,6 +114,9 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
         if (n > 0) {
             log.info("query interpreter recovered after {} fallbacks", n);
         }
+        if (checked.dropped() > 0) {   // 어휘 밖 조건 값(V7) — 개수만, 값은 남기지 않는다
+            log.info("query interpreter: dropped {} condition values outside the vocabulary", checked.dropped());
+        }
         return new Interpretation(checked.normalized(), result.source(), result.fallbackReason());
     }
 

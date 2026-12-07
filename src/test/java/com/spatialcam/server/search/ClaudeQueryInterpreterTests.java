@@ -143,7 +143,16 @@ class ClaudeQueryInterpreterTests {
         JsonNode schema = body.get("output_config").get("format").get("schema");
         assertThat(body.get("output_config").get("format").get("type").asString()).isEqualTo("json_schema");
         assertThat(schema.get("additionalProperties").asBoolean()).isFalse();
-        assertThat(schema.get("required")).hasSize(6);
+        assertThat(schema.get("required")).hasSize(9);
+        JsonNode props = schema.get("properties");
+        assertThat(props.get("types").get("items").get("enum")).extracting(JsonNode::asString)
+                .containsExactly("LOITERING", "FALL", "TRANSIT", "UNKNOWN_DETECTED");
+        assertThat(props.get("subjects").get("items").get("enum")).extracting(JsonNode::asString)
+                .containsExactly("person", "cat", "dog");
+        JsonNode place = props.get("places").get("items");
+        assertThat(place.get("additionalProperties").asBoolean()).isFalse();
+        assertThat(place.get("required")).extracting(JsonNode::asString).containsExactly("furniture", "relation");
+        assertThat(place.get("properties").get("furniture").get("enum")).hasSize(11);
         JsonNode user = json.readTree(body.get("messages").get(0).get("content").asString());
         assertThat(user.get("query").asString()).isEqualTo("어제 아빠랑 아들이 같이 거실에 있는 장면");
         assertThat(user.get("referenceTime").asString()).isEqualTo("2026-11-25T21:00+09:00");
@@ -243,13 +252,66 @@ class ClaudeQueryInterpreterTests {
         }
         QueryParser parser = new QueryParser();
         for (String q : ClaudeQueryInterpreter.RULE_EXAMPLES) {
-            ParsedQuery expected = parser.parse(q, ClaudeQueryInterpreter.EXAMPLE_REFERENCE, ClaudeQueryInterpreter.EXAMPLE_NAMES);
+            ParsedQuery expected = ClaudeQueryInterpreter.ruleAnswer(parser, q);   // 시간·이름 + 종류·주체·위치(규칙)
             assertThat(system).contains("query: " + q + "\nanswer: "
                     + json.writeValueAsString(ClaudeQueryInterpreter.answer(expected)));
         }
         assertThat(system).contains("\"hoursKst\":[18,19,20,21]");                  // 오늘 저녁 = 저녁 시간대 유지
         assertThat(system).contains("query: 오후 5시 아들\nanswer: {\"from\":null,\"to\":null,\"hoursKst\":[16,17]");
         assertThat(system).contains("query: 어제 오후 5시쯤 아빠\nanswer: {\"from\":\"2026-11-24T16:00+09:00\",\"to\":\"2026-11-24T18:00+09:00\"");
+        // 닫힌 어휘(검색 조건 필터 12-08): 종류·주체·가구가 뜻과 함께, 예시는 종류·주체·위치와 그 결합을 덮는다
+        for (SearchVocabulary.EventKind k : SearchVocabulary.EventKind.values()) {
+            assertThat(system).contains(k.name() + " = " + k.meaning());
+        }
+        for (SearchVocabulary.Subject x : SearchVocabulary.Subject.values()) {
+            assertThat(system).contains(x.wire() + " = " + x.meaning());
+        }
+        assertThat(system).contains("couch = 소파/쇼파/카우치", "tv = TV/tv/티비");
+        assertThat(system).contains("query: 머무는 영상\nanswer: {\"from\":null,\"to\":null,\"hoursKst\":null,\"people\":[],"
+                + "\"peopleMode\":\"ANY\",\"types\":[\"LOITERING\"],\"subjects\":[],\"places\":[],\"text\":\"\"}");
+        assertThat(system).contains("query: 소파 위에 있는 고양이\nanswer: {\"from\":null,\"to\":null,\"hoursKst\":null,"
+                + "\"people\":[],\"peopleMode\":\"ANY\",\"types\":[],\"subjects\":[\"cat\"],"
+                + "\"places\":[{\"furniture\":\"couch\",\"relation\":\"ON\"}],\"text\":\"\"}");
+        assertThat(system).contains("query: 모르는 사람이 넘어진\nanswer: {\"from\":null,\"to\":null,\"hoursKst\":null,"
+                + "\"people\":[],\"peopleMode\":\"ANY\",\"types\":[\"FALL\"],\"subjects\":[],\"places\":[],"
+                + "\"text\":\"모르는 사람이\"}");
+        assertThat(system).contains("\"types\":[\"UNKNOWN_DETECTED\"]");               // 낯선 사람 단독
+        // 지침 크기 상한 — 지연 예산(2 s timeout) 안에서 입력 토큰이 늘어나지 않게 지켜보는 값(12-08 실측: 6,775자 — 이전 3,317자)
+        assertThat(system.length()).isLessThan(9_000);
+    }
+
+    /** 종류·주체·위치는 enum 만 고르게 하지만, 목록 밖 값이 와도 검증기가 그 값만 버리고 나머지 해석은 쓴다(V7 — 거부가 아니다). */
+    @Test
+    void conditionValuesOutsideTheVocabularyAreDroppedAndTheRestIsKept() {
+        answer("""
+                {"from":null,"to":null,"hoursKst":null,"people":["엄마"],"peopleMode":"ANY",
+                 "types":["LOITERING","SLEEPING"],"subjects":["cat","horse"],
+                 "places":[{"furniture":"couch","relation":"ON"},{"furniture":"spaceship","relation":null},
+                           {"furniture":"bed","relation":"BESIDE"},{"furniture":"tv","relation":null}],
+                 "text":""}""");
+
+        Interpretation result = interpreter().interpret(ctx("엄마 고양이랑 소파 위에서 머무는 영상"));
+
+        assertThat(result.source()).isEqualTo(Interpretation.Source.LLM);
+        ParsedQuery p = result.parsed();
+        assertThat(p.types()).containsExactly("LOITERING");
+        assertThat(p.subjects()).containsExactly("cat");
+        assertThat(p.places()).containsExactly(new ParsedQuery.Place(57, "ON"), new ParsedQuery.Place(62, null));
+        assertThat(p.people()).containsExactly("엄마");
+        assertThat(p.text()).isEmpty();   // 조건만 남은 해석은 V6(빈 해석) 위반이 아니다
+    }
+
+    @Test
+    void aConditionOnlyAnswerIsAValidFilterOnlyQuery() {
+        answer("""
+                {"from":null,"to":null,"hoursKst":null,"people":[],"peopleMode":"ANY",
+                 "types":["LOITERING"],"subjects":[],"places":[],"text":""}""");
+
+        Interpretation result = interpreter().interpret(ctx("머무는 영상"));
+
+        assertThat(result.label()).isEqualTo("llm");
+        assertThat(result.parsed().filterOnly()).isTrue();
+        assertThat(result.parsed().types()).containsExactly("LOITERING");
     }
 
     /** 모델별 thinking 끄기: Haiku disabled, Sonnet 5.5 between_tools(disabled 는 400), Opus 는 보내지 않음. */

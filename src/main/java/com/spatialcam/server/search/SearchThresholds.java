@@ -10,7 +10,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * <ul>
  *   <li>판정: 결과 1위(접기·소유 재확인 뒤)의 <b>신호별 원래 cosine</b> 중 하나라도 그 신호의 임계 이상이면 결과를 보여 주고,
  *       모두 못 넘으면 noMatch(결과 없음). 1위가 나오지 않은 신호는 보지 않는다.</li>
- *   <li>τ′: 시간 조건이나 사람 조건이 있는 질의 — 조건이 후보를 이미 좁혔으므로 더 낮은 문장 유사도도 받아들인다(8.3).</li>
+ *   <li>τ′: 시간·사람·종류·주체·위치 조건이 있는 질의 — 조건이 후보를 이미 좁혔으므로 더 낮은 문장 유사도도 받아들인다(8.3,
+ *       종류·주체·위치는 검색 조건 필터 12-08).</li>
  *   <li>필터만 질의는 임계가 없다(8.4 — 유사도가 없다).</li>
  *   <li><b>기본 −1</b>(cosine 의 최솟값 = 모두 통과) = 6-2 까지와 같은 동작. 0 이 아닌 이유: 0 이면 1위 cosine 이 음수인 질의가
  *       noMatch 로 바뀐다 — 기본값이 동작을 바꾸지 않게.</li>
@@ -41,9 +42,9 @@ public record SearchThresholds(
         return new Signals(text, frame, person);
     }
 
-    /** 이 질의에 τ′ 를 쓰는가 — 시간·사람 조건이 있다. */
+    /** 이 질의에 τ′ 를 쓰는가 — 시간·사람·종류·주체·위치 조건이 있다. */
     public static boolean relaxed(ParsedQuery q) {
-        return q.hasTimeCondition() || q.hasPeople();
+        return q.hasTimeCondition() || q.hasPeople() || q.hasEventConditions();
     }
 
     /** 이 질의에 쓸 임계. */

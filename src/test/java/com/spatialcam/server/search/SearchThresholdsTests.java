@@ -37,6 +37,13 @@ class SearchThresholdsTests {
         assertThat(T.forQuery(timed).text()).isEqualTo(0.7);
         assertThat(T.forQuery(hours).text()).isEqualTo(0.7);
         assertThat(T.forQuery(person).text()).isEqualTo(0.7);
+        // 종류·주체·위치 조건(검색 조건 필터 12-08)도 시간·사람처럼 τ′
+        ParsedQuery kind = plain.withConditions(List.of("FALL"), List.of(), List.of());
+        ParsedQuery subject = plain.withConditions(List.of(), List.of("cat"), List.of());
+        ParsedQuery place = plain.withConditions(List.of(), List.of(), List.of(new ParsedQuery.Place(57, "ON")));
+        assertThat(T.forQuery(kind).text()).isEqualTo(0.7);
+        assertThat(T.forQuery(subject).text()).isEqualTo(0.7);
+        assertThat(T.forQuery(place).text()).isEqualTo(0.7);
     }
 
     @Test

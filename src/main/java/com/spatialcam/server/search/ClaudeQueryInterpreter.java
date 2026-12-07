@@ -39,8 +39,9 @@ import tools.jackson.databind.json.JsonMapper;
  * <ul>
  *   <li><b>보내는 것</b>: 검색어 원문, 기준 시각(KST), 등록 이름 목록(원문 그대로 — 사용자 결정, 보고서·설정 문구에 명시).
  *       영상·사진·얼굴·임베딩·이벤트 내용·카메라 id 는 보내지 않는다.</li>
- *   <li><b>받는 것</b>: 구조화 출력(output_config.format, JSON schema) — {@link ParsedQuery} 와 같은 모양 + peopleMode.
- *       검증(V1–V6)은 감싸는 Fallback 이 한다.</li>
+ *   <li><b>받는 것</b>: 구조화 출력(output_config.format, JSON schema) — {@link ParsedQuery} 와 같은 모양 + peopleMode
+ *       + 종류·주체·위치 조건(검색 조건 필터 12-08 — 닫힌 어휘 {@link SearchVocabulary} 의 enum 만 고른다. SQL·필터는 서버가 만든다).
+ *       검증(V1–V7)은 감싸는 Fallback 이 한다.</li>
  *   <li><b>실패</b>: SDK 재시도 0(클라이언트 설정). 전체 상한은 비동기 호출의 get(timeout) — 구간별 OkHttp timeout 만으로는 첫 연결
  *       + 응답이 상한을 넘었다(실측 2.5 s / 1.5 s). timeout 은 원인 사슬에 {@link TimeoutException} 을 남겨 던진다(Fallback 이 TIMEOUT). 거절(refusal)·잘림(max_tokens)·JSON 아님 → 예외(ERROR).</li>
  *   <li>로그·예외 메시지에 질의·이름·응답 본문을 넣지 않는다(12절).</li>
@@ -59,7 +60,10 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
     /** 규칙 파서로 정답을 만드는 예시 — 시간대·시각 해석이 규칙과 같아지게(사용자 결정 12-04, 실측 b). */
     static final List<String> RULE_EXAMPLES = List.of("오늘 저녁 넘어진 영상", "어제 오후 5시쯤 아빠", "오후 3시쯤 넘어진 사람",
             "오후 5시 아들",   // 날짜 없는 시각 = 시 목록(Haiku 가 오늘을 지어내던 것 — 실측 b)
-            "밤에 침대 근처에 있던 사람", "어제 밤 1시 아들", "아빠랑 아들 함께 있는 장면", "최근 아들이 머문 장면");
+            "밤에 침대 근처에 있던 사람", "어제 밤 1시 아들", "아빠랑 아들 함께 있는 장면", "최근 아들이 머문 장면",
+            // 종류·주체·위치(검색 조건 필터 12-08) — 정답은 규칙 해석(QueryParser + ConditionWords)의 실제 출력
+            "머무는 영상", "소파 위에 있는 고양이", "TV 앞에서 넘어진 사람", "낯선 사람", "모르는 사람이 넘어진",
+            "어제 강아지가 침대 위에서 오래 머문 장면", "현관으로 나간 사람", "빨간 옷 입은 사람");
 
     private final AnthropicClient client;
     private final String model;
@@ -89,11 +93,29 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
         }
         StringBuilder examples = new StringBuilder();
         for (String q : RULE_EXAMPLES) {
-            example(examples, q, parser.parse(q, EXAMPLE_REFERENCE, EXAMPLE_NAMES));
+            example(examples, q, ruleAnswer(parser, q));
         }
-        example(examples, "아들내미 이동", new ParsedQuery(null, null, null, "이동", List.of("아들")));
+        example(examples, "아들내미 이동", new ParsedQuery(null, null, null, "", List.of("아들"))
+                .withConditions(List.of("TRANSIT"), List.of(), List.of()));
         example(examples, "10분 전 넘어진 사람", new ParsedQuery(EXAMPLE_REFERENCE.minusSeconds(600), EXAMPLE_REFERENCE,
-                null, "넘어진 사람", List.of()));
+                null, "", List.of()).withConditions(List.of("FALL"), List.of(), List.of()));
+        example(examples, "냥이가 식탁에 올라간 장면", new ParsedQuery(null, null, null, "올라간", List.of())
+                .withConditions(List.of(), List.of("cat"), List.of(new ParsedQuery.Place(60, null))));
+        example(examples, "쓰러지거나 밖으로 나간 사람", new ParsedQuery(null, null, null, "밖으로", List.of())
+                .withConditions(List.of("FALL", "TRANSIT"), List.of(), List.of()));
+        StringBuilder kinds = new StringBuilder();
+        for (SearchVocabulary.EventKind k : SearchVocabulary.EventKind.values()) {
+            kinds.append("\n    ").append(k.name()).append(" = ").append(k.meaning());
+        }
+        StringBuilder subjects = new StringBuilder();
+        for (SearchVocabulary.Subject x : SearchVocabulary.Subject.values()) {
+            subjects.append("\n    ").append(x.wire()).append(" = ").append(x.meaning());
+        }
+        StringBuilder furniture = new StringBuilder();
+        for (SearchVocabulary.Furniture f : SearchVocabulary.FURNITURE) {
+            furniture.append(furniture.isEmpty() ? "" : ", ").append(f.key()).append(" = ")
+                    .append(String.join("/", f.words().stream().distinct().toList()));
+        }
         return """
                 You turn one Korean home-camera search query into search conditions. Reply only with the JSON object the schema
                 describes. Follow the examples exactly; they show the house rules.
@@ -111,12 +133,26 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
                   when none.
                 - peopleMode: "ALL" only when two or more people are named and the query asks for them together (함께, 같이, 둘이),
                   otherwise "ANY".
+                - types: the event kinds the query asks for, only from this list (empty list when the query names no kind):%s
+                  Two kinds only when the query asks for either of them.
+                - subjects: who or what the event is about, only from this list (empty list when not stated):%s
+                  A plain 사람 inside a description ("넘어진 사람", "모르는 사람이") is not a subject condition.
+                - places: furniture the subject was at, only from: %s. relation is "ON" for 위, "IN_FRONT" for
+                  앞, and null for any other wording (근처, 옆, 에서, 에). Several places mean any of them. Empty list when none.
                 - text: what remains after removing the time expressions (including 쯤, 경, 반 and particles attached to them), the
-                  names with their particles, and the together words - the description of what happened, in Korean, wording
-                  unchanged. Empty string when nothing remains.
+                  names with their particles, the together words, the words whose meaning is fully carried by types, subjects or
+                  places (with their particles and a following 있는/있던), and - only when one of those conditions is set - filler
+                  words such as 영상, 장면, 모습, 찾아줘 and a plain 사람. Keep every other word in Korean, wording unchanged. Empty
+                  string when nothing remains.
 
                 Examples (reference time %s, registered names %s):
-                %s""".formatted(periods, EXAMPLE_REFERENCE.atZone(KST).toOffsetDateTime(), EXAMPLE_NAMES, examples);
+                %s""".formatted(periods, kinds, subjects, furniture, EXAMPLE_REFERENCE.atZone(KST).toOffsetDateTime(),
+                EXAMPLE_NAMES, examples);
+    }
+
+    /** 규칙 해석(시간·이름 + 종류·주체·위치)의 예시 기준 결과 — 지침의 예시와 시험이 같은 값을 쓴다. */
+    static ParsedQuery ruleAnswer(QueryParser parser, String query) {
+        return ConditionWords.apply(parser.parse(query, EXAMPLE_REFERENCE, EXAMPLE_NAMES));
     }
 
     private void example(StringBuilder out, String query, ParsedQuery p) {
@@ -131,6 +167,17 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
         m.put("hoursKst", p.hoursKst() == null ? null : List.copyOf(p.hoursKst()));
         m.put("people", p.people());
         m.put("peopleMode", p.peopleMode().name());
+        m.put("types", p.types());
+        m.put("subjects", p.subjects());
+        List<Map<String, Object>> places = new ArrayList<>();
+        for (ParsedQuery.Place pl : p.places()) {
+            Map<String, Object> place = new LinkedHashMap<>();
+            place.put("furniture", SearchVocabulary.furniture(pl.classId()).map(SearchVocabulary.Furniture::key)
+                    .orElse(String.valueOf(pl.classId())));
+            place.put("relation", pl.relation());
+            places.add(place);
+        }
+        m.put("places", places);
         m.put("text", p.text());
         return m;
     }
@@ -253,6 +300,21 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
         properties.put("hoursKst", hours);
         properties.put("people", Map.of("type", "array", "items", Map.of("type", "string")));
         properties.put("peopleMode", Map.of("type", "string", "enum", List.of("ANY", "ALL")));
+        properties.put("types", Map.of("type", "array", "items", Map.of("type", "string", "enum",
+                java.util.Arrays.stream(SearchVocabulary.EventKind.values()).map(Enum::name).toList())));
+        properties.put("subjects", Map.of("type", "array", "items", Map.of("type", "string", "enum",
+                java.util.Arrays.stream(SearchVocabulary.Subject.values()).map(SearchVocabulary.Subject::wire).toList())));
+        Map<String, Object> place = new LinkedHashMap<>();
+        place.put("type", "object");
+        place.put("properties", Map.of(
+                "furniture", Map.of("type", "string", "enum",
+                        SearchVocabulary.FURNITURE.stream().map(SearchVocabulary.Furniture::key).toList()),
+                "relation", Map.of("anyOf", List.of(Map.of("type", "string", "enum",
+                        java.util.Arrays.stream(SearchVocabulary.Relation.values()).map(Enum::name).toList()),
+                        Map.of("type", "null")))));
+        place.put("required", List.of("furniture", "relation"));
+        place.put("additionalProperties", false);
+        properties.put("places", Map.of("type", "array", "items", place));
         properties.put("text", Map.of("type", "string"));
         return JsonOutputFormat.Schema.builder()
                 .putAdditionalProperty("type", JsonValue.from("object"))
@@ -293,8 +355,23 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
         }
         ParsedQuery.PeopleMode mode = "ALL".equals(text(n.get("peopleMode")))
                 ? ParsedQuery.PeopleMode.ALL : ParsedQuery.PeopleMode.ANY;
+        // 종류·주체·위치: 받은 값 그대로 담는다 — 목록 밖 값은 검증기(V7)가 버린다(모르는 가구 이름은 id -1 로)
+        List<String> types = strings(n.get("types"));
+        List<String> subjects = strings(n.get("subjects"));
+        List<ParsedQuery.Place> places = new ArrayList<>();
+        JsonNode pl = n.get("places");
+        if (pl != null && pl.isArray()) {
+            for (JsonNode x : pl) {
+                if (x == null || !x.isObject()) {
+                    continue;
+                }
+                int classId = SearchVocabulary.furnitureByKey(text(x.get("furniture")))
+                        .map(SearchVocabulary.Furniture::classId).orElse(-1);
+                places.add(new ParsedQuery.Place(classId, text(x.get("relation"))));
+            }
+        }
         try {
-            return new ParsedQuery(from, to, hours, text(n.get("text")), people, mode);
+            return new ParsedQuery(from, to, hours, text(n.get("text")), people, mode, types, subjects, places);
         } catch (IllegalArgumentException e) {   // from·to 한쪽만 — 모양 위반
             throw new IllegalStateException("query interpretation has an incomplete range");
         }
@@ -310,6 +387,18 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
         } catch (RuntimeException e) {
             throw new IllegalStateException("query interpretation has an unparseable time");
         }
+    }
+
+    private static List<String> strings(JsonNode v) {
+        List<String> out = new ArrayList<>();
+        if (v != null && v.isArray()) {
+            v.forEach(x -> {
+                if (x != null && x.isString()) {
+                    out.add(x.asString());
+                }
+            });
+        }
+        return out;
     }
 
     private static String text(JsonNode v) {
