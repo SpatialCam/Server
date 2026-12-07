@@ -203,8 +203,10 @@ public class StreamBroadcaster {
 
     /**
      * @param type       피드와 같은 종류 이름 ("FALL", "LOITERING" 등 — EventFeedService.typeName) — 화면이 알림 문구를 고를 때 쓴다
-     * @param folds      이 체류 시작(LOITERING STARTED)으로 접힌 이동 멈춤(TRANSIT SETTLED) id 들 — 화면은 그 카드를 지운다. 없으면 []
-     * @param foldedInto 이 이동 멈춤이 이미 도착한 체류 시작으로 접혔으면 그 id — 화면은 이 카드를 그리지 않는다. 없으면 null
+     * @param folds      이 카드로 접혀 목록에서 빠지는 id 들 — 이 체류 시작(LOITERING STARTED)으로 접힌 이동 멈춤(TRANSIT SETTLED),
+     *                   그리고 이 체류 끝(ENDED)으로 접힌 같은 체류의 STARTED(체류 카드 합치기 12-07). 화면은 그 카드를 지운다. 없으면 []
+     * @param foldedInto 이 이벤트가 이미 도착한 카드로 접혔으면 그 id — 이동 멈춤이면 체류 시작, ENDED 보다 늦게 온 STARTED 면 그
+     *                   ENDED. 화면은 이 카드를 그리지 않는다. 없으면 null
      *                   (둘 다 필드 추가만 12-04 — 모르는 화면은 무시해도 재연결·재조회로 서버 목록에 수렴)
      */
     public record EventSignal(String eventId, String cameraId, String type, java.util.List<String> folds,
@@ -259,8 +261,15 @@ public class StreamBroadcaster {
             try {
                 cameras.ownerOf(e.cameraId()).ifPresent(owner -> {
                     EventFeedStore.Folds f = folds(e);
-                    registry.sendTo(owner, java.util.List.of(new StreamRegistry.Signal(EVENT_CREATED, new EventSignal(
-                            e.eventId(), e.cameraId(), EventFeedService.typeName(e.type()), f.folds(), f.foldedInto()))));
+                    List<StreamRegistry.Signal> signals = new java.util.ArrayList<>();
+                    signals.add(new StreamRegistry.Signal(EVENT_CREATED, new EventSignal(
+                            e.eventId(), e.cameraId(), EventFeedService.typeName(e.type()), f.folds(), f.foldedInto())));
+                    // 늦게 온 SETTLED 가 이미 끝난 체류의 STARTED 로 접혔다 → 그 ENDED 카드의 arrivedVia 가 바뀌었다(검토 N6)
+                    if (e.type() == 3 && f.foldedInto() != null) {
+                        stayEnd(e.cameraId(), f.foldedInto()).ifPresent(end -> signals.add(
+                                new StreamRegistry.Signal(EVENT_UPDATED, new EventUpdatedSignal(end, e.cameraId()))));
+                    }
+                    registry.sendTo(owner, signals);
                 });
             } catch (RuntimeException ex) {
                 log.warn("sse signal {} for camera={} dropped: {}", EVENT_CREATED, e.cameraId(), ex.toString());
@@ -290,10 +299,33 @@ public class StreamBroadcaster {
     /**
      * 설명 수정(6-3 D)·프로필 삭제의 이름 정리 → 피드 항목의 description 이 바뀌었다. 클립 도착과 같은 신호라 대시보드는 그 항목만 다시 받는다
      * (다른 기기에도 반영). 수정 요청은 트랜잭션 안이라 롤백되면 신호도 없다. 문장은 싣지 않는다 — 식별자만.
+     * 끝난 체류의 STARTED 면 그 ENDED 에도 보낸다 — ENDED 에 자기 수정본이 없으면 STARTED 수정본을 보여 주기 때문이다(검토 N6).
+     * ENDED 조회는 전송 풀에서(커밋 리스너 스레드를 붙잡지 않게).
      */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(EventTagEdited e) {
-        toOwnerOf(e.cameraId(), EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId()));
+        registry.execute(() -> {
+            try {
+                List<Named> signals = new java.util.ArrayList<>();
+                signals.add(new Named(EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId())));
+                stayEnd(e.cameraId(), e.eventId()).ifPresent(end ->
+                        signals.add(new Named(EVENT_UPDATED, new EventUpdatedSignal(end, e.cameraId()))));
+                cameras.ownerOf(e.cameraId()).ifPresent(owner -> registry.sendTo(owner, signals.stream()
+                        .map(s -> new StreamRegistry.Signal(s.name(), s.signal())).toList()));
+            } catch (RuntimeException ex) {
+                log.warn("sse signal {} for camera={} dropped: {}", EVENT_UPDATED, e.cameraId(), ex.toString());
+            }
+        });
+    }
+
+    /** 이 STARTED 를 접은 ENDED — 조회 실패는 신호를 덜 보낼 뿐(화면은 재조회로 맞춰진다). */
+    private java.util.Optional<String> stayEnd(String cameraId, String startedId) {
+        try {
+            return feed.stayEndOf(cameraId, startedId);
+        } catch (RuntimeException ex) {
+            log.warn("sse stay end lookup for camera={} failed: {}", cameraId, ex.getClass().getSimpleName());
+            return java.util.Optional.empty();
+        }
     }
 
     /**

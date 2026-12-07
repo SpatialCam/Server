@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
@@ -21,7 +21,6 @@ import com.spatialcam.server.clip.ClipLinks;
 import com.spatialcam.server.profile.LocalIdResolution;
 
 @Repository
-@RequiredArgsConstructor
 public class JdbcEventFeedStore implements EventFeedStore {
 
     /**
@@ -48,8 +47,11 @@ public class JdbcEventFeedStore implements EventFeedStore {
      * 삭제된 사람의 UNKNOWN_DETECTED 는 피드에 없다({@link #NOT_AN_ERASED_PERSON}).
      * 클립: 이벤트 자신의 클립, 없으면 그 이벤트를 연결한(합친) 클립({@link ClipLinks}) — 연결된 이벤트는 event_time 이 자기
      * 발생 시각(재생 위치 = 그 이벤트 − 클립 시작)이고 대표 프레임(keyframe)이 없다.
+     * 체류 카드 접기({@link EventFolds}, %7$s·%8$s 자리)는 설정으로 끌 수 있어 문장을 생성자에서 조립한다({@link #feedSql}).
+     * %4$s(from)·%9$s(where) 는 행을 고르는 자리 — 접기를 끄면 이전 문장 그대로(from events e … where {@link #SCOPE}), 켜면
+     * {@link #PAGE_FIRST}.
      */
-    private static final String FEED = """
+    private static final String FEED_TEMPLATE = """
             select e.event_id, e.camera_id, e.type, e.class_id, e.wall_time,
                    %1$s as local_id,
                    who.name as person_name,
@@ -57,39 +59,104 @@ public class JdbcEventFeedStore implements EventFeedStore {
                    e.payload ->> 'phase' as phase, e.payload ->> 'dwell_sec' as dwell_sec,
                    u.snapshot_key,
                    (me.feed_seen_at is null or e.received_at > me.feed_seen_at) as unread,
-                   arrived.via_id, arrived.via_time, folded.into_id
-            from events e
+                   %7$s
+            from %4$s
             join users me on me.id = :owner
             %2$s
             %3$s
             %5$s
             %6$s
+            %8$s
             left join unknowns u on u.event_id = e.event_id and u.camera_id = e.camera_id
                                  and e.type = 4 and u.snapshot_status = 'stored'
-            where e.camera_id in (select camera_id from cameras where owner_id = :owner)
-              and %4$s
-            %%s
+            %9$s
             order by e.wall_time desc, e.event_id desc
             limit :limit
-            """.formatted(
-                    LocalIdResolution.localId("e.profile_id", "e.class_id"),
-                    LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"),
-                    ClipLinks.leftJoin("c", "e.event_id", "e.camera_id", "e.wall_time"),
-                    NOT_AN_ERASED_PERSON,
-                    EventFolds.arrivedVia("e"),
-                    EventFolds.foldedInto("e"));
+            """;
+
+    /** 행 고르기: 소유 범위 + 삭제된 사람 조건 + 목록 조건(%s 자리 — 접기·커서·사람·id, 호출마다 채운다). 별칭 e = events. */
+    private static final String SCOPE = """
+            e.camera_id in (select camera_id from cameras where owner_id = :owner)
+              and %s
+            %%s""".formatted(NOT_AN_ERASED_PERSON);
 
     /**
-     * 피드·사람별 목록에서 접힌 SETTLED 를 뺀다({@link EventFolds}) — SQL 단계라 limit·커서 페이지가 일정하다. id 조회(byIds: 단건·검색
-     * 표시)에는 걸지 않는다: arrivedVia 링크로 SETTLED 를 열 수 있어야 하고, 검색은 자기 규칙으로 접는다.
+     * 체류 접기를 켠 문장의 행 고르기 — 조건·정렬·limit 으로 한 페이지의 이벤트를 <b>먼저</b> 고르고, 이름·클립·접기 lateral 은 그
+     * 행들(최대 limit)에만 붙인다. 결과는 이전 모양(lateral 뒤 where·limit)과 같다: 조건(%s 자리 포함)은 e 와 파라미터만 보고, 바깥
+     * join 은 사용자 행 하나와 left join 뿐이라 행을 늘리거나 줄이지 않는다 — 목록 조건에 바깥 별칭을 쓰지 말 것. 이유(12-08 VM
+     * EXPLAIN, 이벤트 5.5k): 이전 모양은 planner 가 lateral 을 정렬·limit 앞의 모든 후보 행에 돌리는데, 체류 lateral 3개가 더해지면
+     * 첫 페이지 1.5 s → 9.2 s 였다(socketTimeout 10 s). 이 모양으로 0.19 s(이전 문장 1.5 s 보다 빠르다).
      */
-    private static final String NOT_FOLDED = " and " + EventFolds.notFolded("e") + " ";
+    private static final String PAGE_FIRST = """
+            (select e.* from events e
+             where %s
+             order by e.wall_time desc, e.event_id desc
+             limit :limit) e""".formatted(SCOPE);
+
+    /** 접기 열 — 체류 접기가 켜져 있으면 ENDED 가 STARTED 의 arrivedVia 를 물려받고, 접힌 STARTED 는 ENDED 를 foldedInto 로 싣는다. */
+    private static final String FOLD_COLUMNS = """
+            coalesce(arrived.via_id, arrived_stay.via_id) as via_id,
+                   coalesce(arrived.via_time, arrived_stay.via_time) as via_time,
+                   coalesce(folded.into_id, stay_end.end_id) as into_id,
+                   stay.stay_start_id, stay.stay_start_time""";
+
+    /** 체류 접기를 끈 문장(이 기능 이전과 같은 조회) — 새 열은 타입만 맞춘 null. */
+    private static final String FOLD_COLUMNS_WITHOUT_STAYS = """
+            arrived.via_id, arrived.via_time, folded.into_id,
+                   null::text as stay_start_id, null::timestamptz as stay_start_time""";
+
+    private static String feedSql(boolean foldStays) {
+        return FEED_TEMPLATE.formatted(
+                LocalIdResolution.localId("e.profile_id", "e.class_id"),
+                LocalIdResolution.join("who", "e.camera_id", "e.profile_id", "e.class_id", "e.wall_time"),
+                ClipLinks.leftJoin("c", "e.event_id", "e.camera_id", "e.wall_time"),
+                foldStays ? PAGE_FIRST : "events e",
+                EventFolds.arrivedVia("e"),
+                EventFolds.foldedInto("e"),
+                foldStays ? FOLD_COLUMNS : FOLD_COLUMNS_WITHOUT_STAYS,
+                foldStays ? EventFolds.stayStart("e") + "\n" + EventFolds.arrivedViaStay("e", "stay.stay_start_id") + "\n"
+                        + EventFolds.stayEnd("e")
+                        : "",
+                foldStays ? "" : "where " + SCOPE);
+    }
+
+    private static final String PERSON_ON = "and exists (select 1 %s and pp.event_id = %s.event_id)";
 
     private final JdbcClient jdbc;
+    /** 체류 카드 접기 스위치(spatialcam.feed.fold-stays) — false 면 이 클래스의 모든 문장이 접기 이전과 같다. */
+    private final boolean foldStays;
+    private final String feed;
+    /**
+     * 피드에서 접힌 행을 뺀다({@link EventFolds}: STARTED 로 접힌 SETTLED, 그리고 ENDED 로 접힌 같은 체류의 STARTED) — SQL 단계(limit
+     * 앞)라 limit·커서 페이지가 일정하다. id 조회(byIds: 단건·검색 표시)에는 걸지 않는다: arrivedVia·stayStart 링크로 접힌 이벤트를 열 수
+     * 있어야 하고, 검색은 자기 규칙으로 접는다.
+     */
+    private final String notFolded;
+    /**
+     * 사람별 목록의 접기: 접는 쪽(STARTED / ENDED)도 같은 사람 조건을 만족할 때만(검토 S-1) — 아니면 접히는 쪽을 그 사람 목록에 남긴다
+     * (둘 다 사라지지 않게).
+     * <p>알려진 한계(검토 N2, 고치지 않음): SETTLED·ENDED 는 그 사람이고 STARTED 만 다른 사람이면 SETTLED 카드가 남고, ENDED 도 같은
+     * SETTLED 를 arrivedVia 로 싣는다(대시보드 hideFolded 가 그 SETTLED 를 숨겨 그 페이지가 한 장 짧아진다 — 반복은 없다). SETTLED 를
+     * 접는 조건을 더하면 결과는 맞지만 추정 비용이 커져 JIT inlining 이 붙어, 이벤트 9.3만에서 사람별 첫 페이지가 1.2 s → 3.6 s 가
+     * 됐다(JIT 를 끄면 1.1 s 로 같다, 12-08 VM EXPLAIN). StayFoldTests 가 지금 동작을 고정한다.
+     */
+    private final String notFoldedForPerson;
+
+    public JdbcEventFeedStore(JdbcClient jdbc, @Value("${spatialcam.feed.fold-stays:true}") boolean foldStays) {
+        this.jdbc = jdbc;
+        this.foldStays = foldStays;
+        this.feed = feedSql(foldStays);
+        String person = LocalIdResolution.personRows();
+        this.notFolded = " and " + EventFolds.notFolded("e")
+                + (foldStays ? " and " + EventFolds.notStayFolded("e") : "") + " ";
+        this.notFoldedForPerson = " and " + EventFolds.notFolded("e", PERSON_ON.formatted(person, "fold_into"))
+                + (foldStays ? " and " + EventFolds.notStayFoldedForPerson("e", PERSON_ON.formatted(person, "stay_into")) : "")
+                + " ";
+    }
 
     @Override
     public List<FeedRow> recent(long ownerId, Cursor cursor, int limit) {
-        return listed(rows(page(NOT_FOLDED, cursor).param("owner", ownerId).param("limit", limit)));
+        return listed(rows(page(notFolded, cursor).param("owner", ownerId).param("limit", limit)));
     }
 
     /**
@@ -98,14 +165,14 @@ public class JdbcEventFeedStore implements EventFeedStore {
      */
     private JdbcClient.StatementSpec page(String filter, Cursor cursor) {
         if (cursor == null) {
-            return jdbc.sql(FEED.formatted(filter));
+            return jdbc.sql(feed.formatted(filter));
         }
         OffsetDateTime before = OffsetDateTime.ofInstant(cursor.before(), ZoneOffset.UTC);
         if (cursor.beforeId() == null) {                                       // 이전 계약(before 만)
-            return jdbc.sql(FEED.formatted(filter + " and e.wall_time < :before"))
+            return jdbc.sql(feed.formatted(filter + " and e.wall_time < :before"))
                     .param("before", before, Types.TIMESTAMP_WITH_TIMEZONE);
         }
-        return jdbc.sql(FEED.formatted(filter + " and (e.wall_time, e.event_id) < (:before, :beforeId)"))
+        return jdbc.sql(feed.formatted(filter + " and (e.wall_time, e.event_id) < (:before, :beforeId)"))
                 .param("before", before, Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("beforeId", cursor.beforeId());
     }
@@ -123,10 +190,6 @@ public class JdbcEventFeedStore implements EventFeedStore {
             and exists (select 1 %s and pp.event_id = e.event_id)
             """.formatted(LocalIdResolution.personRows());
 
-    /** 사람별 목록의 접기: 접는 STARTED 도 같은 사람 조건을 만족할 때만(검토 S-1) — 아니면 SETTLED 를 그 사람 목록에 남긴다. */
-    private static final String NOT_FOLDED_FOR_PERSON = " and " + EventFolds.notFolded("e",
-            "and exists (select 1 %s and pp.event_id = fold_into.event_id)".formatted(LocalIdResolution.personRows())) + " ";
-
     @Override
     public Optional<String> liveProfileCamera(long ownerId, String profileId) {
         return jdbc.sql("""
@@ -142,7 +205,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
 
     @Override
     public List<FeedRow> recentWithPerson(long ownerId, String cameraId, String profileId, Cursor cursor, int limit) {
-        return listed(rows(page(WITH_PERSON + NOT_FOLDED_FOR_PERSON, cursor).param("owner", ownerId)
+        return listed(rows(page(WITH_PERSON + notFoldedForPerson, cursor).param("owner", ownerId)
                 .param("cameras", List.of(cameraId))
                 .param("pids", List.of(profileId))
                 .param("limit", limit)));
@@ -154,7 +217,7 @@ public class JdbcEventFeedStore implements EventFeedStore {
             return List.of();
         }
         // 피드와 같은 문장(소유 범위·이름 규칙·클립 링크·unread)에 id 조건만 더한다
-        return rows(jdbc.sql(FEED.formatted("and e.event_id in (:ids)"))
+        return rows(jdbc.sql(feed.formatted("and e.event_id in (:ids)"))
                 .param("ids", eventIds)
                 .param("owner", ownerId)
                 .param("limit", eventIds.size()));
@@ -176,12 +239,14 @@ public class JdbcEventFeedStore implements EventFeedStore {
     /**
      * 목록(피드·사람별)에 보이는 행은 그 목록 기준으로 접히지 않은 것이므로 foldedInto 는 언제나 null(검토 후속 1 — 사람별 목록의
      * 혼합 쌍 SETTLED 가 남의 STARTED id 를 싣고 나가, 화면이 foldedInto 로 숨기면 S-1 이 다시 생기던 것). 단건 조회·검색만 값을 싣는다.
+     * 체류 접기도 같다 — ENDED 가 그 사람 목록에 없어 남은 STARTED 가 ENDED id 를 싣고 나가지 않는다.
      */
     private static List<FeedRow> listed(List<FeedRow> rows) {
         return rows.stream().map(r -> r.foldedInto() == null ? r : new FeedRow(r.eventId(), r.cameraId(), r.type(),
                 r.classId(), r.occurredAt(), r.localId(), r.personName(), r.clipKey(), r.clipContentType(),
                 r.clipStartTime(), r.clipEndTime(), r.clipEventTime(), r.keyframeKey(), r.snapshotKey(), r.unread(),
-                r.phase(), r.dwellSec(), r.arrivedViaId(), r.arrivedViaTime(), null)).toList();
+                r.phase(), r.dwellSec(), r.arrivedViaId(), r.arrivedViaTime(), null, r.stayStartId(), r.stayStartTime()))
+                .toList();
     }
 
     private List<FeedRow> rows(JdbcClient.StatementSpec sql) {
@@ -205,7 +270,9 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         dwellSec(rs.getString("dwell_sec")),
                         rs.getString("via_id"),
                         instant(rs, "via_time"),
-                        rs.getString("into_id")))
+                        rs.getString("into_id"),
+                        rs.getString("stay_start_id"),
+                        instant(rs, "stay_start_time")))
                 .list();
     }
 
@@ -242,13 +309,48 @@ public class JdbcEventFeedStore implements EventFeedStore {
             limit 1
             """;
 
+    /** 이 ENDED(:id)로 접히는 같은 체류의 STARTED 들, 발생 순. */
+    private static final String STAY_FOLDS = """
+            select st.event_id from events en join events st on %s
+            where en.event_id = :id and en.camera_id = :camera
+            order by st.wall_time, st.event_id
+            """.formatted(EventFolds.stayPair("st", "en"));
+
+    /** 이 STARTED(:id)를 접는 ENDED(이미 도착해 있을 때 — 늦게 온 STARTED). 피드 문장의 foldedInto 와 같은 순서. */
+    private static final String STAY_FOLDED_INTO = """
+            select en.event_id from events st join events en on %s
+            where st.event_id = :id and st.camera_id = :camera
+            order by en.wall_time, en.event_id
+            limit 1
+            """.formatted(EventFolds.stayPair("st", "en"));
+
     @Override
     public Folds foldsOf(String cameraId, String eventId) {
         List<String> folds = jdbc.sql(FOLDS.formatted(EventFolds.pair("s", "f"), EventFolds.judgedMs("s")))
                 .param("id", eventId).param("camera", cameraId).query(String.class).list();
         String into = jdbc.sql(FOLDED_INTO.formatted(EventFolds.pair("s", "f"), EventFolds.judgedMs("f")))
                 .param("id", eventId).param("camera", cameraId).query(String.class).optional().orElse(null);
+        if (foldStays) {
+            // 한 이벤트는 STARTED 이거나 ENDED 라 SETTLED 접기(STARTED 만 folds 를 가짐)와 겹쳐도 목록을 잇기만 하면 된다
+            List<String> stays = jdbc.sql(STAY_FOLDS).param("id", eventId).param("camera", cameraId)
+                    .query(String.class).list();
+            if (!stays.isEmpty()) {
+                folds = new ArrayList<>(folds);
+                folds.addAll(stays);
+            }
+            if (into == null) {
+                into = stayEndOf(cameraId, eventId).orElse(null);
+            }
+        }
         return folds.isEmpty() && into == null ? Folds.NONE : new Folds(folds, into);
+    }
+
+    @Override
+    public Optional<String> stayEndOf(String cameraId, String startedId) {
+        if (!foldStays) {
+            return Optional.empty();
+        }
+        return jdbc.sql(STAY_FOLDED_INTO).param("id", startedId).param("camera", cameraId).query(String.class).optional();
     }
 
     @Override
@@ -276,8 +378,8 @@ public class JdbcEventFeedStore implements EventFeedStore {
                         where e.camera_id in (select camera_id from cameras where owner_id = :owner)
                           and (me.feed_seen_at is null or e.received_at > me.feed_seen_at)
                           and %s
-                          and %s
-                        """.formatted(NOT_AN_ERASED_PERSON, EventFolds.notFolded("e")))
+                          %s
+                        """.formatted(NOT_AN_ERASED_PERSON, notFolded))
                 .param("owner", ownerId)
                 .query(Long.class)
                 .single();

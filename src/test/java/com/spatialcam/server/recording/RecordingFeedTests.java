@@ -111,7 +111,9 @@ class RecordingFeedTests {
         String other = "cam-other-" + UUID.randomUUID();
         segment(other, other + "-1-r1", 0, t + 30_000, t + 90_000, 2, List.of(ep));
 
-        Map<String, Object> rec = (Map<String, Object>) item(started).get("recording");
+        // 끝난 체류의 STARTED 는 목록에서 ENDED 로 접혀 있다(체류 카드 합치기 12-07) — 단건 조회로 연다. 값은 그대로
+        assertThat(feed("")).extracting(e -> e.get("eventId")).contains(ended, fall).doesNotContain(started);
+        Map<String, Object> rec = (Map<String, Object>) one(started).get("recording");
         assertThat(rec).containsEntry("hls", "/api/events/" + started + "/hls/index.m3u8").containsEntry("live", false);
         assertThat(((Number) rec.get("inSec")).doubleValue()).isEqualTo(2.0);   // 시작 5 − pre 3
         assertThat(((Number) rec.get("outSec")).doubleValue()).isEqualTo(28.0);   // ENDED 26 + post 2
@@ -179,7 +181,8 @@ class RecordingFeedTests {
                 "{\"phase\":\"LOITERING_PHASE_ENDED\",\"episode_id\":\"" + ep4 + "\",\"episode_start_wall_ms\":\"" + (t + 95_000) + "\"}");
         segment(camera, process + "-r4", 0, t + 90_000, t + 120_000, 2, List.of(ep4));
 
-        Map<String, Object> startedRec = (Map<String, Object>) item(started).get("recording");
+        // 끝난 체류의 STARTED 는 목록에서 접혀 있다(체류 카드 합치기 12-07) — 단건 조회로 연다
+        Map<String, Object> startedRec = (Map<String, Object>) one(started).get("recording");
         Map<String, Object> endedRec = (Map<String, Object>) item(ended).get("recording");
         assertThat(item(ended)).containsEntry("clip", null);
         assertThat((String) endedRec.get("posterUrl")).contains("keyframes/" + started + ".jpg").contains("X-Amz-Signature");
@@ -248,9 +251,10 @@ class RecordingFeedTests {
         clip(ended, camera, "keyframes/" + ended + ".jpg", Instant.ofEpochMilli(t + 26_000));   // ENDED 자기 프레임은 쓰지 않는다
         segment(camera, process + "-r1", 0, t, t + 30_000, 2, List.of(ep));
 
-        List<Map<String, Object>> page = feed("");
-        for (String id : List.of(early, late, ended)) {
-            assertThat(poster(page, id)).as(id).contains("keyframes/" + late + ".jpg");
+        assertThat(poster(feed(""), ended)).contains("keyframes/" + late + ".jpg");
+        // 끝난 체류의 STARTED 둘은 목록에서 접혀 있다(체류 카드 합치기 12-07) — 단건 조회로도 같은 포스터
+        for (String id : List.of(early, late)) {
+            assertThat(poster(List.of(one(id)), id)).as(id).contains("keyframes/" + late + ".jpg");
         }
     }
 

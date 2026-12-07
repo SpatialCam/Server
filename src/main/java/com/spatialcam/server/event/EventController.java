@@ -71,17 +71,23 @@ public class EventController {
      * @param phase      LOITERING 만 "STARTED" | "ENDED"(UNSPECIFIED·모르는 값은 STARTED), 다른 종류 null. 필드 추가만(12-04)
      * @param dwellSec   LOITERING 의 머문 시간(초, 엣지 dwell_sec), 없거나 다른 종류 null — 체류 끝의 "N분 머묾" 표시용
      * @param arrivedVia 같은 도착의 이동 멈춤(TRANSIT SETTLED)이 이 체류 시작(LOITERING STARTED)으로 접혔으면 {eventId, occurredAt},
-     *                   아니면 null. 접힌 SETTLED 는 피드·사람별 목록·안 읽음 수에서 빠진다(12-04, 필드 추가만)
-     * @param foldedInto 이 항목이 접힌 SETTLED 면 그것을 접은 STARTED 의 eventId(단건 조회·검색에서만 보인다), 아니면 null
+     *                   아니면 null. 접힌 SETTLED 는 피드·사람별 목록·안 읽음 수에서 빠진다(12-04, 필드 추가만). 체류 끝(ENDED)은
+     *                   같은 체류 STARTED 의 값을 물려받는다(12-07)
+     * @param foldedInto 이 항목이 접힌 SETTLED 면 그것을 접은 STARTED 의 eventId, 끝난 체류의 STARTED 면 그 ENDED 의 eventId
+     *                   (단건 조회·검색에서만 보인다), 아니면 null
      * @param recording  체류 전체 영상(LOITERING 이고 연속 녹화 조각이 있을 때만, 아니면 null): {hls, live, inSec, outSec}.
      *                   hls = 같은 출처 재생 목록(쿠키 인증, hls.js), inSec/outSec = 그 목록 시간축의 체류 시작·끝(초),
      *                   live(녹화 중)면 outSec null, posterUrl = 같은 체류 STARTED 의 대표 프레임 링크(없으면 null).
      *                   조각이 도착하면 event.updated
+     * @param stayStart  체류 카드 합치기(12-07, 필드 추가만): 체류 끝(LOITERING ENDED)에만 {eventId, occurredAt} — 같은 카메라·같은
+     *                   episode_id 의 체류 시작(STARTED). 그 STARTED 는 피드·사람별 목록·안 읽음 수에서 빠지고 이 카드 하나로 보인다
+     *                   (단건 조회로는 계속 열린다). STARTED 가 없거나 episode_id 가 없는 옛 이벤트·다른 종류는 null
      */
     public record EventView(String eventId, String cameraId, String type, int typeCode, int classId, Instant occurredAt,
                             String description, String localId, String personName, ClipView clip, String snapshotUrl,
                             boolean unread, List<CompanionView> companions, String phase, Double dwellSec,
-                            ArrivedViaView arrivedVia, String foldedInto, RecordingView recording) {
+                            ArrivedViaView arrivedVia, String foldedInto, RecordingView recording,
+                            StayStartView stayStart) {
 
         public static EventView from(EventFeedService.EventResult e) {
             EventFeedService.EventResult.Clip c = e.clip();
@@ -96,7 +102,8 @@ public class EventController {
                     e.arrivedVia() == null ? null : new ArrivedViaView(e.arrivedVia().eventId(), e.arrivedVia().occurredAt()),
                     e.foldedInto(),
                     e.recording() == null ? null : new RecordingView(e.recording().hls(), e.recording().live(),
-                            e.recording().inSec(), e.recording().outSec(), e.recording().posterUrl()));
+                            e.recording().inSec(), e.recording().outSec(), e.recording().posterUrl()),
+                    e.stayStart() == null ? null : new StayStartView(e.stayStart().eventId(), e.stayStart().occurredAt()));
         }
     }
 
@@ -107,6 +114,10 @@ public class EventController {
      *                  카드처럼 자기 클립이 없는 항목의 썸네일·플레이어 포스터용(12-05 사용자 결정). 없으면 null. 필드 추가만
      */
     public record RecordingView(String hls, boolean live, double inSec, Double outSec, String posterUrl) {
+    }
+
+    /** 이 체류 끝으로 접힌 체류 시작(LOITERING STARTED) — occurredAt = 머물기 시작한 시각. */
+    public record StayStartView(String eventId, Instant occurredAt) {
     }
 
     /** 접힌 이동 멈춤 이벤트(TRANSIT SETTLED). */
@@ -164,7 +175,8 @@ public class EventController {
 
     /**
      * 이벤트 하나(피드 항목과 같은 모양) — 접힌 이동 멈춤(arrivedVia.eventId)을 열 때, event.updated 신호 뒤 그 항목만 다시 받을 때.
-     * 내 카메라 것만: 없음·남의 것은 구분 없이 404(피드와 같은 소유 조건). 접힌 SETTLED 도 열린다(foldedInto 를 싣는다).
+     * 내 카메라 것만: 없음·남의 것은 구분 없이 404(피드와 같은 소유 조건). 접힌 SETTLED 와 끝난 체류의 접힌 STARTED 도 열린다
+     * (foldedInto 를 싣는다 — stayStart.eventId 로 시작 장면을 열 때).
      */
     @GetMapping("/{eventId}")
     public EventView one(Authentication auth, @PathVariable String eventId) {

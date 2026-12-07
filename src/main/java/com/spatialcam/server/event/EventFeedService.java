@@ -140,25 +140,50 @@ public class EventFeedService {
      * 화면 설명 문장(6-3 E, 미결 5): 인덱싱 대상(배회·낙상·이동)은 RAG 와 같은 렌더러 문장 — 읽을 때 계산하므로 이름 변경이 바로
      * 보이고, 엣지 태그(영어·좌표·로컬 id)는 화면에 나가지 않는다. 사람 첫 감지는 고정 문구, 서버가 모르는 종류는 null.
      * 렌더 입력은 페이지의 이벤트를 한 번에 읽는다(같은 읽기 전용 트랜잭션).
+     *
+     * <p>체류 카드 접기(12-07 사용자 결정 2): 떠난 뒤에는 ENDED 카드만 보이므로, 머무는 중에 STARTED 카드에 써 둔 설명 수정본이
+     * 사라지지 않게 — ENDED 에 자기 수정본이 없고 같은 체류의 STARTED({@code stayStartId})에 있으면 그 문장을 보여 준다. <b>표시할 때만</b>
+     * 이다: 수정본 행을 복사하지 않고 색인·{@link EventTagService} 는 그대로라, ENDED 를 고치면 ENDED 수정본이 이기고 STARTED 수정본이
+     * 지워지면(프로필 삭제의 이름 정리) 다음 조회부터 바로 빠진다. STARTED 의 입력도 같은 조회에 얹어 읽는다(문장 수는 그대로).
      */
     private Map<String, String> descriptions(Collection<EventFeedStore.FeedRow> rows) {
         List<String> indexed = rows.stream()
                 .filter(r -> RENDERED_TYPES.contains(r.type()))
                 .map(EventFeedStore.FeedRow::eventId).toList();
+        Map<String, String> stayStarts = new java.util.HashMap<>();
+        rows.stream().filter(r -> loitering(r.type()) && r.stayStartId() != null)
+                .forEach(r -> stayStarts.put(r.eventId(), r.stayStartId()));
         Map<String, String> out = new java.util.HashMap<>();
         if (!indexed.isEmpty()) {
-            renderInputs.loadAll(indexed).forEach((id, in) -> {
+            Set<String> wanted = new LinkedHashSet<>(indexed);
+            wanted.addAll(stayStarts.values());
+            Map<String, com.spatialcam.server.search.RenderInput> inputs = renderInputs.loadAll(wanted);
+            for (String id : indexed) {
+                com.spatialcam.server.search.RenderInput in = inputs.get(id);
+                if (in == null) {
+                    continue;
+                }
+                String startId = stayStarts.get(id);
                 try {
-                    out.put(id, renderer.render(in).sentence());
+                    out.put(id, renderer.render(orStartedOverride(in, startId == null ? null : inputs.get(startId)))
+                            .sentence());
                 } catch (RuntimeException e) {
                     // 한 이벤트의 데이터 때문에 페이지 전체가 500 이 되지 않게 — 그 항목만 설명 없음. 문장·이름은 로그에 없음
                     log.warn("feed: could not render the description of event {}: {}", id, e.getClass().getSimpleName());
                 }
-            });
+            }
         }
         rows.stream().filter(r -> r.type() == TYPE_UNKNOWN_DETECTED)
                 .forEach(r -> out.put(r.eventId(), UNKNOWN_DETECTED_DESCRIPTION));
         return out;
+    }
+
+    /** ENDED 의 입력에 수정본이 없고 같은 체류 STARTED 의 입력에 있으면 STARTED 의 것(렌더러는 수정본을 그대로 문장으로 쓴다). */
+    private static com.spatialcam.server.search.RenderInput orStartedOverride(
+            com.spatialcam.server.search.RenderInput own, com.spatialcam.server.search.RenderInput started) {
+        boolean ownHasNone = own.tagOverride() == null || own.tagOverride().isBlank();
+        boolean startedHasOne = started != null && started.tagOverride() != null && !started.tagOverride().isBlank();
+        return ownHasNone && startedHasOne ? started : own;
     }
 
     @Transactional(readOnly = true)
@@ -230,7 +255,9 @@ public class EventFeedService {
                 r.arrivedViaId() == null ? null : new EventResult.ArrivedVia(r.arrivedViaId(), r.arrivedViaTime()),
                 r.foldedInto(),
                 recording == null ? null : new EventResult.Recording(recording.hls(), recording.live(), recording.inSec(),
-                        recording.outSec(), link.apply(recording.posterKey())));
+                        recording.outSec(), link.apply(recording.posterKey())),
+                loitering(r.type()) && r.stayStartId() != null
+                        ? new EventResult.StayStart(r.stayStartId(), r.stayStartTime()) : null);
     }
 
     private static boolean loitering(int type) {
@@ -288,21 +315,25 @@ public class EventFeedService {
      * @param companions  장면에 함께 있던 대상 (주체 제외, 엣지 순서). 없으면 빈 목록
      * @param phase       LOITERING 만 "STARTED" / "ENDED"(문장 렌더러와 같은 해석 — 모르는 값·UNSPECIFIED 는 STARTED), 다른 종류 null
      * @param dwellSec    LOITERING 의 머문 시간(payload dwell_sec, 초), 없거나 다른 종류면 null
-     * @param arrivedVia  이 체류 시작(STARTED)으로 접힌 이동 멈춤(Transit SETTLED, {@link EventFolds}) — 없으면 null
-     * @param foldedInto  이 이동 멈춤을 접은 체류 시작의 id — 없으면 null. 피드·사람별 목록에는 접힌 항목이 없으므로 단건 조회·검색
-     *                    결과에서만 값이 있다
+     * @param arrivedVia  이 체류 시작(STARTED)으로 접힌 이동 멈춤(Transit SETTLED, {@link EventFolds}) — 없으면 null.
+     *                    체류 끝(ENDED)은 같은 체류 STARTED 의 값을 물려받는다
+     * @param foldedInto  이 항목을 접은 카드의 id — 이동 멈춤이면 체류 시작, 끝난 체류의 STARTED 면 그 ENDED. 없으면 null.
+     *                    피드·사람별 목록에는 접힌 항목이 없으므로 단건 조회·검색 결과에서만 값이 있다
      * @param recording   체류 전체 영상(연속 녹화 조각) — LOITERING 이고 재생할 조각이 있을 때만, 아니면 null. posterUrl = 같은 체류
      *                    STARTED 의 클립 대표 프레임 링크(clip.keyframeUrl 과 같은 규칙) — STARTED·ENDED 카드가 같은 값
+     * @param stayStart   체류 끝(ENDED)에만: 이 카드로 접힌 같은 체류의 STARTED(id·머물기 시작한 시각) — STARTED 가 없으면 null
      */
     public record EventResult(String eventId, String cameraId, String type, int typeCode, int classId,
                               Instant occurredAt, String description, String localId, String personName, Clip clip,
                               String snapshotUrl, boolean unread, List<Companion> companions, String phase,
-                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto, Recording recording) {
+                              Double dwellSec, ArrivedVia arrivedVia, String foldedInto, Recording recording,
+                              StayStart stayStart) {
 
         /** 체류 단계·머문 시간만 바꾼 사본(검색이 episode 의 최신 값으로 맞출 때). */
         public EventResult withStay(String phase, Double dwellSec) {
             return new EventResult(eventId, cameraId, type, typeCode, classId, occurredAt, description, localId,
-                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec, arrivedVia, foldedInto, recording);
+                    personName, clip, snapshotUrl, unread, companions, phase, dwellSec, arrivedVia, foldedInto, recording,
+                    stayStart);
         }
 
         /**
@@ -312,6 +343,10 @@ public class EventFeedService {
          *                  대표 프레임이 없거나 서명 실패면 null
          */
         public record Recording(String hls, boolean live, double inSec, Double outSec, String posterUrl) {
+        }
+
+        /** 이 체류 끝으로 접힌 체류 시작 이벤트 — 화면의 "머물기 시작" 시각·시작 장면 열기용. */
+        public record StayStart(String eventId, Instant occurredAt) {
         }
 
         /** 접힌 이동 멈춤 이벤트 — 화면의 "이동 후" 표시·그 이벤트 열기용. */

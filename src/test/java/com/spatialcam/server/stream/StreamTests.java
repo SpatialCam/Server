@@ -284,6 +284,74 @@ class StreamTests {
         }
     }
 
+    /**
+     * 체류 카드 합치기(12-07): ENDED 의 event.created 는 folds 에 같은 체류(같은 카메라·episode_id)의 STARTED 를, ENDED 보다 늦게 온
+     * STARTED 의 event.created 는 foldedInto 에 그 ENDED 를 싣는다. episode_id 가 없는 ENDED 는 folds [] — 새 신호 종류는 없다.
+     */
+    @Test
+    void eventCreatedCarriesTheStayFold() throws Exception {
+        long j = System.currentTimeMillis() - 600_000;
+        String process = cameraA + "-" + j;
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = record(process + "-0", 1, 4, j, "{\"phase\":\"LOITERING_PHASE_STARTED\",\"episode_id\":\"ep-1\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + started + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+            // handover 로 track 이 달라도 같은 episode 면 접힌다
+            String ended = record(process + "-1", 1, 9, j + 60_000, "{\"phase\":\"LOITERING_PHASE_ENDED\",\"episode_id\":\"ep-1\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + ended + "\"").contains("\"folds\":[\"" + started + "\"]")
+                    .contains("\"foldedInto\":null");
+
+            // 순서가 뒤집힌 경우(재연결 뒤 일괄 전송): ENDED 가 먼저
+            String ended2 = record(process + "-3", 1, 5, j + 200_000, "{\"phase\":2,\"episode_id\":\"ep-2\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + ended2 + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+            String started2 = record(process + "-2", 1, 5, j + 100_000, "{\"episode_id\":\"ep-2\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + started2 + "\"").contains("\"folds\":[]")
+                    .contains("\"foldedInto\":\"" + ended2 + "\"");
+
+            // episode_id 가 없는 옛 엣지의 ENDED 는 아무것도 접지 않는다(앞의 STARTED 들이 섞여 들어가지 않는다)
+            record(process + "-4", 1, 6, j + 300_000, "{\"phase\":\"LOITERING_PHASE_STARTED\"}");
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            String bare = record(process + "-5", 1, 6, j + 400_000, "{\"phase\":\"LOITERING_PHASE_ENDED\"}");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES))
+                    .contains("\"eventId\":\"" + bare + "\"").contains("\"folds\":[]").contains("\"foldedInto\":null");
+        }
+    }
+
+    /**
+     * 검토 N6: 끝난 체류의 STARTED 쪽 변화가 ENDED 카드의 표시를 바꾸면 그 ENDED 에도 event.updated — 늦게 온 SETTLED(ENDED 의
+     * arrivedVia 가 생김)와 STARTED 의 설명 수정(ENDED 가 그 수정본을 보여 줌). ENDED 자신의 수정은 ENDED 하나만.
+     */
+    @Test
+    void changesOnAFoldedStartAlsoSignalItsEndedCard() throws Exception {
+        long j = System.currentTimeMillis() - 900_000;
+        String process = cameraA + "-" + j;
+        try (SseTestClient a = SseTestClient.open(port, alice)) {
+            String started = record(process + "-1", 1, 4, j + 2000, stay("ep-n6", "LOITERING_PHASE_STARTED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+            String ended = record(process + "-2", 1, 4, j + 60_000, stay("ep-n6", "LOITERING_PHASE_ENDED"));
+            a.awaitEvent(StreamBroadcaster.EVENT_CREATED, ARRIVES);
+
+            String settled = record(process + "-0", 3, 4, j, "{\"end\":\"TRANSIT_END_SETTLED\"}");
+            String[] created = a.nextEvent(ARRIVES);
+            assertThat(created[0]).isEqualTo(StreamBroadcaster.EVENT_CREATED);
+            assertThat(created[1]).contains("\"eventId\":\"" + settled + "\"").contains("\"foldedInto\":\"" + started + "\"");
+            String[] updated = a.nextEvent(ARRIVES);
+            assertThat(updated[0]).isEqualTo(StreamBroadcaster.EVENT_UPDATED);
+            assertThat(updated[1]).contains("\"eventId\":\"" + ended + "\"");
+
+            publisher.publishEvent(new com.spatialcam.server.event.EventTagEdited(started, cameraA));
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + started + "\"");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + ended + "\"");
+
+            publisher.publishEvent(new com.spatialcam.server.event.EventTagEdited(ended, cameraA));
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, ARRIVES)).contains("\"eventId\":\"" + ended + "\"");
+            assertThat(a.awaitEvent(StreamBroadcaster.EVENT_UPDATED, SILENCE)).isNull();
+        }
+    }
+
     /** 조각 도착 → 그 조각에 적힌 체류의 이벤트마다 event.updated(주인에게만). 다른 카메라의 같은 episode_id 는 건드리지 않는다. */
     @Test
     void segmentArrivalSignalsTheStayEventsUpdated() throws Exception {
