@@ -25,7 +25,9 @@ import lombok.extern.slf4j.Slf4j;
  * 사진과 함께 그 감지의 Re-ID 벡터도 지운다(사용자 결정 12-07 — 처음에는 합쳐진 감지의 벡터를 남겼다).
  * <ul>
  *   <li><b>이름 없는 후보</b>(profile_id 없음): 후보 목록에서 빠지고 등록·합치기 대상이 될 수 없다
- *       ({@link JdbcProfileStore} 의 후보 조회가 거른다).</li>
+ *       ({@link JdbcProfileStore} 의 후보 조회가 거른다). 엣지도 그 로컬 unknown 을 잊도록 기록을 남긴다(V24 unknown_removals —
+ *       프로필 동기화가 Remove 로 낸다, {@link JdbcProfileSyncStore}). 안 그러면 엣지는 그 사람을 계속 같은 번호로 흡수해 새 후보가
+ *       다시 생기지 않는다. 엣지가 잊은 뒤 그 사람이 다시 보이면 새 번호의 새 후보로 올라온다.</li>
  *   <li><b>사람에 합쳐진 감지</b>: 연결(profile_id)은 그대로 둔다 — 다른 이벤트의 이름 풀이가 본다. 그 사람의 대표 벡터는 남은
  *       감지로 다시 계산하고, 후보 빼기({@link ProfileService#detach})와 같은 방식으로 엣지가 그 사람을 다시 만들게 한다
  *       (새 version + rebuild_version → 동기화의 Remove + Upsert 쌍. 엣지 갤러리는 합친 벡터의 출처를 모른다).
@@ -66,6 +68,22 @@ public class DetectionRemoval {
             jdbc.sql("select profile_id from profiles where profile_id in (:ids) order by profile_id for update")
                     .param("ids", profiles).query(String.class).list();
         }
+        // 엣지도 잊게 할 로컬 unknown(V24): 이름 없는 후보이고, 그 로컬 id 의 가장 최근 감지가 이것일 때만 — 더 나중 감지가 있으면
+        // 그 번호는 이미 다른 사람의 것이다(이름 풀이의 as-of 규칙과 같은 순서: 감지 시각, 같으면 event_id). 아직 'deleted' 가 아닌
+        // 행만(같은 감지를 두 번 적지 않게). 표시를 바꾸기 전에 읽는다.
+        record Forget(String eventId, String localId, java.sql.Timestamp detectedAt) {
+        }
+        List<Forget> forgets = jdbc.sql("""
+                        select u.event_id, u.local_id, u.detected_at from unknowns u
+                        where u.camera_id = :camera and u.event_id in (:ids) and u.profile_id is null
+                          and u.snapshot_status <> 'deleted' and u.local_id is not null
+                          and not exists (select 1 from unknowns n
+                                          where n.camera_id = u.camera_id and n.local_id = u.local_id
+                                            and (n.detected_at, n.event_id) > (u.detected_at, u.event_id))
+                        order by u.event_id
+                        """)
+                .param("camera", cameraId).param("ids", eventIds)
+                .query((rs, n) -> new Forget(rs.getString(1), rs.getString(2), rs.getTimestamp(3))).list();
         record Row(String eventId, String profileId, boolean hasVector) {
         }
         List<Row> rows = jdbc.sql("""
@@ -86,6 +104,19 @@ public class DetectionRemoval {
                         where camera_id = :camera and event_id in (:ids)
                         """)
                 .param("camera", cameraId).param("ids", eventIds).update();
+        Set<String> locked = new java.util.HashSet<>();
+        rows.forEach(r -> locked.add(r.eventId()));
+        for (Forget f : forgets) {
+            if (!locked.contains(f.eventId())) {
+                continue;
+            }
+            jdbc.sql("""
+                            insert into unknown_removals (camera_id, version, local_id, event_id, detected_at)
+                            values (:camera, :version, :local, :event, :at)
+                            """)
+                    .param("camera", cameraId).param("version", store.nextVersion(cameraId)).param("local", f.localId())
+                    .param("event", f.eventId()).param("at", f.detectedAt()).update();
+        }
         for (String profileId : profiles) {
             boolean contributed = rows.stream().anyMatch(r -> profileId.equals(r.profileId()) && r.hasVector());
             store.findProfile(profileId).ifPresent(p -> recompute(p, cameraId, contributed));

@@ -229,6 +229,145 @@ class ProfileSyncTests {
         assertThat(upserted(drain(0, 1))).containsExactlyInAnyOrder(a, b, c);
     }
 
+    // ---------------------------------------------------------------- 로컬 unknown 잊게 하기 (V24 unknown_removals)
+
+    /**
+     * 이름 없는 후보의 감지 이벤트를 지운 기록은 그 version 자리에 그 로컬 id 의 Remove(rebuild_version 0)로 나간다. since = 0 에도
+     * 나가고(프로필이 없는 카메라의 엣지는 version 0 이다), 이미 지나간 엣지에는 다시 나가지 않는다. reset 응답에는 없다.
+     */
+    @Test
+    void aRemovedLocalUnknownIsSentAsARemoveAtItsVersion() {
+        String a = profile("엄마", 1, false, unit(1));
+        removal("unknown-7", 2, t0);
+        String b = profile("아빠", 3, false, unit(2));
+        version(3);
+
+        ProfileChangesResponse later = ask(1, 0);
+        assertThat(later.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(2L, 3L);
+        assertThat(later.getChanges(0).getRemove().getProfileId()).isEqualTo("unknown-7");
+        assertThat(later.getChanges(0).getRemove().getRebuildVersion()).isZero();
+        assertThat(later.getChanges(1).getUpsert().getProfileId()).isEqualTo(b);
+        assertThat(later.getVersion()).isEqualTo(3);
+
+        ProfileChangesResponse whole = ask(0, 0);
+        assertThat(whole.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(1L, 2L, 3L);
+        assertThat(whole.getChanges(0).getUpsert().getProfileId()).isEqualTo(a);
+        assertThat(whole.getChanges(1).getRemove().getProfileId()).isEqualTo("unknown-7");
+
+        assertThat(ask(2, 0).getChangesList()).extracting(ProfileChange::getVersion).containsExactly(3L);
+        ProfileChangesResponse reset = ask(10, 0);
+        assertThat(reset.getReset()).isTrue();
+        assertThat(reset.getChangesList()).allMatch(ProfileChange::hasUpsert);
+    }
+
+    /** 프로필을 등록한 적 없는 카메라: 엣지는 version 0 으로 묻는다 — 기록이 전달되고 그 뒤로는 다시 오지 않는다. */
+    @Test
+    void aCameraWithoutProfilesStillDeliversTheRemoval() {
+        removal("unknown-1", 1, t0);
+        version(1);
+
+        ProfileChangesResponse first = ask(0, 0);
+        assertThat(first.getChangesList()).singleElement()
+                .satisfies(ch -> assertThat(ch.getRemove().getProfileId()).isEqualTo("unknown-1"));
+        assertThat(first.getVersion()).isEqualTo(1);
+        assertThat(first.getReset()).isFalse();
+        assertThat(ask(1, 0).getChangesList()).isEmpty();
+    }
+
+    /**
+     * 페이지 경계는 프로필 행과 기록을 합친 version 순서로 센다: 한 장씩 받아도 빠지는 것 없이 version 순으로 전진하고, 다시 만들기
+     * 쌍은 기록과 섞여도 한 페이지에 붙어 있다.
+     */
+    @Test
+    void pagesInterleaveProfilesAndRemovalsInVersionOrder() {
+        profile("기준", 1, false, unit(1));
+        String p2 = profile("p2", 2, false, unit(2));
+        removal("unknown-3", 3, t0);
+        String p4 = profile("p4", 4, false, unit(4));
+        rebuild(p4, 4);
+        removal("unknown-5", 5, t0);
+        removal("unknown-6", 6, t0);
+        String p7 = profile("p7", 7, false, unit(7));
+        version(7);
+
+        for (int max : List.of(1, 2, 3)) {
+            List<ProfileChangesResponse> pages = drain(1, max);
+            List<String> seen = new ArrayList<>();
+            long prev = 1;
+            for (ProfileChangesResponse page : pages) {
+                for (ProfileChange ch : page.getChangesList()) {
+                    assertThat(ch.getVersion()).as("max %d", max).isGreaterThanOrEqualTo(prev);
+                    prev = ch.getVersion();
+                    seen.add(ch.getVersion() + (ch.hasUpsert() ? " upsert " + ch.getUpsert().getProfileId()
+                            : " remove " + ch.getRemove().getProfileId()));
+                }
+                if (page.getHasMore()) {
+                    assertThat(page.getVersion()).as("a page ends on the version of its last change (max %d)", max)
+                            .isEqualTo(prev);
+                }
+            }
+            assertThat(seen).as("max %d", max).containsExactly("2 upsert " + p2, "3 remove unknown-3", "4 remove " + p4,
+                    "4 upsert " + p4, "5 remove unknown-5", "6 remove unknown-6", "7 upsert " + p7);
+            assertThat(pages.get(pages.size() - 1).getVersion()).isEqualTo(7);
+            // 다시 만들기 쌍은 한 페이지에
+            assertThat(pages).filteredOn(pg -> pg.getChangesList().stream().anyMatch(ch -> ch.getVersion() == 4))
+                    .singleElement().satisfies(pg -> assertThat(pg.getChangesList().stream()
+                            .filter(ch -> ch.getVersion() == 4).count()).isEqualTo(2));
+        }
+        // 마지막 변경이 기록일 때도 has_more 가 맞다
+        removal("unknown-8", 8, t0);
+        version(8);
+        ProfileChangesResponse one = ask(7, 1);
+        assertThat(one.getChangesList()).singleElement()
+                .satisfies(ch -> assertThat(ch.getRemove().getProfileId()).isEqualTo("unknown-8"));
+        assertThat(one.getHasMore()).isFalse();
+        ProfileChangesResponse beforeLast = ask(6, 1);
+        assertThat(beforeLast.getChangesList()).singleElement().satisfies(ch -> assertThat(ch.hasUpsert()).isTrue());
+        assertThat(beforeLast.getHasMore()).as("the removal at v8 is still to come").isTrue();
+    }
+
+    /**
+     * 번호 재사용: 지운 감지보다 나중에 같은 로컬 id 의 감지가 있으면 그 번호는 이미 다른 사람이다 — Remove 를 내지 않는다(내면 엣지가
+     * 그 사람의 unknown 을 지운다). 다른 카메라의 기록도 내지 않는다.
+     */
+    @Test
+    void aRemovalIsNotSentOnceTheLocalIdBelongsToALaterDetectionOrAnotherCamera() {
+        profile("기준", 1, false, unit(1));
+        removal("unknown-7", 2, t0);
+        removal("unknown-9", 3, t0);
+        detection("unknown-7", t0.plusSeconds(60), null);          // 크래시 뒤 같은 번호가 새 사람에게
+        detection("unknown-9", t0.minusSeconds(60), null);         // 지운 것보다 예전 감지 — 상관없다
+        jdbc.sql("""
+                        insert into unknown_removals (camera_id, version, local_id, event_id, detected_at)
+                        values ('cam-other', 2, 'unknown-1', 'x', now())
+                        on conflict do nothing
+                        """).update();
+        version(3);
+
+        ProfileChangesResponse r = ask(1, 0);
+
+        assertThat(r.getChangesList()).singleElement()
+                .satisfies(ch -> assertThat(ch.getRemove().getProfileId()).isEqualTo("unknown-9"));
+        assertThat(r.getVersion()).isEqualTo(3);
+        assertThat(r.getHasMore()).isFalse();
+        // 내지 않는 기록만 남았을 때: 변경 없음, has_more 아님
+        ProfileChangesResponse none = ask(3, 1);
+        assertThat(none.getChangesList()).isEmpty();
+        assertThat(ask(1, 1).getChangesList()).singleElement().satisfies(ch -> assertThat(ch.getVersion()).isEqualTo(3));
+        assertThat(ask(1, 1).getHasMore()).isFalse();
+    }
+
+    /** 잊을 로컬 unknown 기록(지운 감지는 그 시각의 것). */
+    private void removal(String localId, long version, Instant detectedAt) {
+        jdbc.sql("""
+                        insert into unknown_removals (camera_id, version, local_id, event_id, detected_at)
+                        values (:camera, :version, :local, :event, :at)
+                        """)
+                .param("camera", camera).param("version", version).param("local", localId)
+                .param("event", "gone-" + UUID.randomUUID())
+                .param("at", OffsetDateTime.ofInstant(detectedAt, ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE).update();
+    }
+
     // ---------------------------------------------------------------- 다시 만들기 쌍 (R2, V19 rebuild_version)
 
     /**

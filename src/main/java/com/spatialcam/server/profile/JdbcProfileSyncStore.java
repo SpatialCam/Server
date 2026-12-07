@@ -50,6 +50,11 @@ import org.springframework.transaction.annotation.Transactional;
  * ({@link ProfileService#attach}). 그래도 깨진 행(옛 데이터·직접 수정)이 있으면 여기서는 Remove 를 붙이지 않고 Upsert 만 보낸다 —
  * 엣지는 서버 벡터가 없는 Upsert 를 다시 만들지 않고 적용 A 로 후퇴한다(사람을 잃지 않음, WARN).
  *
+ * <p><b>로컬 unknown 을 잊게 하기</b>(V24 unknown_removals, 사용자 결정 12-07): 이름 없는 후보의 감지 이벤트를 지우면 그 로컬 id 의
+ * {@code ProfileRemove(profile_id = "unknown-N", rebuild_version = 0)} 을 그 기록의 version 자리에 낸다 — 엣지의 Remove 처리는
+ * id 의 출처를 가리지 않고 갤러리에서 지운다. reset 응답에는 싣지 않고, 그 로컬 id 에 더 나중 감지가 있으면(번호가 다른 사람에게
+ * 다시 쓰임) 내지 않는다. 페이지 경계는 프로필 행과 이 기록을 합친 version 순서로 센다.
+ *
  * <p><b>하위 대표 벡터</b>(proto ProfileUpsert.sub_embeddings, 사용자 결정 12-04): 이 프로필에 지금 묶인 후보 하나에 하나, 감지 시각
  * (= wall_time) 최근부터(같으면 event_id 내림차순), 엣지가 쓸 수 없는 벡터({@link Embeddings#usableByEdge})는 건너뛰고 앞에서 8개.
  * 엣지는 프로필을 새로 만들 때(적용 B)만 쓴다.
@@ -104,15 +109,35 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
      * 싣는다 — 같은 version 의 행이 여럿이어도 두 페이지로 갈리지 않는다(클래스 설명).
      */
     private static final String CUTOFF = """
-            select p.version from profiles p
-            where p.camera_id = :camera and p.version > :since %1$s
-            order by p.version
+            select v from (
+                select p.version as v from profiles p
+                where p.camera_id = :camera and p.version > :since %1$s
+                %2$s) x
+            order by v
             offset :skip limit 1
             """;
-
     private static final String MORE = """
             select exists(select 1 from profiles p where p.camera_id = :camera and p.version > :cutoff %1$s)
+                or exists(select 1 from unknown_removals r
+                          where :removals and r.camera_id = :camera and r.version > :cutoff and %2$s)
             """;
+    /**
+     * 잊을 로컬 unknown(V24 unknown_removals — 이름 없는 후보의 감지 이벤트를 지움) 중 지금도 유효한 것: 그 로컬 id 에 지운 감지보다
+     * 나중 감지가 없다. 엣지는 크래시 뒤 같은 번호를 다른 사람에게 다시 붙이므로, 나중 감지가 있으면 그 번호는 이미 다른 사람이다 —
+     * 내보내면 엣지가 그 사람의 unknown 을 지운다. 순서는 이름 풀이(as-of)와 같다: 감지 시각, 같으면 event_id.
+     */
+    private static final String REMOVAL_VALID = """
+            not exists (select 1 from unknowns n
+                        where n.camera_id = r.camera_id and n.local_id = r.local_id
+                          and (n.detected_at, n.event_id) > (r.detected_at, r.event_id))""";
+    private static final String REMOVAL_VERSIONS = """
+            union all
+            select r.version from unknown_removals r
+            where r.camera_id = :camera and r.version > :since and %s""".formatted(REMOVAL_VALID);
+    private static final String REMOVALS = """
+            select r.version, r.local_id from unknown_removals r
+            where r.camera_id = :camera and r.version > :since and r.version <= :cutoff and %s
+            order by r.version""".formatted(REMOVAL_VALID);
 
     /** 하위 대표 벡터: 프로필마다 최근 감지부터 SUB_SCAN 개까지(임베딩이 있는 것만) — 쓸 수 있는지는 Java 에서 고른다. */
     private static final String SUBS = """
@@ -147,7 +172,12 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
         long from = full ? 0 : since;
         String filter = full ? "and not p.deleted" : "";
 
-        long cutoff = jdbc.sql(CUTOFF.formatted(filter))
+        // 잊을 로컬 unknown 은 reset 이 아닐 때 싣는다. reset(엣지 version 이 서버보다 큼 = 서버 DB 가 바뀜)의 첫 페이지는 "전체 현재
+        // 상태" 이고 엣지가 그 목록으로 서버발 프로필만 정리한다(proto) — 거기에 로컬 unknown 의 Remove 를 섞지 않는다.
+        // since = 0 에는 싣는다: 프로필을 한 번도 등록하지 않은 카메라의 엣지는 version 0 이라, 빼면 그 카메라의 첫 기록이 전달되지
+        // 않은 채 응답 version 이 그 기록을 지나간다.
+        boolean removals = !reset;
+        long cutoff = jdbc.sql(CUTOFF.formatted(filter, removals ? REMOVAL_VERSIONS : ""))
                 .param("camera", cameraId)
                 .param("since", from)
                 .param("skip", max - 1)
@@ -184,7 +214,18 @@ public class JdbcProfileSyncStore implements ProfileSyncStore {
             rows.add(new Change(r.version(), r.profileId(), false, r.name(), r.mergedFrom(), r.embedding(), sub,
                     r.rebuildVersion() == null ? 0 : r.rebuildVersion()));
         }
-        boolean hasMore = cutoff != Long.MAX_VALUE && jdbc.sql(MORE.formatted(filter))
+        if (removals) {
+            // 프로필 변경과 version 순으로 합친다. 두 테이블의 version 은 같은 카운터에서 나와 겹치지 않고, 정렬은 순서를 지키므로
+            // (stable) 다시 만들기 쌍(같은 version 의 Remove → Upsert)은 그대로 붙어 있다.
+            rows.addAll(jdbc.sql(REMOVALS)
+                    .param("camera", cameraId).param("since", from).param("cutoff", cutoff)
+                    .query((rs, n) -> new Change(rs.getLong(1), rs.getString(2), true, null, List.<String>of(), new float[0],
+                            List.<float[]>of(), 0))
+                    .list());
+            rows.sort(java.util.Comparator.comparingLong(Change::version));
+        }
+        boolean hasMore = cutoff != Long.MAX_VALUE && jdbc.sql(MORE.formatted(filter, REMOVAL_VALID))
+                .param("removals", removals)
                 .param("camera", cameraId)
                 .param("cutoff", cutoff)
                 .query(Boolean.class)

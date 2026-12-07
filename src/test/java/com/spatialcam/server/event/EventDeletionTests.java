@@ -616,6 +616,33 @@ class EventDeletionTests {
         insertRaw(gone, UNKNOWN, null);
         assertThat(deletion.sweep()).isEqualTo(1);
         assertThat(count("select count(*) from events where event_id = ?", gone)).isZero();
+
+        // 엣지도 그 로컬 unknown 을 잊는다: 프로필 동기화가 Remove(unknown-1) 를 한 번 낸다(같은 감지를 다시 지워도 한 번)
+        assertThat(count("select count(*) from unknown_removals where camera_id = ?", camera)).isEqualTo(1);
+        assertThat(sync.changes(camera, 0, 100).changes())
+                .extracting(c -> c.profileId() + "|" + c.deleted() + "|" + c.rebuildVersion())
+                .containsExactly("unknown-1|true|0");
+    }
+
+    /**
+     * 엣지가 잊게 하는 것은 "그 로컬 id 의 가장 최근 감지" 를 지울 때만이다. 같은 번호의 더 나중 감지가 있으면(번호가 다른 사람에게
+     * 다시 쓰임) 기록하지 않는다. 사람에 합쳐진 감지를 지울 때도 기록하지 않는다(그 사람은 다시 만들기로 간다).
+     */
+    @Test
+    void onlyTheLatestDetectionOfALocalIdMakesTheEdgeForgetIt() {
+        long owner = ownerId();
+        String old = detection(process + "-0", "unknown-1", t);
+        detection(process + "-1", "unknown-1", t + 60_000);                          // 같은 번호의 나중 감지(이름 없음)
+        String merged = detection(process + "-2", "unknown-2", t + 1000, 2);
+        String other = detection(process + "-3", "unknown-3", t + 2000, 3);
+        people.register(owner, "어머니", List.of(merged, other));
+
+        assertThat(delete(alice, old)).isEqualTo(204);
+        assertThat(delete(alice, merged)).isEqualTo(204);
+
+        assertThat(count("select count(*) from unknown_removals where camera_id = ?", camera)).isZero();
+        assertThat(sync.changes(camera, 1, 100).changes()).as("only the rebuild of the person")
+                .allMatch(c -> !c.profileId().startsWith("unknown-"));
     }
 
     /**
