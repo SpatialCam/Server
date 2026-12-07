@@ -7,6 +7,7 @@ import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -29,6 +30,7 @@ import com.spatialcam.server.common.NotFoundException;
  *   GET  /api/events/{eventId}           이벤트 하나 (내 것만, 없으면 404)
  *   POST /api/events/seen {eventIds}     화면에 보여 준 항목들까지 읽음 (앞으로만) → 204
  *                         {lastEventId}  이전 계약(항목 1개) — 대시보드가 옮길 때까지 같이 받는다
+ *   DELETE /api/events/{id}              이벤트 삭제 → 204 (이미 지운 것도 204, 남의 것·없음 404, 감지 종류는 아직 409)
  *   PATCH /api/events/{id}/tag {text}    설명 직접 수정(6-3 D) → 200 EventView. text 는 필수 문자열(되돌리기 없음). 남의 것·없음 404,
  *                                        text 키 없음·null·문자열 아닌 값·사람 첫 감지 등 렌더링 대상이 아닌 종류·빈 문장·200자 초과 400
  * </pre>
@@ -46,6 +48,7 @@ public class EventController {
 
     private final EventFeedService feed;
     private final EventTagService tags;
+    private final EventDeletionService deletion;
 
     /**
      * @param playFromSec 클립을 열 때 재생을 시작할 위치(클립 시작으로부터 초, 소수). 그 이벤트의 PRE 시작점 — 보통 0.
@@ -196,6 +199,20 @@ public class EventController {
             throw new InvalidRequestException("body must be {\"text\": \"...\"} with a string text");
         }
         return s;
+    }
+
+    /**
+     * 이벤트 삭제(되돌릴 수 없다) → 204. 이미 지운 것도 204(멱등), 없는 id·남의 것은 구분 없이 404, id 가 너무 길면 400,
+     * 처음 보는 사람 감지(UNKNOWN_DETECTED)는 아직 409. 체류 이벤트는 같은 체류의 시작·종료와 그 카드로 접혀 있던 도착이 함께
+     * 지워진다 — 지워진 id 전부는 SSE {@code event.deleted} 로 알린다. 다른 이벤트와 같이 쓰는 영상은 남는다.
+     */
+    @DeleteMapping("/{eventId}")
+    public ResponseEntity<Void> delete(Authentication auth, @PathVariable String eventId) {
+        if (eventId.length() > EventFeedService.MAX_EVENT_ID_LENGTH) {
+            throw new InvalidRequestException("event id is too long");
+        }
+        deletion.delete(CurrentUser.id(auth), eventId);
+        return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/seen")

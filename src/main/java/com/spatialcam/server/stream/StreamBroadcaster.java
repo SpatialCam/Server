@@ -43,6 +43,7 @@ public class StreamBroadcaster {
     static final String PROFILE_CHANGED = "profile.changed";
     static final String EVENT_CREATED = "event.created";
     static final String EVENT_UPDATED = "event.updated";
+    static final String EVENT_DELETED = "event.deleted";
 
     private final StreamRegistry registry;
     private final CameraService cameras;
@@ -213,6 +214,10 @@ public class StreamBroadcaster {
     public record EventUpdatedSignal(String eventId, String cameraId) {
     }
 
+    /** 지워진 이벤트들 — 화면은 이 id 의 카드를 모두 뺀다(체류의 시작·종료, 접혀 있던 도착이 함께 온다). */
+    public record EventDeletedSignal(String cameraId, java.util.List<String> eventIds) {
+    }
+
     /**
      * 비밀번호 변경·재설정 → 그 사용자의 열린 연결을 모두 닫는다. 토큰은 연결을 열 때만 검사하므로, 안 닫으면 무효가 된
      * 토큰으로 연 연결이 최대 연결 수명(30분) 동안 신호를 계속 받는다(reviewer I-2, 12-03). 신호가 아니라 연결 정리라 전송 풀을
@@ -289,6 +294,15 @@ public class StreamBroadcaster {
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void on(EventTagEdited e) {
         toOwnerOf(e.cameraId(), EVENT_UPDATED, new EventUpdatedSignal(e.eventId(), e.cameraId()));
+    }
+
+    /**
+     * 이벤트 삭제 → 그 카드들을 화면에서 뺀다(다른 기기에도). 삭제 트랜잭션 안에서 발행되므로 롤백되면 신호도 없다.
+     * event.updated 를 쓰지 않는 이유: 그 신호는 "그 항목을 다시 받아라" 라서 받는 쪽이 404 를 만난다.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void on(com.spatialcam.server.event.EventsDeleted e) {
+        toOwnerOf(e.cameraId(), EVENT_DELETED, new EventDeletedSignal(e.cameraId(), e.eventIds()));
     }
 
     private void toOwnerOf(String cameraId, String name, Object signal) {
