@@ -114,7 +114,7 @@ public class SegmentGc {
         }
     }
 
-    /** 지운 체류만 쓰던 조각은 끝난 지 이만큼 지난 것부터 바로 지운다 — {@link #sweepDeleted} 설명. */
+    /** 빠른 경로는 받은 지 이만큼 지난 조각만 본다(서버 수신 시각 기준 — 엣지 시각이 아니다). */
     static final Duration DELETED_GRACE = Duration.ofSeconds(60);
 
     /** 이벤트 삭제가 커밋되면 그 카메라의 "지운 체류만 쓰던 조각" 을 바로 지운다(GC 스레드에서). */
@@ -137,15 +137,21 @@ public class SegmentGc {
     }
 
     /**
-     * 지운 체류만 쓰던 조각을 보존 기간(24 h)을 기다리지 않고 지운다(사용자 결정 12-07). 지우는 조각은 <b>전부</b> 만족해야 한다:
-     * <ul>
-     *   <li>그 조각을 적은 체류(segment_episodes)가 하나 이상이고, <b>전부</b> 지운 체류다(V23 deleted_events.episode_id).
-     *       살아 있는 체류나, 이벤트가 아직 오지 않아 지워졌는지 알 수 없는 체류가 하나라도 적었으면 손대지 않는다.</li>
-     *   <li>이벤트가 남은 어느 체류의 재생 창(시작 전 여유 포함)에도 걸리지 않는다 — 주기 GC 와 같은 판정.</li>
-     *   <li>끝난 지 60 s 가 지났다. 조각에 적히지 않는 "시작 전 여유" 구간을 쓰는 체류의 시작 이벤트가 아직 오는
-     *       중일 수 있어서다. 그보다 새 조각은 다음 주기에 다시 본다.</li>
-     * </ul>
-     * 그 밖의 조각은 지금처럼 보존 기간 뒤 주기 GC 가 판정한다. 지운 체류의 "적힘" 행은 여기서 지운다(재생에 쓰이지 않는다).
+     * 지운 체류만 쓰던 조각을 보존 기간(24 h)을 기다리지 않고 지운다(사용자 결정 12-07). 다른 체류의 영상을 지우지 않는 것이
+     * 먼저다 — 아래를 <b>전부</b> 만족하는 조각만 지우고, 하나라도 못 맞추면 지금처럼 보존 기간 뒤 주기 GC 가 판정한다.
+     * <ol>
+     *   <li>그 조각을 적은 체류(segment_episodes)가 하나 이상이고 <b>전부</b> 지운 체류다(V23 deleted_events.episode_id).</li>
+     *   <li><b>뒤따르는 조각이 와 있다</b>: 같은 run 에서 이 조각 끝 + {@link #leadInMs()} 까지를 덮는 다음 조각들이 빠짐없이 도착했거나,
+     *       그 전에 run 이 끝났다(RUN_END·INTERRUPTED 로 닫힌 조각). run 도중 시작된 체류는 판정된 뒤의 조각에만 적히므로
+     *       (proto ClipHeader.episode_ids: "체류 시작 − PRE ~ 판정" 이 담긴 이전 조각에는 적히지 않는다), 뒤 조각이 오기 전에는
+     *       이 조각을 앞부분으로 쓰는 체류가 있는지 알 수 없다. 엣지가 끊겼다가 밀린 조각을 순서대로 올릴 때가 그렇다.</li>
+     *   <li><b>그 뒤 조각들에 모르는 체류가 없다</b>: 적힌 체류가 전부 지운 체류이거나 이벤트가 저장된 체류다. 이벤트가 아직 오지 않은
+     *       (그리고 지운 기록도 없는) 체류가 하나라도 적혀 있으면 남긴다 — 그 체류의 시작이 어디인지 모른다.</li>
+     *   <li>이벤트가 남은 어느 체류의 재생 창(시작 − PRE − 1 s ~ 끝)에도 걸리지 않는다 — 주기 GC 와 같은 판정.</li>
+     *   <li>받은 지 {@link #DELETED_GRACE} 가 지났다(서버 수신 시각).</li>
+     * </ol>
+     * 지운 체류의 "적힘" 행은, 다른(지워지지 않은) 체류가 같이 적어 이 경로로는 지워질 수 없는 조각의 것만 지운다(그런 run 을 매번
+     * 다시 보지 않게). 조건을 아직 못 맞춘 조각의 행은 남겨 다음 주기에 다시 판정한다.
      *
      * @param camera null 이면 모든 카메라(주기 실행)
      * @return 지운 조각(행) 수
@@ -208,7 +214,48 @@ public class SegmentGc {
         return removed;
     }
 
-    private record Seg(int index, long start, long end, Instant received, String objectKey) {
+    private record Seg(int index, long start, long end, Instant received, String objectKey, int segmentEnd) {
+
+        /** run 의 마지막 조각(RUN_END = 2, INTERRUPTED = 3). */
+        boolean closesRun() {
+            return segmentEnd == 2 || segmentEnd == 3;
+        }
+    }
+
+    /**
+     * 체류가 조각에 적히기 전의 앞부분이 걸칠 수 있는 길이의 상한(빠른 경로의 "뒤따르는 조각" 범위).
+     * 근거: PRE(엣지 CLIP_PRE_LOITER_SEC = {@code pre-sec}, 기본 3 s) + 1 s(창 여유) + 체류 판정까지의 시간(엣지
+     * GRAPH_LOITER_DWELL_SEC 기본 3.0 s + 판정 보류 GRAPH_LOITER_MERGE_SEC 기본 0.3 s) ≈ 7.3 s. 판정 쪽 값은 엣지 설정이라 서버가
+     * 알 수 없으므로 넉넉히 조각 3개 길이(기본 30 s)로 잡는다 — 엣지에서 체류 판정 시간을 그보다 길게 설정하면 모자란다.
+     */
+    long leadInMs() {
+        return Math.max(3L * props.segmentSec() * 1000, Playback.linkMarginMs(props) + 15_000);
+    }
+
+    /**
+     * 빠른 경로 조건 2·3: 이 조각 뒤 {@link #leadInMs()} 구간의 조각이 빠짐없이 와 있고(또는 run 이 닫혔고), 거기 적힌 체류가 전부
+     * 지운 체류이거나 이벤트가 있는 체류인가.
+     */
+    private boolean followUpKnown(Seg s, Map<Integer, Seg> byIndex, Map<Integer, Set<String>> listedOn,
+                                  Set<String> goneStays, Map<String, EpisodeTimes> alive) {
+        if (s.closesRun()) {
+            return true;
+        }
+        long need = s.end() + leadInMs();
+        for (int i = s.index() + 1; ; i++) {
+            Seg next = byIndex.get(i);
+            if (next == null) {
+                return false;   // 다음 조각이 아직 오지 않았다
+            }
+            for (String stay : listedOn.getOrDefault(i, Set.of())) {
+                if (!goneStays.contains(stay) && !alive.containsKey(stay)) {
+                    return false;   // 이벤트가 아직 오지 않은 체류 — 이 조각을 앞부분으로 쓸 수 있다
+                }
+            }
+            if (next.closesRun() || next.end() >= need) {
+                return true;
+            }
+        }
     }
 
     int sweepRun(String camera, String run, Instant cutoff) {
@@ -222,12 +269,12 @@ public class SegmentGc {
     /** @param cutoff 보존 기간 기준(주기 GC). null = 지운 체류만 쓰던 조각만 본다({@link #sweepDeleted}). */
     private int sweepLocked(String camera, String run, Instant cutoff) {
         List<Seg> segs = jdbc.sql("""
-                        select segment_index, start_wall_ms, end_wall_ms, received_at, object_key
+                        select segment_index, start_wall_ms, end_wall_ms, received_at, object_key, segment_end
                         from recording_segments where camera_id = :camera and run_id = :run
                         """)
                 .param("camera", camera).param("run", run)
                 .query((rs, n) -> new Seg(rs.getInt(1), rs.getLong(2), rs.getLong(3), rs.getTimestamp(4).toInstant(),
-                        rs.getString(5))).list();
+                        rs.getString(5), rs.getInt(6))).list();
         Map<Integer, Set<String>> listedOn = new HashMap<>();
         Map<String, Long> lastWritten = new HashMap<>();
         Map<Integer, Seg> byIndex = new HashMap<>();
@@ -245,7 +292,7 @@ public class SegmentGc {
         Map<String, EpisodeTimes> alive = store.times(camera, lastWritten.keySet());   // 이벤트가 남은 체류
 
         Set<String> goneStays = Set.of();
-        long graceEndMs = 0;
+        Instant graceCut = null;
         if (cutoff == null) {
             Set<String> listedStays = new HashSet<>();
             listedOn.values().forEach(listedStays::addAll);
@@ -257,7 +304,7 @@ public class SegmentGc {
                             where camera_id = :camera and episode_id in (:episodes)
                             """)
                     .param("camera", camera).param("episodes", listedStays).query(String.class).list());
-            graceEndMs = clock.instant().minus(DELETED_GRACE).toEpochMilli();
+            graceCut = clock.instant().minus(DELETED_GRACE);
         }
 
         List<Integer> orphans = new ArrayList<>();
@@ -268,8 +315,9 @@ public class SegmentGc {
                 }
             } else {
                 Set<String> on = listedOn.getOrDefault(s.index(), Set.of());
-                if (on.isEmpty() || !goneStays.containsAll(on) || s.end() > graceEndMs) {
-                    continue;   // 지운 체류만 적은 조각이 아니다(또는 아직 너무 새것) — 손대지 않는다
+                if (on.isEmpty() || !goneStays.containsAll(on) || !s.received().isBefore(graceCut)
+                        || !followUpKnown(s, byIndex, listedOn, goneStays, alive)) {
+                    continue;   // sweepDeleted 설명의 조건 1·2·3·5 — 하나라도 못 맞추면 손대지 않는다
                 }
             }
             boolean listed = listedOn.getOrDefault(s.index(), Set.of()).stream().anyMatch(alive::containsKey);
@@ -279,9 +327,19 @@ public class SegmentGc {
             }
         }
         if (cutoff == null && !goneStays.isEmpty()) {
-            // 지운 체류의 "적힘" 행은 더 쓰이지 않는다(재생은 이벤트에서 출발한다). 남겨 두면 같이 쓰는 조각 때문에 이 run 을 매번 다시 본다
-            jdbc.sql("delete from segment_episodes where camera_id = :camera and run_id = :run and episode_id in (:gone)")
-                    .param("camera", camera).param("run", run).param("gone", goneStays).update();
+            // 지운 체류의 "적힘" 행은 재생에 쓰이지 않는다(재생은 이벤트에서 출발한다). 지워지지 않은 체류가 같이 적은 조각의 것만
+            // 지운다 — 그 조각은 이 경로로 지워질 수 없고, 남겨 두면 이 run 을 매번 다시 본다. 조건을 아직 못 맞춘 조각
+            // (지운 체류만 적힘)의 행은 남겨야 다음 주기에 다시 판정된다.
+            Set<String> gone = goneStays;
+            List<Integer> shared = listedOn.entrySet().stream().filter(e -> !gone.containsAll(e.getValue()))
+                    .map(Map.Entry::getKey).toList();
+            if (!shared.isEmpty()) {
+                jdbc.sql("""
+                                delete from segment_episodes
+                                where camera_id = :camera and run_id = :run and episode_id in (:gone) and segment_index in (:idx)
+                                """)
+                        .param("camera", camera).param("run", run).param("gone", goneStays).param("idx", shared).update();
+            }
         }
         if (orphans.isEmpty()) {
             return 0;
@@ -290,10 +348,11 @@ public class SegmentGc {
         List<Integer> deleted = cutoff == null
                 ? jdbc.sql("""
                                 delete from recording_segments
-                                where camera_id = :camera and run_id = :run and segment_index in (:idx) and end_wall_ms <= :graceEnd
+                                where camera_id = :camera and run_id = :run and segment_index in (:idx) and received_at < :grace
                                 returning segment_index
                                 """)
-                        .param("camera", camera).param("run", run).param("idx", orphans).param("graceEnd", graceEndMs)
+                        .param("camera", camera).param("run", run).param("idx", orphans)
+                        .param("grace", OffsetDateTime.ofInstant(graceCut, ZoneOffset.UTC))
                         .query(Integer.class).list()
                 : jdbc.sql("""
                         delete from recording_segments

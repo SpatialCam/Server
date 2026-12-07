@@ -428,43 +428,112 @@ class EventDeletionTests {
     }
 
     /**
-     * 지운 체류만 쓰던 조각은 보존 기간(24 h)을 기다리지 않고 지워진다. 단, 그 조각을 적은 체류가 <b>전부</b> 지워졌을 때만:
-     * 살아 있는 체류가 같이 적은 조각, 이벤트가 아직 오지 않아 지워졌는지 모르는 체류가 같이 적은 조각, 방금 끝난 조각은 그대로다.
+     * 지운 체류만 쓰던 조각은 보존 기간(24 h)을 기다리지 않고 지워진다 — 삭제가 커밋되면 GC 가 스스로 한다. 단, 다른 체류의 영상일 수
+     * 있는 조각은 남는다: 살아 있는 체류가 같이 적은 조각, 적히지는 않았지만 살아 있는 체류의 앞부분(시작 전 여유)인 조각, 이벤트가
+     * 아직 오지 않은 체류가 같이 적은 조각, 뒤따르는 조각이 아직 오지 않은 조각, 방금 받은 조각. 다른 카메라의 같은 이름 체류도 무관.
      */
     @Test
-    void segmentsUsedOnlyByDeletedStaysAreRemovedRightAwayAndNoOthers() {
+    void segmentsUsedOnlyByDeletedStaysAreRemovedRightAwayAndNoOthers() throws Exception {
         String epA = process + "-epA";
         String epB = process + "-epB";
         String epUnknown = process + "-epLater";        // 이 체류의 이벤트는 아직 오지 않았다
         String a = save(process + "-0", LOITERING, 3, t + 1000, stay(epA, "LOITERING_PHASE_STARTED", t + 5_000));
-        save(process + "-1", LOITERING, 3, t + 28_000, stay(epA, "LOITERING_PHASE_ENDED", t + 5_000));
-        String b = save(process + "-2", LOITERING, 7, t + 20_000, stay(epB, "LOITERING_PHASE_STARTED", t + 25_000));
-        save(process + "-3", LOITERING, 7, t + 38_000, stay(epB, "LOITERING_PHASE_ENDED", t + 25_000));
+        save(process + "-1", LOITERING, 3, t + 58_000, stay(epA, "LOITERING_PHASE_ENDED", t + 5_000));
+        // B 는 22 s 에 시작 → 재생 창은 18 s 부터: 조각 1(10–20 s)은 B 를 적지 않았지만 B 의 앞부분이다
+        String b = save(process + "-2", LOITERING, 7, t + 21_500, stay(epB, "LOITERING_PHASE_STARTED", t + 22_000));
+        save(process + "-3", LOITERING, 7, t + 38_000, stay(epB, "LOITERING_PHASE_ENDED", t + 22_000));
         String run = process + "-r1";
-        long now = System.currentTimeMillis();
-        segment(run, 0, t, t + 10_000, List.of(epA));                    // 지운 체류만
-        segment(run, 1, t + 10_000, t + 20_000, List.of(epA));           // 지운 체류만
-        segment(run, 2, t + 20_000, t + 30_000, List.of(epA, epB));      // 살아 있는 체류와 같이
-        segment(run, 3, t + 30_000, t + 40_000, List.of(epB));           // 살아 있는 체류만
-        segment(run, 4, t + 300_000, t + 310_000, List.of(epA, epUnknown));   // 아직 모르는 체류와 같이
-        segment(run, 5, now - 10_000, now, List.of(epA));                // 지운 체류만이지만 방금 끝남
+        segment(run, 0, t, t + 10_000, List.of(epA));                         // 지운 체류만 → 지워진다
+        segment(run, 1, t + 10_000, t + 20_000, List.of(epA));                // 지운 체류만 적혔지만 B 의 앞부분 → 남는다
+        segment(run, 2, t + 20_000, t + 30_000, List.of(epA, epB));           // 살아 있는 체류와 같이
+        segment(run, 3, t + 30_000, t + 40_000, List.of(epA, epB));
+        segment(run, 4, t + 40_000, t + 50_000, List.of(epA, epUnknown));     // 아직 모르는 체류와 같이
+        segment(run, 5, t + 50_000, t + 60_000, List.of(epA));                // 뒤따르는 조각이 아직 없다(run 이 열려 있다)
+        String closed = process + "-r2";
+        segment(closed, 0, t + 100_000, t + 110_000, List.of(epA), 2);        // run 이 닫혔다 → 지워진다
+        String fresh = process + "-r3";
+        segment(fresh, 0, t + 200_000, t + 210_000, List.of(epA), 2);         // 닫혔지만 방금 받았다 → 다음에
+        age(run);
+        age(closed);
+        String otherCamera = "cam-other-" + UUID.randomUUID();
+        segmentOf(otherCamera, otherCamera + "-1-r1", 0, t, t + 10_000, List.of(epA), 2);   // 다른 카메라의 같은 문자열
+        jdbc.sql("update recording_segments set received_at = now() - interval '10 minutes' where camera_id = ?")
+                .param(otherCamera).update();
         String playlistB = "/api/events/" + b + "/hls/index.m3u8";
         String before = body(alice, playlistB);
+        assertThat(before).contains("seg/" + run + "/1.ts", "seg/" + run + "/2.ts", "seg/" + run + "/3.ts");
 
         assertThat(delete(alice, a)).isEqualTo(204);
-        gc.sweepDeleted(camera);   // 삭제 커밋 뒤 GC 스레드가 하는 일(여기서는 직접 불러 끝난 것을 확인한다)
-        purger.purge();
 
-        assertThat(jdbc.sql("select segment_index from recording_segments where camera_id = ? order by 1").param(camera)
-                .query(Integer.class).list()).containsExactly(2, 3, 4, 5);
+        // GC 를 부르지 않는다 — 삭제 커밋이 깨운다
+        awaitSegments(run, List.of(1, 2, 3, 4, 5));
+        awaitSegments(closed, List.of());
+        purger.purge();
         assertThat(storage.read(segmentKey(run, 0))).isEmpty();
-        assertThat(storage.read(segmentKey(run, 1))).isEmpty();
-        for (int kept : List.of(2, 3, 4, 5)) {
+        assertThat(storage.read(segmentKey(closed, 0))).isEmpty();
+        for (int kept : List.of(1, 2, 3, 4, 5)) {
             assertThat(storage.read(segmentKey(run, kept))).as("segment %d", kept).isPresent();
         }
+        assertThat(segmentIndexes(fresh)).containsExactly(0);
+        assertThat(count("select count(*) from recording_segments where camera_id = ?", otherCamera)).isEqualTo(1);
         assertThat(body(alice, playlistB)).as("the other stay's playlist is unchanged").isEqualTo(before);
-        assertThat(status(alice, "/api/events/" + b + "/hls/seg/" + run + "/2.ts")).isEqualTo(200);
+        assertThat(status(alice, "/api/events/" + b + "/hls/seg/" + run + "/1.ts")).isEqualTo(200);
         assertThat(gc.sweepDeleted(camera)).isZero();
+
+        // 미뤄 둔 조각은 조건이 맞으면 다음 주기에 지워진다(적힘 행을 남겨 두었으므로 다시 판정된다)
+        age(fresh);
+        assertThat(gc.sweepDeleted(null)).isEqualTo(1);
+        assertThat(segmentIndexes(fresh)).isEmpty();
+
+        // 엣지가 지워진 조각을 다시 보내면 다시 저장됐다가 다시 지워진다
+        segment(closed, 0, t + 100_000, t + 110_000, List.of(epA), 2);
+        age(closed);
+        assertThat(gc.sweepDeleted(camera)).isEqualTo(1);
+        purger.purge();
+        assertThat(storage.read(segmentKey(closed, 0))).isEmpty();
+        assertThat(body(alice, playlistB)).isEqualTo(before);
+    }
+
+    /**
+     * 검토 12-07(조각): 엣지가 밀린 조각을 순서대로 올리는 중에는, 살아 있는 체류 B 를 적은 조각이 아직 오지 않았을 수 있다. 그때
+     * 앞 조각은 "지운 체류 A 만 적힌 조각" 으로 보이지만 B 의 앞부분이다 — 뒤 조각이 올 때까지 지우지 않고, 온 뒤에는 B 의 창에
+     * 걸려 남는다. B 의 이벤트가 이미 와 있든 조각보다 늦게 오든 같다.
+     */
+    @Test
+    void aSegmentIsNotRemovedBeforeTheSegmentsThatWouldNameALiveStayHaveArrived() {
+        for (boolean metaFirst : List.of(true, false)) {
+            String tag = metaFirst ? "m" : "s";
+            String epA = process + "-epA" + tag;
+            String epB = process + "-epB" + tag;
+            String a = save(process + "-" + tag + "0", LOITERING, 3, t + 1000, stay(epA, "LOITERING_PHASE_STARTED", t + 2_000));
+            String run = process + "-r" + (metaFirst ? 1 : 2);
+            segment(run, 0, t, t + 10_000, List.of(epA));          // B 는 8 s 에 시작하지만 아직 판정 전이라 적히지 않았다
+            age(run);
+            assertThat(delete(alice, a)).isEqualTo(204);
+            String b = process + "-" + tag + "2";
+            if (metaFirst) {
+                save(b, LOITERING, 7, t + 7_500, stay(epB, "LOITERING_PHASE_STARTED", t + 8_000));
+            }
+
+            assertThat(gc.sweepDeleted(camera)).as("later segments have not arrived (metaFirst=%s)", metaFirst).isZero();
+            assertThat(segmentIndexes(run)).containsExactly(0);
+
+            segment(run, 1, t + 10_000, t + 20_000, List.of(epA, epB));   // 밀린 조각들이 도착한다
+            segment(run, 2, t + 20_000, t + 30_000, List.of(epB));
+            segment(run, 3, t + 30_000, t + 40_000, List.of(epB));
+            segment(run, 4, t + 40_000, t + 50_000, List.of(epB), 2);
+            age(run);
+            assertThat(gc.sweepDeleted(camera)).as("B is named by the next segments (metaFirst=%s)", metaFirst).isZero();
+            assertThat(segmentIndexes(run)).containsExactly(0, 1, 2, 3, 4);
+
+            if (!metaFirst) {
+                save(b, LOITERING, 7, t + 7_500, stay(epB, "LOITERING_PHASE_STARTED", t + 8_000));   // 메타가 조각보다 늦게
+                assertThat(gc.sweepDeleted(camera)).isZero();
+            }
+            save(process + "-" + tag + "3", LOITERING, 7, t + 45_000, stay(epB, "LOITERING_PHASE_ENDED", t + 8_000));
+            assertThat(body(alice, "/api/events/" + b + "/hls/index.m3u8")).as("no hole at the start of the live stay")
+                    .contains("seg/" + run + "/0.ts", "seg/" + run + "/1.ts", "seg/" + run + "/4.ts");
+        }
     }
 
     // ───────────────────────── 삭제와 겹친 수신 ─────────────────────────
@@ -693,16 +762,46 @@ class EventDeletionTests {
     }
 
     private void segment(String run, int index, long start, long end, List<String> episodes) {
+        segment(run, index, start, end, episodes, 1);
+    }
+
+    /** @param segmentEnd 1 = 다음 조각이 이어진다, 2 = run 의 마지막 조각 */
+    private void segment(String run, int index, long start, long end, List<String> episodes, int segmentEnd) {
+        segmentOf(camera, run, index, start, end, episodes, segmentEnd);
+        storage.put(segmentKey(run, index), VIDEO, "video/mp2t");
+    }
+
+    private void segmentOf(String cam, String run, int index, long start, long end, List<String> episodes, int segmentEnd) {
         jdbc.sql("""
                         insert into recording_segments (camera_id, run_id, segment_index, start_wall_ms, end_wall_ms,
                                                         segment_end, content_type, init_size, total_bytes, object_key)
-                        values (?, ?, ?, ?, ?, 1, 'video/mp2t', 0, 8, ?)
-                        """).params(camera, run, index, start, end, segmentKey(run, index)).update();
+                        values (?, ?, ?, ?, ?, ?, 'video/mp2t', 0, 8, ?)
+                        """).params(cam, run, index, start, end, segmentEnd, "segments/" + cam + "/" + run + "/" + index + ".ts")
+                .update();
         for (String ep : episodes) {
             jdbc.sql("insert into segment_episodes (camera_id, episode_id, run_id, segment_index) values (?, ?, ?, ?)")
-                    .params(camera, ep, run, index).update();
+                    .params(cam, ep, run, index).update();
         }
-        storage.put(segmentKey(run, index), VIDEO, "video/mp2t");
+    }
+
+    /** 그 run 의 조각을 "받은 지 오래된 것" 으로 만든다(빠른 경로는 방금 받은 조각을 건드리지 않는다). */
+    private void age(String run) {
+        jdbc.sql("update recording_segments set received_at = now() - interval '10 minutes' where camera_id = ? and run_id = ?")
+                .params(camera, run).update();
+    }
+
+    private List<Integer> segmentIndexes(String run) {
+        return jdbc.sql("select segment_index from recording_segments where camera_id = ? and run_id = ? order by 1")
+                .params(camera, run).query(Integer.class).list();
+    }
+
+    /** GC 스레드가 끝낼 때까지 기다린다(최대 10 s). */
+    private void awaitSegments(String run, List<Integer> expected) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!segmentIndexes(run).equals(expected) && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+        }
+        assertThat(segmentIndexes(run)).as("segments of run %s", run).isEqualTo(expected);
     }
 
     private int count(String sql, Object... params) {
