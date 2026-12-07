@@ -646,6 +646,44 @@ class EventDeletionTests {
     }
 
     /**
+     * 검토 12-08 nit 2: 엣지 로컬 unknown 형식이 아닌 local id(기기가 등록된 사람의 id "p-…" 를 보냄)의 감지를 지워도 기록하지
+     * 않는다 — 그 Remove 가 엣지에서 등록된 사람을 지우면 안 된다.
+     */
+    @Test
+    void aDetectionWhoseLocalIdIsNotALocalUnknownLeavesNoRemoval() {
+        long owner = ownerId();
+        String registered = people.register(owner, "어머니", List.of(detection(process + "-0", "unknown-1", t))).profileId();
+        String odd = detection(process + "-1", registered, t + 1000);
+
+        assertThat(delete(alice, odd)).isEqualTo(204);
+
+        assertThat(count("select count(*) from unknown_removals where camera_id = ?", camera)).isZero();
+        assertThat(sync.changes(camera, 0, 100).changes()).noneMatch(c -> c.deleted());
+    }
+
+    /**
+     * 검토 12-08 nit 4: 사람에서 뺀(detach) 후보는 이름 없는 후보다 — 그 감지를 지우면 다른 후보와 같이 엣지가 잊을 기록이 생긴다
+     * (설계대로. 엣지가 그 unknown 을 합칠 때 이미 흡수했으면 Remove 는 없는 id 라 무시된다).
+     */
+    @Test
+    void deletingADetachedCandidateMakesTheEdgeForgetIt() {
+        long owner = ownerId();
+        String kept = detection(process + "-0", "unknown-1", t, 1);
+        String detached = detection(process + "-1", "unknown-2", t + 1000, 2);
+        String person = people.register(owner, "어머니", List.of(kept, detached)).profileId();
+        people.detach(owner, person, detached);
+        long before = versionOf(person);
+
+        assertThat(delete(alice, detached)).isEqualTo(204);
+
+        assertThat(jdbc.sql("select local_id || '|' || event_id from unknown_removals where camera_id = ?").param(camera)
+                .query(String.class).list()).containsExactly("unknown-2|" + detached);
+        assertThat(sync.changes(camera, before, 100).changes())
+                .extracting(c -> c.profileId() + "|" + c.deleted() + "|" + c.rebuildVersion())
+                .containsExactly("unknown-2|true|0");
+    }
+
+    /**
      * 감지 행을 남기는 이유: 다른 이벤트의 이름은 "같은 로컬 id 의, 그 시각 이전 최신 감지" 로 푼다. 번호가 다른 사람에게 다시
      * 쓰인 뒤의 감지를 지워도, 그 뒤 이벤트가 예전 사람의 이름으로 바뀌면 안 된다.
      */

@@ -70,13 +70,14 @@ public class DetectionRemoval {
         }
         // 엣지도 잊게 할 로컬 unknown(V24): 이름 없는 후보이고, 그 로컬 id 의 가장 최근 감지가 이것일 때만 — 더 나중 감지가 있으면
         // 그 번호는 이미 다른 사람의 것이다(이름 풀이의 as-of 규칙과 같은 순서: 감지 시각, 같으면 event_id). 아직 'deleted' 가 아닌
-        // 행만(같은 감지를 두 번 적지 않게). 표시를 바꾸기 전에 읽는다.
+        // 행만(같은 감지를 두 번 적지 않게). 표시를 바꾸기 전에 읽는다. 엣지의 로컬 unknown id 형식("unknown-…")만 — 기기가 다른
+        // 모양(예: 서버 프로필 id "p-…")을 local id 로 보냈어도 그 Remove 로 등록된 사람이 엣지에서 지워지지 않게(검토 12-08).
         record Forget(String eventId, String localId, java.sql.Timestamp detectedAt) {
         }
         List<Forget> forgets = jdbc.sql("""
                         select u.event_id, u.local_id, u.detected_at from unknowns u
                         where u.camera_id = :camera and u.event_id in (:ids) and u.profile_id is null
-                          and u.snapshot_status <> 'deleted' and u.local_id is not null
+                          and u.snapshot_status <> 'deleted' and u.local_id like 'unknown-%'
                           and not exists (select 1 from unknowns n
                                           where n.camera_id = u.camera_id and n.local_id = u.local_id
                                             and (n.detected_at, n.event_id) > (u.detected_at, u.event_id))

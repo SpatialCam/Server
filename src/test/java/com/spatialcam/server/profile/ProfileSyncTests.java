@@ -233,7 +233,8 @@ class ProfileSyncTests {
 
     /**
      * 이름 없는 후보의 감지 이벤트를 지운 기록은 그 version 자리에 그 로컬 id 의 Remove(rebuild_version 0)로 나간다. since = 0 에도
-     * 나가고(프로필이 없는 카메라의 엣지는 version 0 이다), 이미 지나간 엣지에는 다시 나가지 않는다. reset 응답에는 없다.
+     * 나가고(프로필이 없는 카메라의 엣지는 version 0 이다), 이미 지나간 엣지에는 다시 나가지 않는다. reset 응답에도 나간다(검토 12-08 —
+     * 한 페이지 reset 의 응답 version 이 기록을 지나가 버리지 않게).
      */
     @Test
     void aRemovedLocalUnknownIsSentAsARemoveAtItsVersion() {
@@ -257,7 +258,79 @@ class ProfileSyncTests {
         assertThat(ask(2, 0).getChangesList()).extracting(ProfileChange::getVersion).containsExactly(3L);
         ProfileChangesResponse reset = ask(10, 0);
         assertThat(reset.getReset()).isTrue();
-        assertThat(reset.getChangesList()).allMatch(ProfileChange::hasUpsert);
+        assertThat(reset.getHasMore()).isFalse();
+        assertThat(reset.getChangesList()).extracting(ProfileChange::getVersion).containsExactly(1L, 2L, 3L);
+        assertThat(reset.getChanges(1).getRemove().getProfileId()).isEqualTo("unknown-7");
+        assertThat(reset.getVersion()).isEqualTo(3);
+    }
+
+    /**
+     * 검토 12-08 nit 1: reset 은 몇 장으로 나뉘어도 같은 결과다 — 첫 페이지(전체 모드)와 이어지는 페이지(변경분 모드) 어디서든 기록이
+     * 한 번씩 나온다. since = 0 과도 같다.
+     */
+    @Test
+    void aResetDeliversTheRemovalWhateverThePageSize() {
+        String a = profile("엄마", 1, false, unit(1));
+        removal("unknown-7", 2, t0);
+        String b = profile("아빠", 3, false, unit(2));
+        removal("unknown-8", 4, t0);
+        version(4);
+        List<String> expected = List.of("1 upsert " + a, "2 remove unknown-7", "3 upsert " + b, "4 remove unknown-8");
+
+        for (long since : List.of(10L, 0L)) {
+            for (int max : List.of(1, 2, 3, 100)) {
+                List<ProfileChangesResponse> pages = drain(since, max);
+                assertThat(pages.get(0).getReset()).as("since %d max %d", since, max).isEqualTo(since == 10L);
+                assertThat(seen(pages)).as("since %d max %d", since, max).isEqualTo(expected);
+                assertThat(pages.get(pages.size() - 1).getVersion()).isEqualTo(4);
+            }
+        }
+    }
+
+    /**
+     * 검토 12-08 nit 2: 엣지 로컬 unknown 형식("unknown-…")이 아닌 기록은 내지 않는다 — 기기가 등록된 사람의 id 를 local id 로
+     * 보냈어도 그 사람이 엣지에서 지워지지 않게. 페이지 경계·has_more 도 그 기록을 세지 않는다.
+     */
+    @Test
+    void aRemovalOfSomethingThatIsNotALocalUnknownIsNeverSent() {
+        String a = profile("엄마", 1, false, unit(1));
+        removal(a, 2, t0);
+        removal("p-" + UUID.randomUUID(), 3, t0);
+        version(3);
+
+        ProfileChangesResponse whole = ask(0, 0);
+        assertThat(whole.getChangesList()).singleElement()
+                .satisfies(ch -> assertThat(ch.getUpsert().getProfileId()).isEqualTo(a));
+        assertThat(ask(1, 0).getChangesList()).isEmpty();
+        ProfileChangesResponse one = ask(0, 1);
+        assertThat(one.getChangesList()).hasSize(1);
+        assertThat(one.getHasMore()).isFalse();
+    }
+
+    /** 검토 12-08 nit 4: 다른 카메라에 같은 로컬 id 의 나중 감지가 있어도 이 카메라의 기록은 유효하다(번호는 카메라마다 따로). */
+    @Test
+    void aLaterDetectionOfTheSameLocalIdOnAnotherCameraDoesNotMatter() {
+        profile("기준", 1, false, unit(1));
+        removal("unknown-7", 2, t0);
+        version(2);
+        jdbc.sql("""
+                        insert into unknowns (event_id, camera_id, local_id, detected_at, snapshot_status)
+                        values (:id, :camera, 'unknown-7', :at, 'absent')
+                        """)
+                .param("id", "d-" + UUID.randomUUID()).param("camera", "cam-other-" + UUID.randomUUID())
+                .param("at", OffsetDateTime.ofInstant(t0.plusSeconds(60), ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
+                .update();
+
+        assertThat(ask(1, 0).getChangesList()).singleElement()
+                .satisfies(ch -> assertThat(ch.getRemove().getProfileId()).isEqualTo("unknown-7"));
+    }
+
+    /** 페이지들의 변경을 "version upsert|remove id" 로. */
+    private static List<String> seen(List<ProfileChangesResponse> pages) {
+        List<String> seen = new ArrayList<>();
+        pages.forEach(p -> p.getChangesList().forEach(ch -> seen.add(ch.getVersion()
+                + (ch.hasUpsert() ? " upsert " + ch.getUpsert().getProfileId() : " remove " + ch.getRemove().getProfileId()))));
+        return seen;
     }
 
     /** 프로필을 등록한 적 없는 카메라: 엣지는 version 0 으로 묻는다 — 기록이 전달되고 그 뒤로는 다시 오지 않는다. */
@@ -280,7 +353,7 @@ class ProfileSyncTests {
      */
     @Test
     void pagesInterleaveProfilesAndRemovalsInVersionOrder() {
-        profile("기준", 1, false, unit(1));
+        String base = profile("기준", 1, false, unit(1));
         String p2 = profile("p2", 2, false, unit(2));
         removal("unknown-3", 3, t0);
         String p4 = profile("p4", 4, false, unit(4));
@@ -289,6 +362,18 @@ class ProfileSyncTests {
         removal("unknown-6", 6, t0);
         String p7 = profile("p7", 7, false, unit(7));
         version(7);
+
+        // 한 장에 하나씩: 페이지마다 version 묶음이 정확히 하나 — 경계(CUTOFF)가 기록을 세지 않으면 기록이 다음 프로필과 한 장에 붙는다
+        for (ProfileChangesResponse page : drain(1, 1)) {
+            assertThat(page.getChangesList().stream().map(ProfileChange::getVersion).distinct().count())
+                    .as("one version group per page: %s", seen(List.of(page))).isEqualTo(1);
+        }
+        // since = 0(전체 모드로 시작)에서 여러 장으로 받아도 같은 순서, 기록이 섞여 나온다(검토 12-08 nit 4)
+        for (int max : List.of(1, 2, 3)) {
+            assertThat(seen(drain(0, max))).as("since 0 max %d", max).containsExactly("1 upsert " + base, "2 upsert " + p2,
+                    "3 remove unknown-3", "4 remove " + p4, "4 upsert " + p4, "5 remove unknown-5", "6 remove unknown-6",
+                    "7 upsert " + p7);
+        }
 
         for (int max : List.of(1, 2, 3)) {
             List<ProfileChangesResponse> pages = drain(1, max);
