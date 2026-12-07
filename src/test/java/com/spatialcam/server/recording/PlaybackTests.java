@@ -17,7 +17,7 @@ import com.spatialcam.server.recording.RecordingStore.Segment;
 /** 체류 창 계산(Proto 85ac1eb episode_ids 주석) — pre 3 s, post 2 s, run-idle 60 s. 조각 10 s. */
 class PlaybackTests {
 
-    static final SegmentProperties PROPS = new SegmentProperties(3, 2, Duration.ofSeconds(60), Duration.ofHours(24), 10);
+    static final SegmentProperties PROPS = new SegmentProperties(3, 2, Duration.ofSeconds(60), Duration.ofHours(24), 10, Duration.ofSeconds(30));
     static final long T = 1_000_000_000L;
     static final Instant NOW = Instant.ofEpochMilli(T + 3_600_000);   // 한참 뒤 — idle 로 끝난 run
 

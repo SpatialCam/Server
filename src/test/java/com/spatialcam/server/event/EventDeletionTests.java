@@ -447,10 +447,14 @@ class EventDeletionTests {
         segment(run, 1, t + 10_000, t + 20_000, List.of(epA));                // 지운 체류만 적혔지만 B 의 앞부분 → 남는다
         segment(run, 2, t + 20_000, t + 30_000, List.of(epA, epB));           // 살아 있는 체류와 같이
         segment(run, 3, t + 30_000, t + 40_000, List.of(epA, epB));
-        segment(run, 4, t + 40_000, t + 50_000, List.of(epA, epUnknown));     // 아직 모르는 체류와 같이
+        segment(run, 4, t + 40_000, t + 50_000, List.of(epA));                // 뒤따르는 조각이 모자란다(60 s 까지뿐, 80 s 필요)
         segment(run, 5, t + 50_000, t + 60_000, List.of(epA));                // 뒤따르는 조각이 아직 없다(run 이 열려 있다)
         String closed = process + "-r2";
-        segment(closed, 0, t + 100_000, t + 110_000, List.of(epA), 2);        // run 이 닫혔다 → 지워진다
+        segment(closed, 0, t + 100_000, t + 110_000, List.of(epA), 3);        // run 이 닫혔다(INTERRUPTED) → 지워진다
+        String withUnknown = process + "-r4";                                 // 닫는 조각이 아직 모르는 체류를 적었다 → 앞 조각도 남는다
+        segment(withUnknown, 0, t + 300_000, t + 310_000, List.of(epA));
+        segment(withUnknown, 1, t + 310_000, t + 320_000, List.of(epA, epUnknown), 3);
+        age(withUnknown);
         String fresh = process + "-r3";
         segment(fresh, 0, t + 200_000, t + 210_000, List.of(epA), 2);         // 닫혔지만 방금 받았다 → 다음에
         age(run);
@@ -479,11 +483,14 @@ class EventDeletionTests {
         assertThat(body(alice, playlistB)).as("the other stay's playlist is unchanged").isEqualTo(before);
         assertThat(status(alice, "/api/events/" + b + "/hls/seg/" + run + "/1.ts")).isEqualTo(200);
         assertThat(gc.sweepDeleted(camera)).isZero();
+        assertThat(segmentIndexes(withUnknown)).containsExactly(0, 1);
 
         // 미뤄 둔 조각은 조건이 맞으면 다음 주기에 지워진다(적힘 행을 남겨 두었으므로 다시 판정된다)
         age(fresh);
         assertThat(gc.sweepDeleted(null)).isEqualTo(1);
         assertThat(segmentIndexes(fresh)).isEmpty();
+        assertThat(count("select count(*) from recording_segments where camera_id = ?", otherCamera))
+                .as("the same stay id on another camera is not a deleted stay").isEqualTo(1);
 
         // 엣지가 지워진 조각을 다시 보내면 다시 저장됐다가 다시 지워진다
         segment(closed, 0, t + 100_000, t + 110_000, List.of(epA), 2);
@@ -534,6 +541,35 @@ class EventDeletionTests {
             assertThat(body(alice, "/api/events/" + b + "/hls/index.m3u8")).as("no hole at the start of the live stay")
                     .contains("seg/" + run + "/0.ts", "seg/" + run + "/1.ts", "seg/" + run + "/4.ts");
         }
+    }
+
+    /**
+     * "뒤따르는 조각" 범위(lead-in, 기본 30 s)의 경계와 빈칸. 아직 모르는 체류가 조각 끝 + 30 s 안의 조각에 적혀 있으면 남기고, 그
+     * 바로 뒤 조각에 처음 적혀 있으면 지운다. 다음 번호의 조각이 빠져 있으면(순서가 뒤바뀐 도착) 그 뒤 조각이 run 을 닫았어도 남긴다.
+     */
+    @Test
+    void theFollowUpRangeHasAnEdgeAndAMissingIndexKeepsTheSegment() {
+        String epA = process + "-epA";
+        String epUnknown = process + "-epLater";
+        String a = save(process + "-0", LOITERING, 3, t + 1000, stay(epA, "LOITERING_PHASE_STARTED", t + 2_000));
+        String run = process + "-r1";
+        segment(run, 0, t, t + 10_000, List.of(epA));                         // 범위 = 조각 1–3(40 s 까지) → 지워진다
+        segment(run, 1, t + 10_000, t + 20_000, List.of(epA));                // 범위 = 조각 2–4 → 조각 4 의 모르는 체류 때문에 남는다
+        segment(run, 2, t + 20_000, t + 30_000, List.of(epA));
+        segment(run, 3, t + 30_000, t + 40_000, List.of(epA));
+        segment(run, 4, t + 40_000, t + 50_000, List.of(epA, epUnknown));
+        String gap = process + "-r2";
+        segment(gap, 0, t + 100_000, t + 110_000, List.of(epA));              // 조각 1 이 아직 없다 → 남는다
+        segment(gap, 2, t + 120_000, t + 130_000, List.of(epA), 2);           // 스스로 run 을 닫는다 → 지워진다
+        age(run);
+        age(gap);
+
+        assertThat(delete(alice, a)).isEqualTo(204);
+        gc.sweepDeleted(camera);   // 삭제가 깨운 실행과 겹쳐도 결과는 같다(직렬)
+
+        assertThat(segmentIndexes(run)).containsExactly(1, 2, 3, 4);
+        assertThat(segmentIndexes(gap)).containsExactly(0);
+        assertThat(gc.sweepDeleted(camera)).isZero();
     }
 
     // ───────────────────────── 삭제와 겹친 수신 ─────────────────────────

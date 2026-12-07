@@ -77,6 +77,8 @@ public class SegmentGc {
 
     /** 다음에 이어 볼 위치(마지막으로 본 run). null = 처음부터. */
     private String[] cursor;
+    /** 지운 체류 조각 정리({@link #sweepDeleted})의 주기 실행이 이어 볼 위치. */
+    private String[] deletedCursor;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "segment-gc");
@@ -123,7 +125,7 @@ public class SegmentGc {
         try {
             worker.execute(() -> {
                 try {
-                    int removed = sweepDeleted(e.cameraId());
+                    int removed = sweepDeletedOf(e.cameraId(), e.eventIds());
                     if (removed > 0) {
                         log.info("segment gc: removed {} segment(s) used only by deleted stays", removed);
                     }
@@ -151,20 +153,61 @@ public class SegmentGc {
      *   <li>받은 지 {@link #DELETED_GRACE} 가 지났다(서버 수신 시각).</li>
      * </ol>
      * 지운 체류의 "적힘" 행은, 다른(지워지지 않은) 체류가 같이 적어 이 경로로는 지워질 수 없는 조각의 것만 지운다(그런 run 을 매번
-     * 다시 보지 않게). 조건을 아직 못 맞춘 조각의 행은 남겨 다음 주기에 다시 판정한다.
+     * 다시 보지 않게). 조건을 아직 못 맞춘 조각의 행은 남겨 다음 주기에 다시 판정한다 — 그중에는 끝내 못 지우는 것도 있다(지운 체류만
+     * 적혔지만 살아 있는 체류의 창에 걸린 조각). 그런 run 이 쌓여도 뒤의 run 에 닿도록, 모든 카메라를 보는 주기 실행은 한 번에
+     * runsPerTick run 씩 (camera_id, run_id) 커서로 이어서 본다(검토 12-07, {@link #sweep()} 와 같은 방식). 끝까지 가면 처음으로.
+     * 삭제 직후의 실행({@link #on})은 방금 지운 이벤트의 체류가 적힌 run 만 바로 본다.
      *
-     * @param camera null 이면 모든 카메라(주기 실행)
+     * @param camera null 이면 모든 카메라(주기 실행 — 커서로 한 쪽씩). 카메라를 주면 그 카메라의 해당 run 전부
      * @return 지운 조각(행) 수
      */
     public synchronized int sweepDeleted(String camera) {
-        List<String[]> runs = jdbc.sql("""
+        if (camera == null) {
+            List<String[]> runs = deletedRuns(null, deletedCursor == null ? new String[] {"", ""} : deletedCursor);
+            deletedCursor = runs.size() < runsPerTick ? null : runs.get(runs.size() - 1);
+            return sweepDeletedRuns(runs);
+        }
+        int removed = 0;
+        String[] from = {"", ""};
+        while (true) {
+            List<String[]> runs = deletedRuns(camera, from);
+            removed += sweepDeletedRuns(runs);
+            if (runs.size() < runsPerTick) {
+                return removed;
+            }
+            from = runs.get(runs.size() - 1);
+        }
+    }
+
+    /** 방금 지운 이벤트(의 체류)가 적힌 run 만. 여기서 넘친 것·아직 조건을 못 맞춘 것은 주기 실행이 본다. */
+    synchronized int sweepDeletedOf(String camera, List<String> eventIds) {
+        if (eventIds.isEmpty()) {
+            return 0;
+        }
+        return sweepDeletedRuns(jdbc.sql("""
                         select distinct se.camera_id, se.run_id from segment_episodes se
                         join deleted_events d on d.camera_id = se.camera_id and d.episode_id = se.episode_id
-                        where cast(:camera as text) is null or se.camera_id = :camera
+                        where se.camera_id = :camera and d.event_id in (:ids)
                         order by 1, 2 limit :limit
                         """)
-                .param("camera", camera, java.sql.Types.VARCHAR).param("limit", runsPerTick)
+                .param("camera", camera).param("ids", eventIds).param("limit", runsPerTick)
+                .query((rs, n) -> new String[] {rs.getString(1), rs.getString(2)}).list());
+    }
+
+    /** 지운 체류가 적힌 run, (camera_id, run_id) 순으로 from 다음부터 runsPerTick 개. */
+    private List<String[]> deletedRuns(String camera, String[] from) {
+        return jdbc.sql("""
+                        select distinct se.camera_id, se.run_id from segment_episodes se
+                        join deleted_events d on d.camera_id = se.camera_id and d.episode_id = se.episode_id
+                        where (cast(:camera as text) is null or se.camera_id = :camera) and (se.camera_id, se.run_id) > (:c, :r)
+                        order by 1, 2 limit :limit
+                        """)
+                .param("camera", camera, java.sql.Types.VARCHAR).param("c", from[0]).param("r", from[1])
+                .param("limit", runsPerTick)
                 .query((rs, n) -> new String[] {rs.getString(1), rs.getString(2)}).list();
+    }
+
+    private int sweepDeletedRuns(List<String[]> runs) {
         int removed = 0;
         for (String[] run : runs) {
             try {
@@ -183,6 +226,7 @@ public class SegmentGc {
     /** 시험용: 커서를 처음으로. */
     synchronized void resetCursor() {
         cursor = null;
+        deletedCursor = null;
     }
 
     /** 한 주기: 다음 runsPerTick run. 오브젝트는 커밋 뒤 {@link StoragePurger} 가 지운다. @return 지운 조각(행) 수 */
@@ -223,13 +267,11 @@ public class SegmentGc {
     }
 
     /**
-     * 체류가 조각에 적히기 전의 앞부분이 걸칠 수 있는 길이의 상한(빠른 경로의 "뒤따르는 조각" 범위).
-     * 근거: PRE(엣지 CLIP_PRE_LOITER_SEC = {@code pre-sec}, 기본 3 s) + 1 s(창 여유) + 체류 판정까지의 시간(엣지
-     * GRAPH_LOITER_DWELL_SEC 기본 3.0 s + 판정 보류 GRAPH_LOITER_MERGE_SEC 기본 0.3 s) ≈ 7.3 s. 판정 쪽 값은 엣지 설정이라 서버가
-     * 알 수 없으므로 넉넉히 조각 3개 길이(기본 30 s)로 잡는다 — 엣지에서 체류 판정 시간을 그보다 길게 설정하면 모자란다.
+     * 빠른 경로의 "뒤따르는 조각" 범위 = {@code spatialcam.segments.lead-in}. 체류가 시작해서 조각에 처음 적히기까지의 길이보다 커야
+     * 한다 — 근거와 엣지 설정과의 관계는 {@link SegmentProperties} 의 leadIn 설명.
      */
     long leadInMs() {
-        return Math.max(3L * props.segmentSec() * 1000, Playback.linkMarginMs(props) + 15_000);
+        return props.leadIn().toMillis();
     }
 
     /**

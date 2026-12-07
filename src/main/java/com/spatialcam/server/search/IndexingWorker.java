@@ -403,7 +403,7 @@ public class IndexingWorker implements SmartLifecycle {
      *   <li>이 사이클이 이벤트를 읽은 뒤 삭제가 커밋 — 이 사이클이 포인트를 쓸 수 있지만, 지운 기록이 "아직" 으로 남아 다음
      *       사이클의 이 단계가 지운다(삭제가 워커를 깨운다).</li>
      * </ul>
-     * 컬렉션·포인트가 없으면(404) 지울 것이 없는 것이므로 끝난 것으로 적는다. 그 밖의 실패는 기록을 그대로 두고 다음 사이클에 다시
+     * 컬렉션이 없어서 난 404 는 지울 것이 없는 것이므로 끝난 것으로 적는다({@link #nothingToRemove}). 그 밖의 실패는 기록을 그대로 두고 다음 사이클에 다시
      * 한다 — 한 건의 실패가 뒤 기록을 막지 않게 계속 진행하되, 연속 {@value #VECTOR_PURGE_STOP_AFTER}건이면 Qdrant 장애로 보고 이번
      * 사이클은 멈춘다. 인덱싱은 막지 않는다. 포인트 삭제는 멱등이다.
      * 그동안에도 검색 결과에는 나오지 않는다: 검색은 색인에서 찾은 id 를 DB 에 있는 이벤트로 다시 거른다.
@@ -418,17 +418,19 @@ public class IndexingWorker implements SmartLifecycle {
         try {
             List<DeletedVectorStore.Deleted> batch = deletedVectors.pending(VECTOR_PURGE_BATCH);
             for (DeletedVectorStore.Deleted d : batch) {
+                boolean removed;
                 try {
                     qdrant.delete(d.eventId());
+                    removed = true;
                 } catch (RagDependencyException e) {
-                    if (e.status() == null || e.status() != 404) {
-                        failed++;
-                        if (++failedInARow >= VECTOR_PURGE_STOP_AFTER) {
-                            break;
-                        }
-                        continue;
+                    removed = nothingToRemove(e);
+                }
+                if (!removed) {
+                    failed++;
+                    if (++failedInARow >= VECTOR_PURGE_STOP_AFTER) {
+                        break;
                     }
-                    // 404: 컬렉션이 없다 — 그 포인트도 없다
+                    continue;
                 }
                 failedInARow = 0;
                 deletedVectors.purged(d);
@@ -445,6 +447,21 @@ public class IndexingWorker implements SmartLifecycle {
         }
         if (purged > 0) {
             log.info("removed the vectors of {} deleted event(s)", purged);
+        }
+    }
+
+    /**
+     * 404 이고 색인 컬렉션이 정말 없을 때만 "지울 것이 없다" 로 본다. 404 만으로는 단정하지 않는다 — 주소 오설정이나 중간 프록시의
+     * 404 를 끝난 것으로 적으면 지운 기록이 전부 "정리됨" 이 되고 포인트는 남는다.
+     */
+    private boolean nothingToRemove(RagDependencyException e) {
+        if (e.status() == null || e.status() != 404) {
+            return false;
+        }
+        try {
+            return qdrant.aliasTarget().isEmpty();
+        } catch (RagDependencyException again) {
+            return false;
         }
     }
 

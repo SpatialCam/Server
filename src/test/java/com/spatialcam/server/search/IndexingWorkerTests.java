@@ -1151,6 +1151,81 @@ class IndexingWorkerTests {
         assertThat(qdrant.retrieve(again)).isEmpty();
     }
 
+    /**
+     * 정리는 인덱서가 기다리는 중(임베딩 서비스 준비 전·쉬는 중)에도 한다. 컬렉션이 없어서 난 404 는 지울 것이 없는 것 — 끝난 것으로
+     * 적는다. 컬렉션이 있는데 404 가 오면(주소 오설정·프록시) 끝난 것으로 적지 않는다.
+     */
+    @Test
+    void vectorCleanupRunsWhileTheIndexerWaitsAndOnlyAMissingCollectionCountsAsDone() {
+        worker.deletedVectors(new DeletedVectorStore(db));
+        embedder.ready = false;
+        String first = tombstone(1);
+        qdrant.failFor.put(first, http("qdrant", 404));
+        assertThat(worker.cycle()).isEqualTo(Cycle.NOT_READY);
+        assertThat(qdrant.aliasTarget()).isEmpty();
+        assertThat(vectorsPurged(first)).isTrue();
+
+        String second = tombstone(1);
+        qdrant.failFor.put(second, http("qdrant", 404));
+        assertThat(worker.cycle()).isEqualTo(Cycle.PAUSED);
+        assertThat(vectorsPurged(second)).isTrue();
+
+        embedder.ready = true;
+        clock.advance(RETRY_BASE);
+        save(fall("unknown-1"));
+        worker.cycle();
+        assertThat(qdrant.aliasTarget()).isPresent();
+        String third = tombstone(1);
+        qdrant.failFor.put(third, http("qdrant", 404));
+        worker.cycle();
+        assertThat(vectorsPurged(third)).as("a 404 although the collection exists is a failure").isFalse();
+        qdrant.failFor.clear();
+        worker.cycle();
+        assertThat(vectorsPurged(third)).isTrue();
+    }
+
+    /** 한 건의 실패는 뒤 기록을 막지 않는다. 연속 3건이면 Qdrant 장애로 보고 그 사이클의 정리를 멈춘다(다음 사이클에 다시). */
+    @Test
+    void aFailingRecordDoesNotBlockTheOnesBehindItButThreeInARowEndTheCycle() {
+        worker.deletedVectors(new DeletedVectorStore(db));
+        save(fall("unknown-1"));
+        worker.cycle();
+        String bad = tombstone(500);
+        String behindOne = tombstone(400);
+        qdrant.failFor.put(bad, http("qdrant", 503));
+
+        worker.cycle();
+        assertThat(vectorsPurged(bad)).isFalse();
+        assertThat(vectorsPurged(behindOne)).isTrue();
+
+        String bad2 = tombstone(490);
+        String bad3 = tombstone(480);
+        String behindThree = tombstone(300);
+        qdrant.failFor.put(bad2, http("qdrant", 503));
+        qdrant.failFor.put(bad3, http("qdrant", 503));
+        worker.cycle();
+        assertThat(vectorsPurged(behindThree)).as("three failures in a row end this cycle's cleanup").isFalse();
+
+        qdrant.failFor.clear();
+        worker.cycle();
+        for (String id : List.of(bad, bad2, bad3, behindThree)) {
+            assertThat(vectorsPurged(id)).as(id).isTrue();
+        }
+    }
+
+    /** 벡터 정리가 아직인 삭제 기록(이벤트 행은 없다). @param minutesAgo 지운 시각 — 정리는 오래된 것부터 */
+    private String tombstone(int minutesAgo) {
+        String id = CAMERA + "-gone-" + UUID.randomUUID();
+        db.sql("insert into deleted_events (event_id, camera_id, deleted_at) values (?, ?, now() - (? * interval '1 minute'))")
+                .params(id, CAMERA, minutesAgo).update();
+        return id;
+    }
+
+    private boolean vectorsPurged(String eventId) {
+        return db.sql("select vectors_purged_at is not null from deleted_events where event_id = ?").param(eventId)
+                .query(Boolean.class).single();
+    }
+
     @Test
     void firstReadyCreatesTheCollectionAndIndexesTextOnlyForIndexableTypes() {
         String fall = save(fall("unknown-1"));

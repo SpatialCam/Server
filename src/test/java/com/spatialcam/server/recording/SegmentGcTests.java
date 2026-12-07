@@ -286,6 +286,47 @@ class SegmentGcTests {
     }
 
     /** 이 시험 카메라의 조각 삭제 대기 수(다른 시험이 남긴 행과 섞이지 않게 카메라 접두어로). */
+    /**
+     * 검토 12-07: 지운 체류만 적혔지만 살아 있는 체류의 창에 걸려 끝내 남는 조각이 있으면 그 run 은 지운 체류 정리의 대상으로 계속
+     * 잡힌다. 그런 run 이 한 번에 보는 수만큼 쌓여도 뒤의 run 에 닿아야 한다(커서).
+     */
+    @Test
+    void theDeletedStayPassWalksPastRunsItCanNeverClear() {
+        long t = base.toEpochMilli();
+        String epA = process + "-epA";
+        String epB = process + "-epB";
+        jdbc.sql("insert into deleted_events (event_id, camera_id, episode_id) values (?, ?, ?)")
+                .params(process + "-0", camera, epA).update();
+        save(process + "-2", LOITERING, 7, Instant.ofEpochMilli(t + 7_500), null,
+                "{\"phase\":\"LOITERING_PHASE_STARTED\",\"episode_id\":\"" + epB + "\",\"episode_start_wall_ms\":\""
+                        + (t + 8_000) + "\"}");
+        String stuck = process + "-r1";                                      // 조각 0 은 지운 체류만 적혔지만 B 의 앞부분 → 끝내 남는다
+        segment(camera, stuck, 0, t, t + 10_000, 1, List.of(epA));
+        segment(camera, stuck, 1, t + 10_000, t + 20_000, 2, List.of(epB));
+        String clear = process + "-r2";
+        segment(camera, clear, 0, t + 100_000, t + 110_000, 2, List.of(epA));
+        jdbc.sql("update recording_segments set received_at = now() - interval '10 minutes' where camera_id = ?")
+                .param(camera).update();
+        int candidates = jdbc.sql("""
+                        select count(*) from (select distinct se.camera_id, se.run_id from segment_episodes se
+                        join deleted_events d on d.camera_id = se.camera_id and d.episode_id = se.episode_id) x
+                        """).query(Integer.class).single();
+
+        gc.runsPerTick = 1;
+        gc.resetCursor();
+        try {
+            for (int i = 0; i < candidates + 1 && !indexes(clear).isEmpty(); i++) {
+                gc.sweepDeleted(null);
+            }
+        } finally {
+            gc.runsPerTick = SegmentGc.RUNS_PER_TICK;
+            gc.resetCursor();
+        }
+
+        assertThat(indexes(clear)).as("reached although an earlier run stays a candidate forever").isEmpty();
+        assertThat(indexes(stuck)).containsExactly(0, 1);
+    }
+
     private int pendingDeletions() {
         return jdbc.sql("select count(*) from storage_deletions where starts_with(object_key, ?)")
                 .param("segments/" + camera + "/").query(Integer.class).single();
