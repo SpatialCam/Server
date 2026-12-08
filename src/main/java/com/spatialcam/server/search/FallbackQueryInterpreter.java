@@ -19,7 +19,9 @@ import org.slf4j.LoggerFactory;
  * 해석으로 계속된다(REQ-03 시간 조건 해석 보장, 성능·가용성을 외부 서비스와 분리).
  *
  * <ul>
- *   <li>통과한 primary 결과는 정규화(V3·V5)를 적용해 출처 그대로 돌려준다.</li>
+ *   <li>통과한 primary 결과는 정규화(V3·V5·V8)를 적용해 출처 그대로 돌려준다. V8 이 고친 것이 있으면 INFO 한 줄
+ *       {@code query interpreter normalized: source=… kinds=… restored=… filler=… cleared=…}(개수만) — LLM 지침 위반 비율을
+ *       서버 로그에서 센다(재검토 N2). 분모는 검색 로그의 {@code interpreter=llm}.</li>
  *   <li>timeout 은 primary 가 자기 I/O 에 걸고(동기 호출), 여기서는 예외를 TIMEOUT / ERROR 로 <b>분류만</b> 한다.</li>
  *   <li>primary 가 null 을 돌려주거나 검증기가 그 결과에서 던지면 INVALID 로 본다 — 검색을 500 으로 만들지 않는다.</li>
  *   <li>fallback 결과도 검사한다 — 어기면(규칙 버그) 규칙 id 만 WARN 하고 그대로 쓴다(더 물러설 곳이 없고, 지금보다 나빠지지 않게).
@@ -116,6 +118,11 @@ public class FallbackQueryInterpreter implements QueryInterpreter {
         }
         if (checked.dropped() > 0) {   // 어휘 밖 조건 값(V7) — 개수만, 값은 남기지 않는다
             log.info("query interpreter: dropped {} condition values outside the vocabulary", checked.dropped());
+        }
+        InterpretationValidator.Normalization n8 = checked.normalization();
+        if (n8.total() > 0) {   // V8 로 고친 primary 결과(지침 위반) — 개수만, 낱말·질의는 남기지 않는다(재검토 N2)
+            log.info("query interpreter normalized: source={} kinds={} restored={} filler={} cleared={}",
+                    result.source(), n8.kinds(), n8.restored(), n8.filler(), n8.cleared());
         }
         return new Interpretation(checked.normalized(), result.source(), result.fallbackReason());
     }

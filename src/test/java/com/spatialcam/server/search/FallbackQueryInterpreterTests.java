@@ -250,6 +250,32 @@ class FallbackQueryInterpreterTests {
         assertThat(out).doesNotContain("할머니").doesNotContain("넘어진");
     }
 
+    /**
+     * 재검토 N2: V8 이 primary 결과를 고치면(LLM 지침 위반) 고정 문구 한 줄에 개수만 — 서버 로그를 grep 해 위반 비율을 센다. 질의·낱말은
+     * 남기지 않는다. 지침대로인 답은 그 줄이 없다.
+     */
+    @Test
+    void aModelAnswerFixedByV8IsLoggedAsCountsOnly(CapturedOutput output) {
+        QueryContext ctx = new QueryContext("누가 들어와서 넘어진 영상", REF, NAMES);
+        ParsedQuery fall = new ParsedQuery(null, null, null, "들어와서", List.of())
+                .withConditions(List.of("FALL"), List.of(), List.of());
+        StubLlmQueryInterpreter llm = new StubLlmQueryInterpreter(c -> fall);
+        FallbackQueryInterpreter f = around(llm);
+
+        assertThat(f.interpret(ctx).parsed()).isEqualTo(fall);
+        assertThat(output.getOut() + output.getErr()).doesNotContain("query interpreter normalized");
+
+        llm.answer = c -> fall.withConditions(List.of("TRANSIT", "FALL"), List.of(), List.of()).withText("누가");
+        Interpretation result = f.interpret(ctx);
+
+        assertThat(result.source()).isEqualTo(Interpretation.Source.LLM);
+        assertThat(result.parsed()).isEqualTo(rule.interpret(ctx).parsed());
+        String out = output.getOut() + output.getErr();
+        assertThat(out.split("query interpreter normalized: source=LLM kinds=1 restored=1 filler=1 cleared=0", -1))
+                .hasSize(2);
+        assertThat(out).doesNotContain("들어와서").doesNotContain("누가").doesNotContain("넘어진");
+    }
+
     /** 원인 사슬이 순환해도(자기 자신이 아닌 둘 사이) 끝난다 — 깊이 상한. */
     @Test
     void aCyclicCauseChainTerminates() {
