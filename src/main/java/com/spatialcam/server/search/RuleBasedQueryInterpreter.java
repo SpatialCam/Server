@@ -19,6 +19,6 @@ public class RuleBasedQueryInterpreter implements QueryInterpreter {
 
     @Override
     public Interpretation interpret(QueryContext ctx) {
-        return Interpretation.rule(ConditionWords.apply(parser.parse(ctx.query(), ctx.reference(), ctx.names())));
+        return Interpretation.rule(ConditionWords.apply(parser.parse(ctx.query(), ctx.reference(), ctx.names()), ctx.query()));
     }
 }

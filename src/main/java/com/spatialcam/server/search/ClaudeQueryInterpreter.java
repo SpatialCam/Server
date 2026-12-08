@@ -154,7 +154,7 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
 
     /** 규칙 해석(시간·이름 + 종류·주체·위치)의 예시 기준 결과 — 지침의 예시와 시험이 같은 값을 쓴다. */
     static ParsedQuery ruleAnswer(QueryParser parser, String query) {
-        return ConditionWords.apply(parser.parse(query, EXAMPLE_REFERENCE, EXAMPLE_NAMES));
+        return ConditionWords.apply(parser.parse(query, EXAMPLE_REFERENCE, EXAMPLE_NAMES), query);
     }
 
     private void example(StringBuilder out, String query, ParsedQuery p) {

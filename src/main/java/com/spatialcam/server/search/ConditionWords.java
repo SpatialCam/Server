@@ -93,10 +93,17 @@ public final class ConditionWords {
             "(?:영상|장면|모습|화면|기록|순간|거|것|때|찾아줘|찾아|줘|보여줘|보여|찾기|검색|좀|누가|누구|누군가|어떤|무슨|혹시|다|모두"
                     + "|전부|아무|아무나|언제|어디|어디서|어디에서|또는|혹은|아니면)(?:들)?(?:을|를|이|가|은|는|만|도)?");
 
+    /** 선택 표현을 남은 문장에서 찾는 {@link #apply(ParsedQuery, String)}(시험·남은 문장만 있을 때). */
+    public static ParsedQuery apply(ParsedQuery p) {
+        return apply(p, p.text());
+    }
+
     /**
+     * @param query 원 질의 — 선택 표현(-거나·또는 …)은 여기서 찾는다. 시간 파서가 "어제 또는 그제" 의 이음말로 "또는"·"아니면" 을
+     *              남은 문장에서 빼므로, 검증기(V8)와 같이 원 질의를 본다
      * @return p 에 규칙 조건을 더하고 그 낱말을 문장에서 뺀 것. 조건이 없으면 p 그대로
      */
-    public static ParsedQuery apply(ParsedQuery p) {
+    public static ParsedQuery apply(ParsedQuery p, String query) {
         if (p.text().isEmpty()) {
             return p;
         }
@@ -145,7 +152,7 @@ public final class ConditionWords {
             i = end;
         }
 
-        if (kinds.size() > 1 && !offersAlternatives(p.text())) {
+        if (kinds.size() > 1 && !offersAlternatives(query)) {
             EventKind keep = first(kinds);
             for (int i = 0; i < w.length; i++) {
                 if (kindOf[i] != null && kindOf[i] != keep) {
