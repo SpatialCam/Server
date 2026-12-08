@@ -63,7 +63,9 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
             "밤에 침대 근처에 있던 사람", "어제 밤 1시 아들", "아빠랑 아들 함께 있는 장면", "최근 아들이 머문 장면",
             // 종류·주체·위치(검색 조건 필터 12-08) — 정답은 규칙 해석(QueryParser + ConditionWords)의 실제 출력
             "머무는 영상", "소파 위에 있는 고양이", "TV 앞에서 넘어진 사람", "낯선 사람", "모르는 사람이 넘어진",
-            "어제 강아지가 침대 위에서 오래 머문 장면", "현관으로 나간 사람", "빨간 옷 입은 사람");
+            "어제 강아지가 침대 위에서 오래 머문 장면",
+            "현관으로 들어와서 넘어진 사람",   // 종류 하나(FALL 우선), 버린 종류의 낱말은 text 에(검토 S2)
+            "빨간 옷 입은 사람");
 
     private final AnthropicClient client;
     private final String model;
@@ -134,7 +136,7 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
                 - peopleMode: "ALL" only when two or more people are named and the query asks for them together (함께, 같이, 둘이),
                   otherwise "ANY".
                 - types: the event kinds the query asks for, only from this list (empty list when the query names no kind):%s
-                  Two kinds only when the query asks for either of them.
+                  Several kinds only as alternatives (거나, 또는, 아니면); otherwise only the first of FALL, LOITERING, TRANSIT.
                 - subjects: who or what the event is about, only from this list (empty list when not stated):%s
                   A plain 사람 inside a description ("넘어진 사람", "모르는 사람이") is not a subject condition.
                 - places: furniture the subject was at, only from: %s. relation is "ON" for 위, "IN_FRONT" for
@@ -142,8 +144,8 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
                 - text: what remains after removing the time expressions (including 쯤, 경, 반 and particles attached to them), the
                   names with their particles, the together words, the words whose meaning is fully carried by types, subjects or
                   places (with their particles and a following 있는/있던), and - only when one of those conditions is set - filler
-                  words such as 영상, 장면, 모습, 찾아줘 and a plain 사람. Keep every other word in Korean, wording unchanged. Empty
-                  string when nothing remains.
+                  such as 영상, 장면, 찾아줘, a plain 사람, and question or count words (누가, 어떤, 혹시, 모두, 두). Keep every other
+                  word in Korean, wording unchanged. Empty string when nothing remains.
 
                 Examples (reference time %s, registered names %s):
                 %s""".formatted(periods, kinds, subjects, furniture, EXAMPLE_REFERENCE.atZone(KST).toOffsetDateTime(),
@@ -365,9 +367,9 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
                 if (x == null || !x.isObject()) {
                     continue;
                 }
-                int classId = SearchVocabulary.furnitureByKey(text(x.get("furniture")))
+                int classId = SearchVocabulary.furnitureByKey(enumText(x.get("furniture")))
                         .map(SearchVocabulary.Furniture::classId).orElse(-1);
-                places.add(new ParsedQuery.Place(classId, text(x.get("relation"))));
+                places.add(new ParsedQuery.Place(classId, enumText(x.get("relation"))));
             }
         }
         try {
@@ -403,6 +405,17 @@ public class ClaudeQueryInterpreter implements QueryInterpreter {
 
     private static String text(JsonNode v) {
         return v == null || v.isNull() ? null : v.asString();
+    }
+
+    /**
+     * enum 자리의 값: 문자열이면 그대로, 없음·null 은 null(관계 무관), 그 밖의 모양(숫자·객체·배열)은 어휘 밖 표시 "?" — 검증기(V7)가
+     * 그 위치를 버린다. 숫자를 "1" 로 읽어 우연히 맞추거나, 객체에서 예외가 나 해석 전체를 잃지 않게.
+     */
+    private static String enumText(JsonNode v) {
+        if (v == null || v.isNull()) {
+            return null;
+        }
+        return v.isString() ? v.asString() : "?";
     }
 
     /** OkHttp 의 요청 timeout 은 InterruptedIOException("timeout") 이고 SocketTimeoutException 이 아닐 수 있다. */

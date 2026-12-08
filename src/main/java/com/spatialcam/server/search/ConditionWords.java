@@ -17,18 +17,27 @@ import com.spatialcam.server.search.SearchVocabulary.Subject;
  * 순수 함수, 로그 없음(검색어는 사생활 정보).
  *
  * <ul>
- *   <li>낱말(띄어쓰기 단위)마다 본다. 종류: 넘어·쓰러·낙상·자빠 → FALL, 머무·머물·머문·체류·서성 / 앉아·오래·가만히 + 있- → LOITERING,
- *       지나가·나가·들어오·이동 → TRANSIT. 앞부분이 맞으면 낱말 전체를 조건으로 본다("넘어진", "머물던").</li>
- *   <li>주체: 고양이·냥이·반려묘 → cat, 강아지·멍멍이·반려견·개 → dog(+ 붙은 조사). 숫자 뒤의 "개"(두 개)는 단위라 건너뛴다.
- *       사람(person)은 규칙으로 걸지 않는다 — 거의 모든 이벤트가 사람이라 조건이 결과를 좁히지 않고 "모르는 사람이" 같은 수식을 해친다.</li>
+ *   <li>낱말(띄어쓰기 단위)마다 본다. 종류: 넘어지·쓰러지·자빠지의 활용(-지/-져/-졌/-진/-짐/-질)·낙상 → FALL, 머무·머물·머문·체류·서성 /
+ *       앉아·오래·가만히 + 있- → LOITERING, 지나가·나가·들어오·들어와·이동 → TRANSIT. 앞부분이 맞으면 낱말 전체를 조건으로 본다("넘어진",
+ *       "머물던"). FALL 은 활용형만 — "12시 넘어서"·"문턱 넘어간"(넘다)·"쓰러뜨린"(남을)은 넘어짐이 아니다(검토 S1).</li>
+ *   <li>종류가 둘 이상 잡히면 선택 표현(-거나·-든지·또는·혹은·아니면 — {@link #offersAlternatives})이 있을 때만 모두 남긴다. 없으면
+ *       {@link #PRIORITY}(FALL &gt; LOITERING &gt; TRANSIT) 의 첫 종류 하나만 조건으로 걸고, 버린 종류의 낱말은 조건으로 표현되지 않았으니
+ *       의미 문장에 남긴다("들어와서 넘어진" → FALL + "들어와서", "오래 머물다 나간" → LOITERING + "나간"). 여러 종류를 match any 로
+ *       넓히면 "머무는 영상에 넘어짐이 섞이던" 원래 문제가 돌아온다(검토 S2, 사용자 결정 a′).</li>
+ *   <li>주체: 고양이·냥이·반려묘 → cat, 강아지·멍멍이·반려견·개 → dog(+ 붙은 조사). 수 표현 뒤의 "개"(두 개·스무 개·백 개·2~3 개)는
+ *       단위라 건너뛴다(검토 N6). 사람(person)은 규칙으로 걸지 않는다 — 거의 모든 이벤트가 사람이라 조건이 결과를 좁히지 않고
+ *       "모르는 사람이" 같은 수식을 해친다.</li>
  *   <li>위치: 가구 낱말 + (위·앞·근처·옆) + 조사. 관계는 위 = ON, 앞 = IN_FRONT, 그 밖(근처·옆·"소파에서")은 관계 무관(null).
  *       "소파 위에서" 처럼 띄어 쓴 관계 낱말도 같이 뺀다. "TV를"(목적어)·"침대보" 처럼 다른 조사·낱말이 붙으면 위치가 아니다.</li>
  *   <li>조건 낱말 바로 뒤의 "있는·있던" 은 조건의 일부로 같이 뺀다("소파 위에 있는", "넘어져 있던").</li>
  *   <li>낯선·모르는·처음 보는·미등록 + 사람 → UNKNOWN_DETECTED, <b>다른 종류 조건이 없고 그 말이 질의의 전부일 때만</b>(잡음 낱말 제외).
  *       "모르는 사람이 넘어진" 은 FALL 이고 "모르는 사람이" 는 문장에 남는다 — 감지 카드는 넘어짐의 속성이 아니다.</li>
- *   <li>조건이 하나라도 잡히면 잡음 낱말(영상·장면·모습·찾아줘 …)과 수식 없는 "사람" 을 문장에서 뺀다. 남는 게 없으면 필터만 질의.
- *       조건이 없으면 문장을 건드리지 않는다(이 기능 이전과 같다).</li>
+ *   <li>조건이 하나라도 잡히면 잡음 낱말(영상·장면·모습·찾아줘 …, 의문사·전체 낱말 누가·어떤·무슨·혹시·다·모두·전부 …)과 수식 없는
+ *       "사람" 을 문장에서 뺀다. 남은 것이 기능어뿐이면({@link #onlyFiller} — 잡음·수 관형사·1음절) 빈 문장, 즉 필터만 질의다("누가
+ *       넘어진 영상" → "누가", "두 사람이 넘어진" → "두" 가 의미 문장이 되던 것, 검토 S3). 조건이 없으면 문장을 건드리지 않는다(이 기능
+ *       이전과 같다).</li>
  * </ul>
+ * 종류 우선순위와 기능어 판정은 검증기({@link InterpretationValidator})도 LLM 결과에 같은 함수로 적용한다 — 두 경로가 같은 규칙.
  * 한계: 부정("안 넘어진"), 길이 조건("10분 넘게"), 띄어쓰기가 크게 다른 표현은 모른다 — interpreted 로 사용자가 확인한다.
  */
 public final class ConditionWords {
@@ -36,11 +45,20 @@ public final class ConditionWords {
     private ConditionWords() {
     }
 
-    private static final List<String> FALL = List.of("넘어", "쓰러", "낙상", "자빠");
+    /** 넘어지다·쓰러지다·자빠지다의 활용 앞부분(어간 + 지/져/졌/진/짐/질). "넘어서"·"넘어간"·"쓰러뜨린" 은 맞지 않는다. */
+    private static final List<String> FALL = java.util.stream.Stream.concat(
+            java.util.stream.Stream.of("넘어", "쓰러", "자빠").flatMap(stem -> java.util.stream.Stream.of("지", "져", "졌", "진",
+                    "짐", "질").map(ending -> stem + ending)),
+            java.util.stream.Stream.of("낙상")).toList();
     private static final List<String> LOITERING = List.of("머무", "머물", "머문", "머뭄", "체류", "서성", "앉아있", "오래있",
             "가만히있");
     private static final List<String> TRANSIT = List.of("지나가", "지나간", "지나갔", "지나감", "지나쳐", "지나다니", "나가", "나간",
-            "나갔", "나감", "들어오", "들어온", "들어왔", "들어옴", "들어가", "들어간", "들어갔", "이동");
+            "나갔", "나감", "들어오", "들어온", "들어왔", "들어옴", "들어와", "들어가", "들어간", "들어갔", "이동");
+
+    /** 선택 표현 없이 종류가 여럿이면 이 순서의 첫 종류만(검토 S2, 사용자 결정 a′). UNKNOWN_DETECTED 는 규칙에선 단독일 때만 나온다. */
+    static final List<EventKind> PRIORITY = List.of(EventKind.FALL, EventKind.LOITERING, EventKind.TRANSIT,
+            EventKind.UNKNOWN_DETECTED);
+    private static final Set<String> OR_WORDS = Set.of("또는", "혹은", "아니면");
 
     /** "앉아 있는" 처럼 띄어 쓴 체류 표현의 앞 낱말 — 뒤가 있- 일 때만. */
     private static final Set<String> STAY_LEAD = Set.of("앉아", "오래", "가만히", "한참");
@@ -51,7 +69,14 @@ public final class ConditionWords {
     private static final String PARTICLE = "(?:들)?(?:이랑|한테|에게|이가|가|이|를|을|는|은|도|랑|와|과|만|의)?";
     private static final Pattern CAT = Pattern.compile("(?:고양이|냥이|반려묘)" + PARTICLE);
     private static final Pattern DOG = Pattern.compile("(?:강아지|멍멍이|반려견|개)" + PARTICLE);
-    private static final Pattern COUNT_WORD = Pattern.compile("\\d+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇|여러");
+    /**
+     * 수 표현 — 숫자(범위 "2~3" 포함)·고유어 수 관형사와 그 합성("열두", "두세", "서너", "스무")·큰 수(십·백·천·만)·몇·여러.
+     * "개" 앞이면 단위(검토 N6), 조건을 뺀 뒤 혼자 남으면 기능어. "이 개"(지시어)는 넣지 않는다.
+     */
+    private static final Pattern COUNT_WORD = Pattern.compile("[0-9]+(?:[~\\-][0-9]+)?|(?:한|두|세|네|서|너|댓|다섯|여섯|일곱"
+            + "|여덟|아홉|열|스무|스물|서른|마흔|쉰|예순|일흔|여든|아흔|몇|여러|수|십|백|천|만)+");
+    /** 띄어 쓴 세는 말("두 명이", "세 마리") — 조건을 뺀 뒤 수 표현과 함께 남으면 기능어. */
+    private static final Pattern COUNTER = Pattern.compile("(?:명|분|마리|번|개)(?:이|가|은|는|을|를|도|만|의)?");
 
     private static final String PLACE_PARTICLE = "(?:에서는|에서도|에서|에는|에도|에|의|으로|로|쪽|서)?";
     /** 가구 낱말 뒤에 붙을 수 있는 것 — 관계 낱말 + 조사. 그 밖이 붙으면 위치가 아니다. */
@@ -63,8 +88,10 @@ public final class ConditionWords {
     private static final Set<String> UNKNOWN_LEAD = Set.of("낯선", "모르는", "미등록", "외부");
     private static final Pattern UNKNOWN_GLUED = Pattern.compile("(?:낯선|모르는)사람(?:들)?(?:이|을|은|는|만|의|도|가)?|외부인"
             + "(?:들)?(?:이|을|은|는|만|의|도|가)?");
+    /** 조건이 걸린 질의에서 빼는 잡음 — 검색 요청 낱말, 의문사·전체 낱말(누가 넘어진 → 누가, 검토 S3), 선택 낱말(또는). */
     private static final Pattern NOISE = Pattern.compile(
-            "(?:영상|장면|모습|화면|기록|순간|거|것|때|찾아줘|찾아|줘|보여줘|보여|찾기|검색|좀)(?:들)?(?:을|를|이|가|은|는|만|도)?");
+            "(?:영상|장면|모습|화면|기록|순간|거|것|때|찾아줘|찾아|줘|보여줘|보여|찾기|검색|좀|누가|누구|누군가|어떤|무슨|혹시|다|모두"
+                    + "|전부|아무|아무나|언제|어디|어디서|어디에서|또는|혹은|아니면)(?:들)?(?:을|를|이|가|은|는|만|도)?");
 
     /**
      * @return p 에 규칙 조건을 더하고 그 낱말을 문장에서 뺀 것. 조건이 없으면 p 그대로
@@ -75,6 +102,7 @@ public final class ConditionWords {
         }
         String[] w = p.text().split(" ");
         boolean[] used = new boolean[w.length];
+        EventKind[] kindOf = new EventKind[w.length];   // 종류 낱말로 쓴 자리 — 우선순위로 버린 종류의 낱말을 문장에 되돌린다
         Set<EventKind> kinds = EnumSet.noneOf(EventKind.class);
         Set<Subject> subjects = EnumSet.noneOf(Subject.class);
         List<ParsedQuery.Place> places = new ArrayList<>();
@@ -84,14 +112,16 @@ public final class ConditionWords {
                 continue;
             }
             String t = w[i];
+            EventKind kind = null;
             int end = place(w, i, places);
             if (end < 0) {
-                EventKind kind = kind(w, i);
+                kind = kind(w, i);
                 if (kind != null) {
                     kinds.add(kind);
                     end = kind == EventKind.LOITERING && STAY_LEAD.contains(t) ? i + 1 : i;
                     if (kind == EventKind.LOITERING && i > 0 && !used[i - 1] && STAY_ADVERB.contains(w[i - 1])) {
                         used[i - 1] = true;   // "오래 머문" 의 "오래"
+                        kindOf[i - 1] = kind;
                     }
                 } else if (CAT.matcher(t).matches()) {
                     subjects.add(Subject.CAT);
@@ -106,13 +136,24 @@ public final class ConditionWords {
             }
             for (int j = i; j <= end; j++) {
                 used[j] = true;
+                kindOf[j] = kind;
             }
             if (end + 1 < w.length && EXIST.matcher(w[end + 1]).matches()) {
                 used[end + 1] = true;   // "소파 위에 있는", "넘어져 있던"
+                kindOf[end + 1] = kind;
             }
             i = end;
         }
 
+        if (kinds.size() > 1 && !offersAlternatives(p.text())) {
+            EventKind keep = first(kinds);
+            for (int i = 0; i < w.length; i++) {
+                if (kindOf[i] != null && kindOf[i] != keep) {
+                    used[i] = false;   // 조건으로 표현되지 않은 낱말 — 의미 문장에 남는다
+                }
+            }
+            kinds.retainAll(Set.of(keep));
+        }
         if (kinds.isEmpty()) {
             unknownAlone(w, used, kinds);
         }
@@ -126,8 +167,42 @@ public final class ConditionWords {
             }
             kept.add(w[i]);
         }
+        String text = String.join(" ", kept);
         return p.withConditions(kinds.stream().map(Enum::name).toList(),
-                subjects.stream().map(Subject::wire).toList(), places).withText(String.join(" ", kept));
+                subjects.stream().map(Subject::wire).toList(), places).withText(onlyFiller(text) ? "" : text);
+    }
+
+    /**
+     * 질의가 종류를 선택지로 내는가 — 낱말 끝 -거나·-든지·-든가, 또는 낱말 또는·혹은·아니면. 이게 없으면 종류는 하나({@link #PRIORITY}).
+     * 한계: 명사 + 이나("낙상이나 이동")는 보지 않는다 — "오전이나 오후" 같은 시간 표현과 구분이 어렵다.
+     */
+    static boolean offersAlternatives(String text) {
+        for (String t : text.strip().split("\\s+")) {
+            if (OR_WORDS.contains(t) || t.endsWith("거나") || t.endsWith("든지") || t.endsWith("든가")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** kinds 중 {@link #PRIORITY} 가 가장 앞선 것. */
+    static EventKind first(java.util.Collection<EventKind> kinds) {
+        return PRIORITY.stream().filter(kinds::contains).findFirst().orElseThrow();
+    }
+
+    /**
+     * 조건을 뺀 뒤 남은 문장이 기능어뿐인가 — 낱말마다 잡음(의문사·전체 낱말 포함)·수 표현·1음절·글자 없는 기호 중 하나. 빈 문장도 참.
+     * 참이면 의미 문장으로 쓰지 않는다("누가", "두", "다" 를 임베딩하면 아무 이벤트와 비슷한 점수가 나온다, 검토 S3). 1음절 낱말("애",
+     * "옷")도 혼자서는 버린다 — 다른 낱말과 함께면 남는다("빨간 옷").
+     */
+    static boolean onlyFiller(String text) {
+        for (String t : text.strip().split("\\s+")) {
+            if (!(t.isEmpty() || NOISE.matcher(t).matches() || COUNT_WORD.matcher(t).matches() || COUNTER.matcher(t).matches()
+                    || t.codePointCount(0, t.length()) == 1 || t.codePoints().noneMatch(Character::isLetterOrDigit))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 수식 없는 "사람"(앞이 낯선·모르는·보는 등이 아님). */

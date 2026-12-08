@@ -26,6 +26,9 @@ import com.spatialcam.server.common.TextNormalizer;
  *   <li><b>V7</b>(검색 조건 필터 12-08) 종류·주체·위치 조건은 닫힌 어휘({@link SearchVocabulary}) 안의 값만 남기고 <b>버린다</b>(거부가
  *       아니다 — 조건 하나가 틀렸다고 날짜·사람 해석까지 버리지 않는다). 위치는 가구 id 와 관계(ON·IN_FRONT·무관)가 모두 목록 안이어야
  *       남는다. 무엇을 버렸는지는 개수만 돌려준다({@link Result#dropped()}).</li>
+ *   <li><b>V8</b>(검토 S2·S3) 규칙 해석({@link ConditionWords})과 같은 규칙으로 <b>정규화</b>: 질의에 선택 표현(-거나·또는 …)이 없는데
+ *       종류가 여럿이면 우선순위(FALL &gt; LOITERING &gt; TRANSIT &gt; UNKNOWN_DETECTED)의 하나만 남긴다 — match any 로 넓어지지 않게.
+ *       종류·주체·위치 조건이 있는데 남은 문장이 기능어뿐("누가", "두")이면 빈 문장(필터만 질의). LLM 이 지침을 어겨도 같은 결과다.</li>
  *   <li><b>V6</b> 조건이 하나도 없는 빈 결과(필터만 ∧ 시간 조건 없음 ∧ 사람 없음 ∧ 종류·주체·위치 없음)인데 원 질의에 글자·숫자가 있으면 거부 — 해석기가 질의를
  *       다 지워 버린 경우. 규칙 결과에는 적용하지 않는다(규칙은 "?" 같은 질의에서만 그렇게 되고, 그건 이미 "결과 없음" 으로 처리한다).</li>
  * </ul>
@@ -98,6 +101,14 @@ public final class InterpretationValidator {
                 .toList();
         int dropped = p.types().size() - types.size() + p.subjects().size() - subjects.size()
                 + p.places().size() - places.size();
+        // V8: 규칙 해석과 같은 종류·문장 규칙 — 선택 표현 없이 종류가 여럿이면 우선순위의 하나, 조건이 걸렸는데 남은 문장이 기능어뿐이면 빈 문장
+        if (types.stream().distinct().count() > 1 && !ConditionWords.offersAlternatives(ctx.query())) {
+            types = List.of(ConditionWords.first(types.stream().map(t -> SearchVocabulary.EventKind.of(t).orElseThrow())
+                    .toList()).name());
+        }
+        if ((!types.isEmpty() || !subjects.isEmpty() || !places.isEmpty()) && ConditionWords.onlyFiller(text)) {
+            text = "";
+        }
 
         ParsedQuery normalized = new ParsedQuery(p.from(), p.to(), hours, text, p.people(), p.peopleMode(), types, subjects,
                 places);

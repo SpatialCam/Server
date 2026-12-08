@@ -111,14 +111,14 @@ class InterpretationValidatorTests {
     @Test
     void v7ConditionValuesOutsideTheVocabularyAreDropped() {
         ParsedQuery p = new ParsedQuery(null, null, null, "거실", List.of("엄마"))
-                .withConditions(List.of("FALL", "fall", "SLEEPING", "UNKNOWN_DETECTED"), List.of("dog", "DOG", "horse"),
+                .withConditions(List.of("FALL", "fall", "SLEEPING"), List.of("dog", "DOG", "horse"),
                         List.of(new ParsedQuery.Place(57, "ON"), new ParsedQuery.Place(59, "UNDER"),
                                 new ParsedQuery.Place(-1, null), new ParsedQuery.Place(0, "ON"),
                                 new ParsedQuery.Place(62, "IN_FRONT")));
         InterpretationValidator.Result r = llm(p);
         assertThat(r.valid()).isTrue();
         assertThat(r.dropped()).isEqualTo(2 + 2 + 3);
-        assertThat(r.normalized().types()).containsExactly("FALL", "UNKNOWN_DETECTED");
+        assertThat(r.normalized().types()).containsExactly("FALL");
         assertThat(r.normalized().subjects()).containsExactly("dog");
         assertThat(r.normalized().places()).containsExactly(new ParsedQuery.Place(57, "ON"),
                 new ParsedQuery.Place(62, "IN_FRONT"));
@@ -128,6 +128,47 @@ class InterpretationValidatorTests {
         ParsedQuery good = p.withConditions(List.of("TRANSIT"), List.of("person", "cat"), List.of(new ParsedQuery.Place(13, null)));
         assertThat(llm(good).normalized()).isEqualTo(good);   // 이미 맞는 값은 그대로(규칙 해석의 계약 — normalized == parsed)
         assertThat(llm(good).dropped()).isZero();
+    }
+
+    /**
+     * V8(검토 S2): 선택 표현이 없으면 종류는 우선순위의 하나(FALL &gt; LOITERING &gt; TRANSIT &gt; UNKNOWN_DETECTED) — LLM 이 여럿을 내도
+     * match any 로 넓어지지 않는다. 선택 표현(-거나·또는·아니면)이 있으면 그대로. 버리는 것은 정규화라 dropped 에 세지 않는다.
+     */
+    @Test
+    void v8SeveralKindsNarrowToOneUnlessTheQueryOffersAlternatives() {
+        ParsedQuery several = new ParsedQuery(null, null, null, "", List.of())
+                .withConditions(List.of("TRANSIT", "LOITERING", "FALL", "UNKNOWN_DETECTED"), List.of(), List.of());
+        for (String q : List.of("들어와서 넘어진", "앉아 있다 넘어진 모르는 사람")) {
+            InterpretationValidator.Result r = validator.validate(new QueryContext(q, REF, List.of()),
+                    new Interpretation(several, Interpretation.Source.LLM, null));
+            assertThat(r.valid()).as(q).isTrue();
+            assertThat(r.normalized().types()).as(q).containsExactly("FALL");
+            assertThat(r.dropped()).as(q).isZero();
+        }
+        ParsedQuery stayOrPass = several.withConditions(List.of("TRANSIT", "LOITERING"), List.of(), List.of());
+        assertThat(validator.validate(new QueryContext("오래 머물다 나간", REF, List.of()),
+                new Interpretation(stayOrPass, Interpretation.Source.LLM, null)).normalized().types())
+                .containsExactly("LOITERING");
+        for (String q : List.of("넘어지거나 나간", "넘어진 또는 나간 사람", "넘어졌든지 나갔든지", "머문 거 아니면 나간 거")) {
+            assertThat(validator.validate(new QueryContext(q, REF, List.of()),
+                    new Interpretation(stayOrPass, Interpretation.Source.LLM, null)).normalized().types())
+                    .as(q).containsExactly("LOITERING", "TRANSIT");
+        }
+    }
+
+    /** V8(검토 S3): 조건이 걸렸는데 남은 문장이 기능어뿐(의문사·전체 낱말·수 관형사·1음절)이면 빈 문장 — LLM 이 남겨도. */
+    @Test
+    void v8FunctionWordsLeftOverByTheModelBecomeAFilterOnlyQuery() {
+        ParsedQuery fall = new ParsedQuery(null, null, null, "", List.of())
+                .withConditions(List.of("FALL"), List.of(), List.of());
+        for (String left : List.of("누가", "두", "누군가 혹시", "다", "모두", "전부", "어떤", "무슨", "스무", "몇 명이", "애")) {
+            assertThat(llm(fall.withText(left)).normalized().text()).as(left).isEmpty();
+        }
+        for (String left : List.of("모르는 사람이", "빨간 옷", "현관으로", "들어와서")) {
+            assertThat(llm(fall.withText(left)).normalized().text()).as(left).isEqualTo(left);
+        }
+        // 조건이 없으면 건드리지 않는다(이 기능 이전과 같다)
+        assertThat(llm(new ParsedQuery(null, null, null, "누가", List.of("엄마"))).normalized().text()).isEqualTo("누가");
     }
 
     /** ParsedQuery 의 조건 정규화 — 정렬·중복 제거, 같은 가구의 관계 무관은 ON·IN_FRONT 를 덮는다. */

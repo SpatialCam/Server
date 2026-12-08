@@ -301,6 +301,50 @@ class ClaudeQueryInterpreterTests {
         assertThat(p.text()).isEmpty();   // 조건만 남은 해석은 V6(빈 해석) 위반이 아니다
     }
 
+    /**
+     * 스키마를 어긴 모양(구조화 출력이 보장하지만 방어): types·subjects 가 배열이 아닌 문자열, relation 이 숫자·객체, furniture 가 배열,
+     * places 원소가 객체가 아님 → 그 값만 버려지고 예외 없이 나머지 해석을 쓴다(리뷰 테스트 공백).
+     */
+    @Test
+    void malformedConditionShapesAreDroppedWithoutFailingTheInterpretation() {
+        answer("""
+                {"from":null,"to":null,"hoursKst":null,"people":["엄마"],"peopleMode":"ANY",
+                 "types":"FALL","subjects":"cat",
+                 "places":[{"furniture":"couch","relation":1},{"furniture":"bed","relation":{"is":"ON"}},
+                           "tv",3,null,["sink"],{"furniture":["tv"],"relation":null},
+                           {"furniture":"chair","relation":"IN_FRONT"}],
+                 "text":"거실"}""");
+
+        Interpretation result = interpreter().interpret(ctx("엄마 거실 의자 앞"));
+
+        assertThat(result.source()).isEqualTo(Interpretation.Source.LLM);
+        ParsedQuery p = result.parsed();
+        assertThat(p.types()).isEmpty();
+        assertThat(p.subjects()).isEmpty();
+        assertThat(p.places()).containsExactly(new ParsedQuery.Place(56, "IN_FRONT"));
+        assertThat(p.people()).containsExactly("엄마");
+        assertThat(p.text()).isEqualTo("거실");
+    }
+
+    /** 검증기 V8(검토 S2·S3): LLM 이 선택 표현 없이 종류를 여럿 내거나 기능어("누가")를 남겨도 규칙 해석과 같은 결과. */
+    @Test
+    void theModelsKindsAndLeftoversFollowTheRuleInterpretersRules() {
+        answer("""
+                {"from":null,"to":null,"hoursKst":null,"people":[],"peopleMode":"ANY",
+                 "types":["TRANSIT","FALL"],"subjects":[],"places":[],"text":"누가"}""");
+
+        Interpretation result = interpreter().interpret(ctx("누가 들어와서 넘어진 영상"));
+
+        assertThat(result.label()).isEqualTo("llm");
+        assertThat(result.parsed().types()).containsExactly("FALL");
+        assertThat(result.parsed().text()).isEmpty();
+
+        answer("""
+                {"from":null,"to":null,"hoursKst":null,"people":[],"peopleMode":"ANY",
+                 "types":["TRANSIT","FALL"],"subjects":[],"places":[],"text":""}""");
+        assertThat(interpreter().interpret(ctx("넘어지거나 나간 사람")).parsed().types()).containsExactly("FALL", "TRANSIT");
+    }
+
     @Test
     void aConditionOnlyAnswerIsAValidFilterOnlyQuery() {
         answer("""

@@ -41,6 +41,14 @@ class ConditionWordsTests {
             모르는 사람 영상            | UNKNOWN_DETECTED | ''
             처음 보는 사람              | UNKNOWN_DETECTED | ''
             모르는 사람이 넘어진        | FALL             | 모르는 사람이
+            넘어지는 사람               | FALL             | ''
+            넘어짐                      | FALL             | ''
+            넘어졌던 아이               | FALL             | 아이
+            쓰러져 있던 사람            | FALL             | ''
+            자빠진 사람                 | FALL             | ''
+            넘어질 뻔한                 | FALL             | 뻔한
+            낙상                        | FALL             | ''
+            들어와서 앉은 사람          | TRANSIT          | 앉은
             """)
     void eventKindWordsBecomeTypesAndLeaveTheText(String query, String type, String text) {
         ParsedQuery p = parse(query);
@@ -65,6 +73,87 @@ class ConditionWordsTests {
             assertThat(p.text()).isEqualTo("가방 두 개");
         });
         assertThat(parse("넘어진 사람").subjects()).isEmpty();          // 사람은 규칙 조건이 아니다
+        assertThat(parse("이 개가 넘어진")).satisfies(p -> {             // 지시어 "이" 는 수 표현이 아니다
+            assertThat(p.subjects()).containsExactly("dog");
+            assertThat(p.types()).containsExactly("FALL");
+            assertThat(p.text()).isEmpty();                              // 혼자 남은 1음절은 기능어(검토 S3)
+        });
+    }
+
+    /** 수 표현 + 개 는 단위(검토 N6) — 고유어·합성·큰 수·숫자 범위. 조건이 없으니 질의도 그대로. */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            가방 스무 개
+            사과 백 개
+            공 2~3 개
+            공 2 ~ 3 개
+            컵 두세 개
+            상자 열두 개
+            의자 서너 개를 옮긴
+            """)
+    void aCountBeforeGaeIsAUnitNotADog(String query) {
+        // 시간 파서를 거치지 않고 남은 문장에 바로(숫자 범위가 시간으로 읽히는지와 무관하게 사전만 본다)
+        ParsedQuery p = ConditionWords.apply(new ParsedQuery(null, null, null, query, List.of()));
+        assertThat(p.subjects()).as(query).isEmpty();
+    }
+
+    /** FALL 은 넘어지다·쓰러지다의 활용만(검토 S1) — "넘어서"(시간·경계를 넘다), "넘어간", "쓰러뜨린" 은 넘어짐이 아니다. */
+    @Test
+    void crossingOverIsNotAFall() {
+        assertThat(parse("12시 넘어서 들어온 사람")).satisfies(p -> {
+            assertThat(p.types()).containsExactly("TRANSIT");
+            assertThat(p.text()).doesNotContain("들어온");
+        });
+        assertThat(parse("문턱 넘어간 사람").hasEventConditions()).isFalse();
+        assertThat(parse("선을 넘어서 온 고양이")).satisfies(p -> {
+            assertThat(p.types()).isEmpty();
+            assertThat(p.subjects()).containsExactly("cat");
+        });
+        assertThat(parse("의자를 쓰러뜨린 아이").hasEventConditions()).isFalse();
+    }
+
+    /**
+     * 종류가 여럿이면(검토 S2, 사용자 결정 a′): 선택 표현이 없으면 FALL &gt; LOITERING &gt; TRANSIT 하나만, 버린 종류의 낱말은 의미 문장에
+     * 남는다. -거나·또는·아니면 이 있으면 모두(match any).
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            들어와서 넘어진                 | FALL                 | 들어와서
+            현관으로 들어와서 넘어진 사람   | FALL                 | 현관으로 들어와서
+            오래 머물다 나간                | LOITERING            | 나간
+            앉아 있다 넘어진                | FALL                 | 앉아 있다
+            머물던 사람이 쓰러진 장면       | FALL                 | 머물던
+            지나가다 소파에 앉아 있는       | LOITERING            | 지나가다
+            넘어지거나 나간                 | FALL TRANSIT         | ''
+            머물거나 지나간 사람            | LOITERING TRANSIT    | ''
+            넘어진 또는 나간 사람           | FALL TRANSIT         | ''
+            쓰러졌든지 오래 머물렀든지      | FALL LOITERING       | ''
+            넘어진 거 아니면 나간 거        | FALL TRANSIT         | ''
+            """)
+    void severalKindsNarrowToOneUnlessOfferedAsAlternatives(String query, String types, String text) {
+        ParsedQuery p = parse(query);
+        assertThat(p.types()).as(query).containsExactlyInAnyOrder(types.split(" "));
+        assertThat(p.text()).as(query).isEqualTo(text);
+    }
+
+    /** 조건을 뺀 뒤 남은 것이 기능어뿐이면 빈 문장 = 필터만 질의(검토 S3, 평가 세트 sit-001). */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            누가 넘어진 영상
+            두 사람이 넘어진
+            누군가 소파 위에 있는
+            혹시 고양이가 소파에 있던 거
+            고양이 두 마리
+            어떤 사람이 쓰러진 장면
+            다 넘어진 거 보여줘
+            몇 명이 머문 장면
+            어디서 넘어졌지
+            """)
+    void functionWordsLeftAfterTheConditionsAreDropped(String query) {
+        ParsedQuery p = parse(query);
+        assertThat(p.hasEventConditions()).as(query).isTrue();
+        assertThat(p.text()).as(query).isEmpty();
+        assertThat(p.filterOnly()).as(query).isTrue();
     }
 
     @Test
@@ -129,7 +218,8 @@ class ConditionWordsTests {
     @Test
     void ruleConditionsAreAlreadyValid() {
         InterpretationValidator validator = new InterpretationValidator();
-        for (String q : List.of("소파 위에 있는 고양이", "TV 앞에서 넘어진 사람", "낯선 사람", "어제 강아지가 침대 위에서 오래 머문 장면")) {
+        for (String q : List.of("소파 위에 있는 고양이", "TV 앞에서 넘어진 사람", "낯선 사람", "어제 강아지가 침대 위에서 오래 머문 장면",
+                "들어와서 넘어진", "오래 머물다 나간", "넘어지거나 나간", "누가 넘어진 영상", "두 사람이 넘어진", "12시 넘어서 들어온 사람")) {
             QueryContext ctx = new QueryContext(q, REF, List.of());
             Interpretation r = rule.interpret(ctx);
             InterpretationValidator.Result checked = validator.validate(ctx, r);

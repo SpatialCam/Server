@@ -12,7 +12,7 @@ queries:
     query: 누가 넘어진 영상
     relevant: []
     reference_time: null
-    note: Fall 전체
+    note: Fall 전체 — "누가" 는 기능어라 빠지고 필터만 질의(types FALL)
   - id: sit-002
     split: test
     category: situation
@@ -40,7 +40,7 @@ queries:
     query: 강아지가 돌아다닌 영상
     relevant: []
     reference_time: null
-    note: 클래스 단어는 필터가 아니라 의미 매칭(2절 12번). 강아지 촬영분이 있을 때만 유지
+    note: 강아지는 주체 조건(subjects dog → class_id 필터, 검색 조건 필터 12-08), "돌아다닌" 은 의미 매칭. 강아지 촬영분이 있을 때만 유지
 
   # ---------------------------------------------------------------- appearance: 옷 색 등 (이미지 신호)
   - id: app-001
@@ -113,7 +113,7 @@ queries:
     query: 자동차가 지나간 영상
     relevant: []
     reference_time: null
-    note: 실내 코퍼스에 없는 클래스
+    note: 실내 코퍼스에 없는 클래스. "지나간" 이 TRANSIT 조건(필터 + 완화 임계 τ′)이 되고 "자동차가" 만 의미 문장으로 남는다 — 그래도 결과 없음이 정답(τ′ 보정 때 거짓 양성 확인)
   - id: non-002
     split: test
     category: no_match
