@@ -326,18 +326,26 @@ class ClaudeQueryInterpreterTests {
         assertThat(p.text()).isEqualTo("거실");
     }
 
-    /** 검증기 V8(검토 S2·S3): LLM 이 선택 표현 없이 종류를 여럿 내거나 기능어("누가")를 남겨도 규칙 해석과 같은 결과. */
+    /**
+     * 검증기 V8(검토 S2·S3, 재검토 S1): LLM 이 선택 표현 없이 종류를 여럿 내고 버린 종류의 낱말을 지우거나 기능어("누가")를 남겨도 규칙
+     * 해석과 같은 결과 — FALL + "들어와서"(버린 TRANSIT 의 낱말은 의미 문장에).
+     */
     @Test
     void theModelsKindsAndLeftoversFollowTheRuleInterpretersRules() {
-        answer("""
-                {"from":null,"to":null,"hoursKst":null,"people":[],"peopleMode":"ANY",
-                 "types":["TRANSIT","FALL"],"subjects":[],"places":[],"text":"누가"}""");
+        String query = "누가 들어와서 넘어진 영상";
+        ParsedQuery byRule = rule.interpret(ctx(query)).parsed();
+        assertThat(byRule.types()).containsExactly("FALL");
+        assertThat(byRule.text()).isEqualTo("들어와서");
+        for (String left : List.of("누가", "")) {
+            answer("""
+                    {"from":null,"to":null,"hoursKst":null,"people":[],"peopleMode":"ANY",
+                     "types":["TRANSIT","FALL"],"subjects":[],"places":[],"text":"%s"}""".formatted(left));
 
-        Interpretation result = interpreter().interpret(ctx("누가 들어와서 넘어진 영상"));
+            Interpretation result = interpreter().interpret(ctx(query));
 
-        assertThat(result.label()).isEqualTo("llm");
-        assertThat(result.parsed().types()).containsExactly("FALL");
-        assertThat(result.parsed().text()).isEmpty();
+            assertThat(result.label()).as(left).isEqualTo("llm");
+            assertThat(result.parsed()).as(left).isEqualTo(byRule);
+        }
 
         answer("""
                 {"from":null,"to":null,"hoursKst":null,"people":[],"peopleMode":"ANY",

@@ -136,6 +136,59 @@ class ConditionWordsTests {
         assertThat(p.text()).as(query).isEqualTo(text);
     }
 
+    /**
+     * 재검토 N1: 선택 표현은 종류 낱말에 붙거나(-거나·-든지) 서로 다른 두 종류 낱말 사이에 있을 때만 종류의 선택지다. 시간·사람에 붙은
+     * "또는"·"아니면" 은 종류를 넓히지 않는다 — 원 질의의 낱말 위치로 본다(시간 파서가 지운 "또는" 도).
+     */
+    @Test
+    void anAlternativeCountsOnlyBetweenKindWords() {
+        assertThat(parse("어제 또는 오늘 들어와서 넘어진")).satisfies(p -> {
+            assertThat(p.types()).containsExactly("FALL");
+            assertThat(p.text()).isEqualTo("들어와서");
+            assertThat(p.hasDateRange()).isTrue();
+        });
+        assertThat(parse("엄마 아니면 아빠가 들어와서 넘어진", "엄마", "아빠")).satisfies(p -> {
+            assertThat(p.types()).containsExactly("FALL");
+            assertThat(p.text()).isEqualTo("들어와서");
+            assertThat(p.people()).containsExactly("엄마", "아빠");
+        });
+        assertThat(parse("어제 또는 오늘 넘어진")).satisfies(p -> {
+            assertThat(p.types()).containsExactly("FALL");
+            assertThat(p.text()).isEmpty();
+        });
+        assertThat(parse("넘어진 또는 나간 사람").types()).containsExactly("FALL", "TRANSIT");
+        assertThat(parse("넘어지거나 나간").types()).containsExactly("FALL", "TRANSIT");
+        assertThat(parse("머문 아니면 지나간").types()).containsExactly("LOITERING", "TRANSIT");
+        assertThat(parse("넘어지거나, 나간 사람").types()).containsExactly("FALL", "TRANSIT");   // 뒤 기호
+        // 같은 종류 둘 사이의 "또는" 은 종류의 선택지가 아니다 — 나간 은 의미 문장으로
+        assertThat(parse("넘어진 또는 쓰러진 사람이 나간")).satisfies(p -> {
+            assertThat(p.types()).containsExactly("FALL");
+            assertThat(p.text()).isEqualTo("나간");
+        });
+
+        assertThat(ConditionWords.offersAlternatives("어제 또는 오늘 들어와서 넘어진")).isFalse();
+        assertThat(ConditionWords.offersAlternatives("엄마 아니면 아빠가 들어와서 넘어진")).isFalse();
+        assertThat(ConditionWords.offersAlternatives("넘어진 거 아니면 나간 거")).isTrue();   // 사이의 잡음 낱말은 건너뛴다
+        assertThat(ConditionWords.offersAlternatives("빨간 옷 또는 파란 옷")).isFalse();
+        assertThat(ConditionWords.offersAlternatives("")).isFalse();
+    }
+
+    /** 재검토 S1: 원 질의에서 남길 종류가 아닌 종류로 읽힌 낱말(붙은 오래·있는, 다른 종류가 있을 때의 낯선 사람 표현 포함). */
+    @Test
+    void kindWordsBesidesTheKeptKindComeInQueryOrder() {
+        assertThat(ConditionWords.kindWordsBesides("어제 엄마가 들어와서 오래 머물다 넘어진 영상", SearchVocabulary.EventKind.FALL))
+                .containsExactly("들어와서", "오래", "머물다");
+        assertThat(ConditionWords.kindWordsBesides("앉아 있다 넘어진", SearchVocabulary.EventKind.FALL))
+                .containsExactly("앉아", "있다");
+        assertThat(ConditionWords.kindWordsBesides("모르는 사람이 넘어진", SearchVocabulary.EventKind.FALL))
+                .containsExactly("모르는", "사람이");
+        assertThat(ConditionWords.kindWordsBesides("모르는 사람이 넘어진", SearchVocabulary.EventKind.UNKNOWN_DETECTED))
+                .containsExactly("넘어진");
+        assertThat(ConditionWords.kindWordsBesides("12시 넘어서 들어온 사람", SearchVocabulary.EventKind.TRANSIT)).isEmpty();
+        assertThat(ConditionWords.withoutFiller("누가 현관으로 들어온 사람 영상")).isEqualTo("현관으로 들어온");
+        assertThat(ConditionWords.withoutFiller("모르는 사람이")).isEqualTo("모르는 사람이");
+    }
+
     /** 조건을 뺀 뒤 남은 것이 기능어뿐이면 빈 문장 = 필터만 질의(검토 S3, 평가 세트 sit-001). */
     @ParameterizedTest(name = "{0}")
     @CsvSource(delimiter = '|', textBlock = """

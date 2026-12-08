@@ -171,6 +171,60 @@ class InterpretationValidatorTests {
         assertThat(llm(new ParsedQuery(null, null, null, "누가", List.of("엄마"))).normalized().text()).isEqualTo("누가");
     }
 
+    /**
+     * V8(재검토 S1·N1): LLM 이 지침을 어겨 선택 표현 없이 종류를 여럿 내고 버린 종류의 낱말을 text 에서 지우거나 기능어를 남겨도, 결과는
+     * 규칙 해석과 같다 — 규칙 결과에서 종류만 넓히고 text 를 바꾼 "지침 위반 답" 을 검증기에 넣어 규칙 결과와 통째로 비교한다(시간·사람·
+     * 위치는 규칙 것 그대로). 시간·사람에 붙은 선택 표현(N1)도 두 경로가 같은 판정.
+     */
+    @org.junit.jupiter.params.ParameterizedTest(name = "{0} / {1} / \"{2}\"")
+    @org.junit.jupiter.params.provider.CsvSource(delimiter = '|', textBlock = """
+            누가 들어와서 넘어진 영상             | TRANSIT FALL           | ''
+            누가 들어와서 넘어진 영상             | TRANSIT FALL           | 누가
+            누가 들어와서 넘어진 영상             | FALL TRANSIT           | 누가 들어와서 영상
+            현관으로 들어와서 넘어진 사람         | TRANSIT FALL           | 현관으로
+            현관으로 들어와서 넘어진 사람         | TRANSIT FALL           | 현관으로 들어와서 사람
+            오래 머물다 나간                      | LOITERING TRANSIT      | ''
+            앉아 있다 넘어진                      | LOITERING FALL         | ''
+            머물던 사람이 쓰러진 장면             | LOITERING FALL         | 사람이
+            지나가다 소파에 앉아 있는             | TRANSIT LOITERING      | ''
+            들어와서 오래 머물다 넘어진           | LOITERING FALL         | ''
+            모르는 사람이 들어와서 넘어진         | UNKNOWN_DETECTED FALL  | ''
+            어제 엄마가 들어와서 넘어진 영상      | TRANSIT FALL           | ''
+            어제 또는 오늘 들어와서 넘어진        | TRANSIT FALL           | ''
+            엄마 아니면 아빠가 들어와서 넘어진    | TRANSIT FALL           | ''
+            넘어지거나 나간 사람                  | FALL TRANSIT           | 사람
+            넘어진 거 아니면 나간 거              | FALL TRANSIT           | ''
+            """)
+    void v8GivesTheRuleInterpretationWhenTheModelIgnoresTheKindRule(String query, String types, String text) {
+        QueryContext ctx = new QueryContext(query, REF, List.of("엄마", "아빠"));
+        ParsedQuery byRule = new RuleBasedQueryInterpreter(new QueryParser()).interpret(ctx).parsed();
+        ParsedQuery offRule = byRule.withConditions(List.of(types.split(" ")), byRule.subjects(), byRule.places())
+                .withText(text);
+
+        InterpretationValidator.Result r = validator.validate(ctx, new Interpretation(offRule, Interpretation.Source.LLM, null));
+
+        assertThat(r.valid()).isTrue();
+        assertThat(r.normalized()).isEqualTo(byRule);
+        assertThat(r.dropped()).isZero();
+    }
+
+    /** V8 이 고친 것의 개수(재검토 N2 — 로그로 LLM 지침 위반을 센다). 지침대로인 답과 규칙 결과는 0. */
+    @Test
+    void v8CountsWhatItNormalized() {
+        QueryContext ctx = new QueryContext("누가 들어와서 넘어진 영상", REF, List.of());
+        ParsedQuery fall = new ParsedQuery(null, null, null, "", List.of()).withConditions(List.of("FALL"), List.of(), List.of());
+        java.util.function.Function<ParsedQuery, InterpretationValidator.Normalization> v8 = p -> validator.validate(ctx,
+                new Interpretation(p, Interpretation.Source.LLM, null)).normalization();
+
+        assertThat(v8.apply(fall.withConditions(List.of("TRANSIT", "FALL"), List.of(), List.of()).withText("누가")))
+                .isEqualTo(new InterpretationValidator.Normalization(1, 1, 1, 0));
+        assertThat(v8.apply(fall.withText("누가 두"))).isEqualTo(new InterpretationValidator.Normalization(0, 0, 1, 1));
+        assertThat(v8.apply(fall.withText("들어와서"))).isEqualTo(InterpretationValidator.Normalization.NONE);
+        assertThat(v8.apply(new ParsedQuery(null, null, null, "누가 들어와서 넘어진 영상", List.of())).total()).isZero();   // 조건 없음
+        Interpretation byRule = new RuleBasedQueryInterpreter(new QueryParser()).interpret(ctx);
+        assertThat(validator.validate(ctx, byRule).normalization()).isEqualTo(InterpretationValidator.Normalization.NONE);
+    }
+
     /** ParsedQuery 의 조건 정규화 — 정렬·중복 제거, 같은 가구의 관계 무관은 ON·IN_FRONT 를 덮는다. */
     @Test
     void conditionsAreCanonical() {
