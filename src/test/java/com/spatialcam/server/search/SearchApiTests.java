@@ -997,6 +997,122 @@ class SearchApiTests {
                 .containsEntry("text", "모르는 사람이");
     }
 
+    /**
+     * 사람 조건 + 새 조건 결합(리뷰 테스트 공백): 사람 ∧ 종류, 사람 ∩ 위치, 셋 모두 — 필터만 질의(Postgres 한 문장)와 의미 질의(사람 id ∩
+     * 위치 후보 id → has_id, 종류 → Qdrant type) 각각.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void peopleAndTheNewConditionsNarrowTogether() throws Exception {
+        String mom = profile(camA, "엄마");
+        String momFall = save(fall(camA, "2026-11-24T18:00:00+09:00").setProfileId(mom));
+        String momFallOnCouch = save(fall(camA, "2026-11-24T18:30:00+09:00").setProfileId(mom));
+        String momStayOnCouch = save(loitering(camA, "2026-11-24T19:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED,
+                "ep-mom").setProfileId(mom));
+        String othersFallOnCouch = save(fall(camA, "2026-11-24T20:00:00+09:00"));
+        place(momFallOnCouch, 57, 1);
+        place(momStayOnCouch, 57, 1);
+        place(othersFallOnCouch, 57, 1);
+        indexed(momFall, momFallOnCouch, momStayOnCouch, othersFallOnCouch);
+
+        // 사람 ∧ 종류
+        Map<String, Object> falls = search(alice, Map.of("query", "엄마가 넘어진")).getBody();
+        assertThat((Map<String, Object>) falls.get("interpreted")).containsEntry("people", List.of("엄마"))
+                .containsEntry("types", List.of("FALL")).containsEntry("text", "");
+        assertThat(ids((List<Map<String, Object>>) falls.get("items"))).containsExactly(momFallOnCouch, momFall);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마가 거실에서 넘어진")).getBody()
+                .get("items"))).containsExactlyInAnyOrder(momFall, momFallOnCouch);
+
+        // 사람 ∩ 위치 — 남의 같은 가구 넘어짐·엄마의 다른 곳 넘어짐은 빠진다
+        Map<String, Object> onCouch = search(alice, Map.of("query", "엄마 소파 위에")).getBody();
+        assertThat((Map<String, Object>) onCouch.get("interpreted")).containsEntry("text", "")
+                .containsEntry("places", List.of(Map.of("classId", 57, "name", "소파", "relation", "ON")));
+        assertThat(ids((List<Map<String, Object>>) onCouch.get("items"))).containsExactly(momStayOnCouch, momFallOnCouch);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마 소파 위에서 바닥에 누운 사람"))
+                .getBody().get("items"))).containsExactlyInAnyOrder(momStayOnCouch, momFallOnCouch);
+
+        // 사람 ∧ 종류 ∧ 위치
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마가 소파 위에서 넘어진")).getBody()
+                .get("items"))).containsExactly(momFallOnCouch);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "엄마가 소파 위에서 거실 쪽으로 넘어진"))
+                .getBody().get("items"))).containsExactly(momFallOnCouch);
+    }
+
+    /** 위치 여럿은 ANY, 관계는 위치마다(ON·IN_FRONT·무관 섞임) — API(규칙 해석)와 저장소 두 경로(리뷰 테스트 공백). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void severalPlacesMatchAnyEachWithItsOwnRelation() throws Exception {
+        String couchOn = save(fall(camA, "2026-11-24T19:00:00+09:00"));
+        String couchFront = save(fall(camA, "2026-11-24T19:10:00+09:00"));
+        String tvFront = save(fall(camA, "2026-11-24T19:20:00+09:00"));
+        String tvOn = save(fall(camA, "2026-11-24T19:30:00+09:00"));
+        String bedOn = save(fall(camA, "2026-11-24T19:40:00+09:00"));
+        place(couchOn, 57, 1);
+        place(couchFront, 57, 2);
+        place(tvFront, 62, 2);
+        place(tvOn, 62, 1);
+        place(bedOn, 59, 1);
+        indexed(couchOn, couchFront, tvFront, tvOn, bedOn);
+
+        Map<String, Object> body = search(alice, Map.of("query", "TV 앞 소파 위에서 넘어진")).getBody();
+        assertThat((List<Object>) ((Map<String, Object>) body.get("interpreted")).get("places")).containsExactly(
+                Map.of("classId", 57, "name", "소파", "relation", "ON"),
+                Map.of("classId", 62, "name", "TV", "relation", "IN_FRONT"));
+        assertThat(ids((List<Map<String, Object>>) body.get("items"))).containsExactly(tvFront, couchOn);
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "TV 앞 소파 위에서 바닥에 누운 사람"))
+                .getBody().get("items"))).containsExactlyInAnyOrder(tvFront, couchOn);
+        // 관계 무관(근처) + ON
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "침대 근처 소파 위 넘어진")).getBody()
+                .get("items"))).containsExactly(bedOn, couchOn);
+
+        // 저장소: ON 하나 + 무관 하나 → 소파 위, TV 의 모든 관계
+        List<ParsedQuery.Place> mixed = List.of(new ParsedQuery.Place(57, "ON"), new ParsedQuery.Place(62, null));
+        assertThat(searchStore.newest(java.util.Set.of(camA), null, null, null, null, null,
+                new SearchStore.Conditions(java.util.Set.of(), java.util.Set.of(), mixed), 10))
+                .extracting(SearchStore.Folded::eventId).containsExactly(tvOn, tvFront, couchOn);
+        assertThat(searchStore.eventsAtPlaces(java.util.Set.of(camA), mixed, null, null, 10))
+                .containsExactly(tvOn, tvFront, couchOn);
+    }
+
+    /** 낯선 사람 검색은 피드처럼 삭제된 사람의 감지 기록을 뺀다 — 저장소 SQL 단계에서(표시 단계에서 빠져 결과가 모자라지 않게). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void strangerSearchLeavesOutErasedPeople() {
+        String erasedProfile = profile(camA, "이모");
+        String erased = detection(camA, "unknown-3", "2026-11-24T20:00:00+09:00", erasedProfile);
+        jdbc.sql("update profiles set deleted = true where profile_id = :id").param("id", erasedProfile).update();
+        String stranger = save(base(camA, "2026-11-24T19:00:00+09:00", EventType.EVENT_TYPE_UNKNOWN_DETECTED));
+
+        assertThat(ids((List<Map<String, Object>>) search(alice, Map.of("query", "낯선 사람")).getBody().get("items")))
+                .containsExactly(stranger).doesNotContain(erased);
+        assertThat(searchStore.newest(java.util.Set.of(camA), null, null, null, null, null,
+                new SearchStore.Conditions(java.util.Set.of(4), java.util.Set.of(), List.of()), 10))
+                .extracting(SearchStore.Folded::eventId).containsExactly(stranger);
+    }
+
+    /**
+     * 체류에 ENDED 가 여럿이면(재전송 등) 카드는 피드처럼 가장 이른 ENDED 이고 단계·머문 시간도 그 이벤트의 것(검토 N1) — 필터만
+     * 질의(체류마다 최신 1건 = 나중 ENDED 를 고르던 경로)와 의미 질의(카드는 처음 ENDED, 머문 시간은 나중 ENDED 이던 경로) 모두.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aStayWithTwoEndedEventsShowsTheFirstLikeTheFeed() throws Exception {
+        String started = save(loitering(camA, "2026-11-24T20:00:00+09:00", LoiteringPhase.LOITERING_PHASE_STARTED, "ep-2e"));
+        String firstEnd = save(loitering(camA, "2026-11-24T20:30:00+09:00", LoiteringPhase.LOITERING_PHASE_ENDED, "ep-2e"));
+        String laterEnd = save(base(camA, "2026-11-24T20:40:00+09:00", EventType.EVENT_TYPE_LOITERING)
+                .setLoitering(LoiteringData.newBuilder().setPhase(LoiteringPhase.LOITERING_PHASE_ENDED).setDwellSec(2400f)
+                        .setEpisodeId("ep-2e")));
+        indexed(started, firstEnd, laterEnd);
+
+        for (String query : List.of("머무는 영상", "거실에서 머무는")) {   // 필터만, 의미
+            List<Map<String, Object>> items = (List<Map<String, Object>>) search(alice, Map.of("query", query)).getBody()
+                    .get("items");
+            assertThat(ids(items)).as(query).containsExactly(firstEnd);
+            assertThat(items.get(0)).as(query).containsEntry("phase", "ENDED").containsEntry("dwellSec", 1800.0)
+                    .containsEntry("stayStart", Map.of("eventId", started, "occurredAt", "2026-11-24T11:00:00Z"));
+        }
+    }
+
     private void place(String eventId, int classId, int relation) {
         jdbc.sql("insert into event_places (event_id, ordinal, class_id, relation) values (:id, 0, :c, :r)")
                 .param("id", eventId).param("c", classId).param("r", relation).update();
@@ -1382,7 +1498,7 @@ class SearchApiTests {
     }
 
     /** 엣지 로컬 id 의 감지(UnknownDetected) — 그 시각부터 그 로컬 id 는 profileId 의 사람(as-of). */
-    private void detection(String camera, String localId, String at, String profileId) {
+    private String detection(String camera, String localId, String at, String profileId) {
         String eventId = save(base(camera, at, EventType.EVENT_TYPE_UNKNOWN_DETECTED).setProfileId(localId));
         jdbc.sql("""
                         insert into unknowns (event_id, camera_id, local_id, detected_at, profile_id, snapshot_status)
@@ -1390,6 +1506,7 @@ class SearchApiTests {
                         """)
                 .param("id", eventId).param("camera", camera).param("local", localId)
                 .param("at", OffsetDateTime.parse(at)).param("profile", profileId).update();
+        return eventId;
     }
 
     private static List<Object> ids(List<Map<String, Object>> items) {

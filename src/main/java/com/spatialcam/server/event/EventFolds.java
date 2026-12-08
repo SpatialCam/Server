@@ -110,6 +110,19 @@ public final class EventFolds {
     }
 
     /**
+     * a(체류 이벤트 — STARTED 든 ENDED 든)와 같은 체류의 ENDED en — {@link #stayPair} 와 같은 짝 조건(같은 카메라, 같은 비어 있지 않은
+     * episode_id)에서 a 쪽 단계만 묻지 않는다. a 가 ENDED 면 a 자신도 짝이다. 검색 카드가 체류의 대표로 피드와 같은 ENDED(가장 이른 것)를
+     * 고를 때 쓴다.
+     */
+    public static String stayEndOf(String a, String en) {
+        return """
+                %1$s.type = 1 and %2$s
+                and %1$s.camera_id = %3$s.camera_id
+                and coalesce(%3$s.payload ->> 'episode_id', '') <> ''
+                and %1$s.payload ->> 'episode_id' = %3$s.payload ->> 'episode_id'""".formatted(a, ended(en), en);
+    }
+
+    /**
      * 별칭 e 가 끝난 체류의 STARTED 가 아님(피드·안 읽음 수의 조건). 파라미터 :owner 가 있는 문장에서만 쓴다.
      *
      * <p>뜻은 {@code not exists (select 1 from events stay_into where stayPair(e, stay_into))} 와 같다 — STARTED·ENDED 는 같은 행일 수

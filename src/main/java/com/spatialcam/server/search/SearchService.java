@@ -401,7 +401,7 @@ public class SearchService {
         Interpretation interpretation = interpreter.interpret(new QueryContext(q,
                 reference == null ? clock.instant() : reference, List.copyOf(display.values()), ownerId,
                 !cameras.isEmpty()));
-        ParsedQuery parsed = registeredSpelling(interpretation.parsed(), display);
+        ParsedQuery parsed = searchable(registeredSpelling(interpretation.parsed(), display));
         stages.lap(Stage.PARSE);
         metrics.interpreter(interpretation.source(), interpretation.fallbackReason());
         // 절제 "필터 끔": 조건 없이 검색어 전체를 의미 문장으로(해석 결과는 응답의 interpreted 로만 나간다)
@@ -453,6 +453,28 @@ public class SearchService {
                 .distinct()
                 .toList();
         return people.equals(p.people()) ? p : p.withPeople(people);
+    }
+
+    /**
+     * 해석을 실제로 검색할 수 있는 조건으로(검토 N5) — 응답 interpreted 와 검색 조건이 같아야 사용자가 "이렇게 이해했어요" 를 믿을 수 있다.
+     * UNKNOWN_DETECTED 는 의미 검색에 색인되지 않는다(rag_design 4절):
+     * <ul>
+     *   <li>종류가 UNKNOWN_DETECTED 뿐인데 의미 문장이 있으면 → 필터만 질의(감지 카드 최신순)이고 문장은 쓰이지 않으므로 문장을 비운다.
+     *       종류를 버리고 문장으로 의미 검색하지 않는 이유: 해석기가 고른 구조화 조건이 우선이고, 감지 카드는 문장으로 순위를 매길 수 없다.</li>
+     *   <li>색인되는 종류와 함께(선택 표현이 있어 둘 다 남은 경우)인데 의미 문장이 있으면 → 의미 검색에선 UNKNOWN_DETECTED 를 찾을 수
+     *       없으므로 그 종류를 뺀다. 의미 문장이 없으면(필터만) Postgres 가 둘 다 찾으므로 그대로.</li>
+     * </ul>
+     * 계약 필드는 그대로(types·text 의 뜻 = 실제로 건 조건).
+     */
+    static ParsedQuery searchable(ParsedQuery p) {
+        if (p.filterOnly() || p.types().isEmpty()) {
+            return p;
+        }
+        if (onlyUnindexedTypes(p)) {
+            return p.withText("");
+        }
+        List<String> indexed = kinds(p).stream().filter(SearchVocabulary.EventKind::indexed).map(Enum::name).toList();
+        return indexed.size() == p.types().size() ? p : p.withConditions(indexed, p.subjects(), p.places());
     }
 
     /** 종류 조건이 있고 그 종류가 모두 의미 검색에 색인되지 않는다(UNKNOWN_DETECTED 만) — Qdrant 에는 점이 없다. */
@@ -617,13 +639,15 @@ public class SearchService {
         // 실제로 물은 신호(text 먼저 — 이미지가 빠지거나 거부되면 text 만). queries 와 같은 순서
         List<String> names = queries.subList(0, signals.size()).stream().map(VectorQuery::using).toList();
         List<Ranked> ranked = arrivals(cameras, fold(fuse(names, signals)));
-        List<Ranked> shown = stayEnds(cameras, ranked);
+        Map<String, String> ends = stayEnds(cameras, ranked);
+        List<Ranked> shown = withStayEnds(ranked, ends);
         // 카드가 ENDED 로 바뀌었어도 임계 판정은 Qdrant 가 맞힌 이벤트의 cosine 으로(ENDED 는 그 신호에 없을 수 있다)
         Map<String, String> matched = new HashMap<>();
         for (int i = 0; i < shown.size(); i++) {
             matched.putIfAbsent(shown.get(i).eventId(), ranked.get(i).eventId());
         }
-        List<Item> items = latestStay(cameras, present(ownerId, shown));
+        // ENDED 카드는 그 이벤트의 단계·머문 시간 그대로(피드 카드와 같은 이벤트에서, 검토 N1) — 최신 값 맞추기는 ENDED 가 없는 체류만
+        List<Item> items = latestStay(cameras, present(ownerId, shown), Set.copyOf(ends.values()));
         stages.lap(Stage.PRESENT);
         boolean relaxed = options.relaxedThreshold() && SearchThresholds.relaxed(parsed);
         SearchThresholds.Signals threshold = relaxed ? thresholds.forQuery(parsed) : thresholds.strict();
@@ -820,7 +844,8 @@ public class SearchService {
         List<Ranked> newest = found.stream()
                 .map(f -> new Ranked(f.eventId(), f.episodeKey(), null, List.of()))
                 .toList();
-        return present(ownerId, stayEnds(cameras, arrivals(cameras, newest)));
+        List<Ranked> folded = arrivals(cameras, newest);
+        return present(ownerId, withStayEnds(folded, stayEnds(cameras, folded)));
     }
 
     /**
@@ -867,20 +892,26 @@ public class SearchService {
     }
 
     /**
-     * 체류 대표를 피드와 같게(검색 조건 필터 12-08, 스위치 {@link #foldStays}): 대표가 STARTED 이고 같은 체류의 ENDED 가 있으면 카드를
-     * ENDED 로 바꾼다 — 표시 단계(피드와 같은 문장)가 ENDED 의 stayStart·arrivedVia 를 피드와 똑같이 싣는다. 자리·점수·matchedBy·접기 키는
-     * 그대로(검색이 맞힌 것은 그 체류다). 스위치가 꺼져 있으면 아무것도 바꾸지 않는다(이전 동작).
+     * 체류 대표를 피드와 같게(검색 조건 필터 12-08, 스위치 {@link #foldStays}): 대표가 체류 이벤트(STARTED, 또는 필터만 질의의 최신
+     * ENDED)이고 같은 체류의 ENDED 가 있으면 카드를 <b>가장 이른 ENDED</b>(피드에서 STARTED 가 접히는 카드, stayEnd)로 바꾼다 — 표시
+     * 단계(피드와 같은 문장)가 그 ENDED 의 stayStart·arrivedVia 를 피드와 똑같이 싣는다. 자리·점수·matchedBy·접기 키는 그대로(검색이
+     * 맞힌 것은 그 체류다). 스위치가 꺼져 있으면 아무것도 바꾸지 않는다(이전 동작).
+     *
+     * @return 대표 id → 카드로 쓸 ENDED id(바꿀 것이 없으면 빈 맵). ENDED 가 이미 가장 이른 ENDED 면 자기 자신
      */
-    private List<Ranked> stayEnds(Set<String> cameras, List<Ranked> ranked) {
+    private Map<String, String> stayEnds(Set<String> cameras, List<Ranked> ranked) {
         if (!foldStays || ranked.isEmpty()) {
-            return ranked;
+            return Map.of();
         }
         List<String> candidates = ranked.stream().filter(r -> r.episodeKey() != null && !r.episodeKey().equals(r.eventId()))
                 .map(Ranked::eventId).toList();   // 체류(episode 키가 자기 id 가 아닌 것)만 묻는다
         if (candidates.isEmpty()) {
-            return ranked;
+            return Map.of();
         }
-        Map<String, String> ends = store.stayEnds(cameras, candidates);
+        return store.stayEnds(cameras, candidates);
+    }
+
+    private static List<Ranked> withStayEnds(List<Ranked> ranked, Map<String, String> ends) {
         if (ends.isEmpty()) {
             return ranked;
         }
@@ -937,11 +968,14 @@ public class SearchService {
     /**
      * 의미 질의의 체류 대표는 순위가 가장 높은 이벤트라 STARTED 일 수 있다 — 그 사이 체류가 끝났으면 카드가 "머무는 중"으로 보인다.
      * 카드의 phase·dwellSec 만 episode 의 가장 최근 이벤트 값으로(필터 질의와 같게, 검토 S-6). 대표 이벤트·문장·클립은 그대로.
+     * 카드가 ENDED 로 바뀐 체류({@code endedCards})는 건너뛴다 — 카드(가장 이른 ENDED)와 단계·머문 시간이 같은 이벤트에서 와야
+     * 피드 카드와 같다(검토 N1: ENDED 가 여럿이면 카드는 처음 것인데 머문 시간은 나중 것이던 어긋남).
      */
-    private List<Item> latestStay(Set<String> cameras, List<Item> items) {
+    private List<Item> latestStay(Set<String> cameras, List<Item> items, Set<String> endedCards) {
         Set<String> episodes = new java.util.HashSet<>();
         for (Item i : items) {
-            if (i.event().phase() != null && i.episodeKey() != null && !i.episodeKey().equals(i.event().eventId())) {
+            if (i.event().phase() != null && i.episodeKey() != null && !i.episodeKey().equals(i.event().eventId())
+                    && !endedCards.contains(i.event().eventId())) {
                 episodes.add(i.episodeKey());
             }
         }

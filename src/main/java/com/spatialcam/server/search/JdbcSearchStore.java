@@ -148,13 +148,16 @@ public class JdbcSearchStore implements SearchStore {
         return sql.query((rs, n) -> rs.getString("event_id")).list();
     }
 
-    /** STARTED(별칭 st) → 같은 체류의 ENDED(en) 중 가장 이른 것 — 피드 foldedInto(stayEnd)와 같은 짝·순서. */
+    /**
+     * 체류 이벤트(별칭 st — STARTED 또는 ENDED) → 같은 체류의 ENDED(en) 중 가장 이른 것 — 피드 foldedInto(stayEnd)와 같은 짝·순서.
+     * ENDED 를 넣어도 그 체류의 가장 이른 ENDED(자기 자신일 수 있다) — 필터만 질의는 체류마다 최신 1건(나중 ENDED)을 고르므로(검토 N1).
+     */
     private static final String STAY_ENDS = """
             select distinct on (st.event_id) st.event_id as started_id, en.event_id as end_id
             from events st join events en on %s
             where st.camera_id in (:cameras) and st.event_id in (:ids)
             order by st.event_id, en.wall_time, en.event_id
-            """.formatted(com.spatialcam.server.event.EventFolds.stayPair("st", "en"));
+            """.formatted(com.spatialcam.server.event.EventFolds.stayEndOf("st", "en"));
 
     @Override
     public java.util.Map<String, String> stayEnds(Set<String> cameraIds, java.util.Collection<String> startedIds) {

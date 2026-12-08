@@ -129,9 +129,10 @@ public interface SearchStore {
     }
 
     /**
-     * 체류 시작(LOITERING STARTED) id → 그 체류의 끝(ENDED) 중 가장 이른 것의 event_id — 피드의 체류 접기({@link
-     * com.spatialcam.server.event.EventFolds#stayPair}: 같은 카메라·같은 비어 있지 않은 episode_id)와 같은 짝, 같은 순서(피드 foldedInto).
-     * 검색 카드의 대표를 피드와 같게 ENDED 로 바꿀 때 쓴다. STARTED 가 아니거나 ENDED 가 없는 id 는 빠진다.
+     * 체류 이벤트(LOITERING STARTED 또는 ENDED) id → 그 체류의 끝(ENDED) 중 가장 이른 것의 event_id — 피드의 체류 접기({@link
+     * com.spatialcam.server.event.EventFolds#stayEndOf}: 같은 카메라·같은 비어 있지 않은 episode_id)와 같은 짝, 같은 순서(피드 foldedInto).
+     * 검색 카드의 대표를 피드와 같게 ENDED 로 바꿀 때 쓴다. ENDED 가 여럿인 체류에서 나중 ENDED 를 넣으면 가장 이른 ENDED 가 나오고(필터만
+     * 질의의 최신 1건이 나중 ENDED 일 때, 검토 N1), 가장 이른 ENDED 를 넣으면 자기 자신. 체류가 아니거나 ENDED 가 없는 id 는 빠진다.
      */
     default java.util.Map<String, String> stayEnds(Set<String> cameraIds, java.util.Collection<String> startedIds) {
         return java.util.Map.of();
